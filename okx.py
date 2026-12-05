@@ -60,7 +60,8 @@ class Okx:
     def request(self, method, path, params=None, body=None, auth=False):
         reqpath = path + ("?" + urllib.parse.urlencode(params) if params else "")
         data = json.dumps(body, separators=(",", ":")) if body else ""
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json",
+                   "User-Agent": "okxgrid/1.0"}
         if auth:
             if not (self.key and self.secret and self.passphrase):
                 raise OkxError("NO_KEY", "缺少 API Key")
@@ -84,15 +85,18 @@ class Okx:
                     raw = r.read().decode()
                 break
             except urllib.error.HTTPError as e:
-                raw = e.read().decode()
-                break
+                body = e.read().decode("utf8", "ignore")
+                raise OkxError(f"HTTP{e.code}", body[:300].replace("\n", " "), path)
             except Exception as e:            # 网络抖动重试
                 last = e
                 time.sleep(1.0 * (attempt + 1))
         else:
             raise OkxError("NET", str(last), path)
 
-        js = json.loads(raw)
+        try:
+            js = json.loads(raw)
+        except json.JSONDecodeError:
+            raise OkxError("BADJSON", raw[:300].replace("\n", " "), path)
         if str(js.get("code")) != "0":
             raise OkxError(js.get("code"), js.get("msg", ""), path)
         return js.get("data", [])
