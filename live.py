@@ -182,21 +182,26 @@ def main():
     mode = "模拟盘" if api.demo else "实盘"
     log(f"启动 {mode} / {'真实下单' if args.send else 'DRY-RUN'} / {INST}")
 
+    failed = False
     while True:
         try:
             once(api, args.send)
         except OkxError as e:
             log(f"OKX 报错: {e}")
+            failed = True
             if str(e.code) in {"50111", "50113", "50102"}:
                 log("鉴权类错误，退出等人工处理")
                 return 1
         except Exception as e:
             log(f"异常 {type(e).__name__}: {e}")
+            failed = True
         if os.path.exists(STOP_FILE):
             log(f"{STOP_FILE} 存在，退出")
             return 0
         if not args.loop:
-            return 0
+            # 单次运行（GitHub Actions 用）：失败要返回非 0，否则工作流一直绿着
+            return 1 if failed else 0
+        failed = False
         wait_next_bar()
 
 
