@@ -1,0 +1,23 @@
+[Unit]
+Description=OKX EMA trend trader
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/okx-trade
+EnvironmentFile=/etc/okx-trade.env
+ExecStart=/opt/okx-trade/.venv/bin/python /opt/okx-trade/live.py --loop $EXTRA_ARGS
+Restart=always
+RestartSec=30
+StartLimitIntervalSec=0
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/okx-trade
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,59 @@
+name: okx-trade
+
+on:
+  schedule:
+    # 4H K 线在 UTC 0/4/8/12/16/20 点收盘，延后 5 分钟执行
+    - cron: "5 0,4,8,12,16,20 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: okx-trade
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 恢复风控状态
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: state.json
+          key: state-${{ github.run_id }}
+          restore-keys: state-
+
+      - name: 安装依赖
+        run: pip install -q -r requirements.txt
+
+      - name: 网络自检
+        run: python netcheck.py || true
+
+      - name: 执行
+        env:
+          OKX_API_KEY: ${{ secrets.OKX_API_KEY }}
+          OKX_SECRET_KEY: ${{ secrets.OKX_SECRET_KEY }}
+          OKX_PASSPHRASE: ${{ secrets.OKX_PASSPHRASE }}
+          OKX_DEMO: ${{ vars.OKX_DEMO || '1' }}
+          TRADE_ENABLED: ${{ vars.TRADE_ENABLED }}
+        run: |
+          if [ "$TRADE_ENABLED" = "true" ]; then
+            python live.py --send --confirm-live
+          else
+            echo "TRADE_ENABLED 未开启：只检查信号，不下单"
+            python live.py --check
+          fi
+
+      - name: 保存风控状态
+        if: always()
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: state.json
+          key: state-${{ github.run_id }}

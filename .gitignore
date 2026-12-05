@@ -1,0 +1,10 @@
+data/
+out/
+.venv/
+__pycache__/
+*.pyc
+*.tar.gz
+state.json
+STOP_TRADING
+.env*
+creds.env
