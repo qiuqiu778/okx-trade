@@ -41,7 +41,8 @@ def tls(host, timeout=8):
 def api():
     try:
         u = "https://www.okx.com/api/v5/public/time"
-        r = urllib.request.urlopen(u, timeout=10)
+        req = urllib.request.Request(u, headers={"User-Agent": "okxgrid/1.0"})
+        r = urllib.request.urlopen(req, timeout=10)
         return f"HTTP {r.status} {r.read()[:80].decode()}"
     except Exception as e:
         return f"FAIL({type(e).__name__})"
