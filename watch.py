@@ -7,10 +7,10 @@
 到点后写 chain_ok 让 watch.yml 再触发下一段，形成自续航。
 
 节奏：
-  每 30 秒   看仓位（只读，不写）
+  每 30 秒   看仓位（只读，不写）；发现仓位消失就记下平仓时间（用于冷却）
   每 90 秒   裸仓巡检：缺止盈/止损立刻补
   每 5 分钟  信号巡检：保本止损、趋势反转平仓
-  每整点 05  完整跑一轮 scan + 开新仓
+  每 5 分钟  扫信号并开新仓（实时跟随，不再等整点）
 """
 import argparse
 import base64
@@ -28,6 +28,7 @@ POLL = 30
 ALGO_EVERY = 90
 SIGNAL_EVERY = 300
 STATUS_EVERY = 300      # 每 5 分钟把状态推到仓库 status.json，方便外部实时查看
+ENTRY_EVERY = 300       # 每 5 分钟扫一次信号并开仓（原来是整点才扫）
 
 
 def push_status(payload):
@@ -88,8 +89,8 @@ def main():
        f"{'真实下单' if enabled else '只监控不下单'}")
     t_start = time.time()
     deadline = t_start + args.max_minutes * 60
-    last_algo = last_signal = last_status = 0.0
-    last_hour = None
+    last_algo = last_signal = last_status = last_entry = 0.0
+    prev_ids = set()
     rounds = 0
 
     hb(f"监控启动：最长 {args.max_minutes:.0f} 分钟，"
@@ -99,6 +100,14 @@ def main():
         cycles = 0
         try:
             pos = T.current_positions(api)
+            # 仓位消失了（止盈/止损/手动平）→ 记时间，开仓冷却要用
+            cur_ids = set(pos.keys())
+            for gone in prev_ids - cur_ids:
+                st0 = T.load_state()
+                st0.setdefault("closed", {})[gone] = time.time()
+                T.save_state(st0)
+                hb(f"  {gone} 已平仓，进入 {cfg['reentry_cool_min']:.0f} 分钟冷却")
+            prev_ids = cur_ids
             eq = api.balance_usdt()
             upnl = 0.0
             detail = []
@@ -156,17 +165,13 @@ def main():
                     "uptime_min": round((time.time() - t_start) / 60, 1),
                 })
 
-            # 4) 准点开新仓（每小时 :05 之后一次）
-            now = datetime.now(timezone.utc)
-            if now.minute >= 5 and last_hour != (now.date(), now.hour):
-                last_hour = (now.date(), now.hour)
-                hb("── 整点：完整跑一轮（扫信号 + 开新仓）──")
+            # 4) 每 5 分钟扫信号并开仓（实时跟随，不等整点）
+            if time.time() - last_entry >= ENTRY_EVERY:
+                last_entry = time.time()
                 try:
                     T.run_once(api, cfg, send=enabled)
                 except Exception as e:
-                    hb(f"整点运行异常 {type(e).__name__}: {e}")
-                last_algo = 0.0
-                last_signal = 0.0
+                    hb(f"信号扫描异常 {type(e).__name__}: {e}")
 
             rounds += 1
         except OkxError as e:
