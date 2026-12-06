@@ -490,6 +490,7 @@ def main():
     ap.add_argument("--pretend-equity", type=float, default=0.0)
     ap.add_argument("--min-sizes", action="store_true")
     ap.add_argument("--close-all", action="store_true", help="平掉全部仓位后退出")
+    ap.add_argument("--pool", action="store_true", help="打印当前币种池后退出")
     args = ap.parse_args()
 
     if args.mode:
@@ -516,6 +517,15 @@ def main():
             except OkxError as e:
                 log(f"  平仓失败 {iid}: {e}")
         log("完成")
+        return 0
+
+    if args.pool:
+        picked, meta, dropped = U.pick_pool(api, CFG["n_major"], CFG["n_alt"], CFG["allow"])
+        log(f"池内 {len(picked)} 个  过滤掉：{dropped}")
+        for i, r in enumerate(picked, 1):
+            kind = "主流" if U.is_major(r["instId"]) else (
+                "商品" if U.classify(r["instId"]) == "commodity" else "山寨")
+            log(f"  {i:2d}. {r['instId']:20} {kind} 24h {r['quote_vol']/1e6:>9,.0f}M  {r['price']:>13,.6g}")
         return 0
 
     if args.min_sizes:
