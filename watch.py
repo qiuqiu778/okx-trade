@@ -9,8 +9,8 @@
 节奏：
   每 30 秒   看仓位（只读，不写）；发现仓位消失就记下平仓时间（用于冷却）
   每 90 秒   裸仓巡检：缺止盈/止损立刻补
-  每 5 分钟  信号巡检：保本止损、趋势反转平仓
-  每 5 分钟  扫信号并开新仓（实时跟随，不再等整点）
+  每 5 分钟  信号巡检：保本止损、方向反转平仓（15m 条件）
+  每 5 分钟  扫信号并开新仓（4H 定大势 + 15m 择时）
 """
 import argparse
 import base64
@@ -91,6 +91,7 @@ def main():
     deadline = t_start + args.max_minutes * 60
     last_algo = last_signal = last_status = last_entry = 0.0
     prev_ids = set()
+    prev_snap = {}
     rounds = 0
 
     hb(f"监控启动：最长 {args.max_minutes:.0f} 分钟，"
@@ -100,14 +101,28 @@ def main():
         cycles = 0
         try:
             pos = T.current_positions(api)
-            # 仓位消失了（止盈/止损/手动平）→ 记时间，开仓冷却要用
+            # 仓位消失了（止盈/止损/手动平）→ 记时间 + 估算盈亏，供复盘
             cur_ids = set(pos.keys())
             for gone in prev_ids - cur_ids:
                 st0 = T.load_state()
                 st0.setdefault("closed", {})[gone] = time.time()
+                info = (st0.get("pos", {}) or {}).get(gone, {}) or {}
+                last = prev_snap.get(gone, {})
+                pnl = float(last.get("upl") or 0)
+                margin = float(last.get("margin") or 0)
+                tr = {"inst": gone, "side": last.get("side"),
+                      "kind": info.get("kind", "trend"), "entry": info.get("entry"),
+                      "pnl": round(pnl, 4),
+                      "roi": round(pnl / margin, 4) if margin > 0 else None,
+                      "held_min": round((time.time() - float(info.get("t") or time.time())) / 60, 1),
+                      "t": int(time.time())}
+                st0.setdefault("trades", []).append(tr)
+                st0["trades"] = st0["trades"][-80:]
                 T.save_state(st0)
-                hb(f"  {gone} 已平仓，进入 {cfg['reentry_cool_min']:.0f} 分钟冷却")
+                hb(f"  {gone} 已平仓 估算 {pnl:+.3f}U"
+                   f"（{tr['roi']*100:+.0f}% 保证金），冷却 {cfg['reentry_cool_min']:.0f} 分钟")
             prev_ids = cur_ids
+            prev_snap = {k: dict(v) for k, v in pos.items()}
             eq = api.balance_usdt()
             upnl = 0.0
             detail = []
@@ -140,7 +155,7 @@ def main():
                             if not row:
                                 continue
                             cur = 1 if p["pos"] > 0 else -1
-                            tsig = T.signal_of(row["score"], cfg)
+                            tsig, _k, _p, _ = T.conditions(row, cfg)
                             if tsig == -cur:
                                 hb(f"  {iid} 4H 趋势转向 {tsig:+d} → 平仓")
                                 if not enabled:
@@ -154,15 +169,24 @@ def main():
             # 3) 每 5 分钟把状态推出去
             if time.time() - last_status >= STATUS_EVERY:
                 last_status = time.time()
+                stx = T.load_state()
+                trades = stx.get("trades", [])[-12:]
+                wins = [t for t in trades if (t.get("pnl") or 0) > 0]
                 push_status({
                     "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     "equity": round(eq, 4),
                     "positions": [{"inst": iid, "side": p.get("side"),
                                    "lev": p.get("lever"), "sz": abs(p["pos"]),
-                                   "avg": p.get("avg_px")} for iid, p in pos.items()],
+                                   "avg": p.get("avg_px"), "mark": p.get("mark"),
+                                   "upl": p.get("upl")} for iid, p in pos.items()],
                     "max_pos": cfg["max_pos"],
                     "rounds": rounds,
                     "uptime_min": round((time.time() - t_start) / 60, 1),
+                    "recent_trades": trades,
+                    "stats": {"n": len(trades), "wins": len(wins),
+                              "win_rate": round(len(wins) / len(trades), 3) if trades else None,
+                              "sum_pnl": round(sum(t.get("pnl") or 0 for t in trades), 4)},
+                    "last_scan": stx.get("last_scan"),
                 })
 
             # 4) 每 5 分钟扫信号并开仓（实时跟随，不等整点）
