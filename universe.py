@@ -23,6 +23,15 @@ STOCK = {
 }
 
 
+# 主流币：市值和流动性前几档
+MAJOR = {"BTC", "ETH", "SOL", "XRP", "BNB", "ADA", "TRX", "AVAX", "LINK",
+         "DOT", "LTC", "BCH", "TON", "SUI", "APT"}
+
+
+def is_major(inst_id):
+    return inst_id.split("-")[0].upper() in MAJOR
+
+
 def classify(inst_id):
     """按代码前缀分类：crypto / commodity / stock"""
     base = inst_id.split("-")[0].upper()
@@ -77,6 +86,21 @@ def rank_by_volume(api, meta):
         rows.append({"instId": iid, "price": last, "quote_vol": vol * last})
     rows.sort(key=lambda r: r["quote_vol"], reverse=True)
     return rows
+
+
+def pick_pool(api, n_major=4, n_alt=6, allow=("crypto", "commodity")):
+    """按 4 主流 + 6 山寨 组池，各自取成交额最大的。"""
+    meta = swap_meta(api)
+    ranked = rank_by_volume(api, meta)
+    majors, alts, dropped = [], [], {}
+    for r in ranked:
+        c = classify(r["instId"])
+        if c not in allow:
+            dropped[c] = dropped.get(c, 0) + 1
+            continue
+        (majors if is_major(r["instId"]) else alts).append(r)
+    picked = majors[:n_major] + alts[:n_alt]
+    return picked, meta, dropped
 
 
 def universe(api, n=50, allow=("crypto", "commodity")):
