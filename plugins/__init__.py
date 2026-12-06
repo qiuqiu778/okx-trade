@@ -28,6 +28,7 @@ DEFAULT_CFG = {
     "enabled": ["fast", "think", "radar", "analysis"],
     "fast": {
         "workers": 8,            # 并行抓 K 线的线程数（IO 密集，8 个够）
+        "max_req_per_sec": 12,   # 匀速放行：OKX 行情限 40 次/2 秒，12 次/秒留足余量
         "meta_ttl": 300,         # 合约参数缓存 5 分钟（一天也不变，纯为省请求）
         "ticker_ttl": 60,        # 全市场 tickers 缓存 1 分钟
         "bar_pad_sec": 2,        # K 线缓存到「下一根收线 +2 秒」，保证不漏新 bar
