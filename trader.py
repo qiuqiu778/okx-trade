@@ -498,6 +498,7 @@ def main():
     ap.add_argument("--close-all", action="store_true", help="平掉全部仓位后退出")
     ap.add_argument("--pool", action="store_true", help="打印当前币种池后退出")
     ap.add_argument("--fills", action="store_true", help="打印最近成交后退出")
+    ap.add_argument("--orders", action="store_true", help="打印最近订单后退出")
     args = ap.parse_args()
 
     if args.mode:
@@ -524,6 +525,17 @@ def main():
             except OkxError as e:
                 log(f"  平仓失败 {iid}: {e}")
         log("完成")
+        return 0
+
+    if args.orders:
+        rows = api.private("GET", "/api/v5/trade/orders-history",
+                           {"instType": "SWAP", "limit": "30"})
+        log(f"最近 {len(rows)} 笔订单")
+        for r in rows:
+            ts = datetime.fromtimestamp(int(r.get("cTime", 0)) / 1000, timezone.utc)
+            log(f"  {ts:%m-%d %H:%M:%S} {r.get('instId',''):20} {r.get('side',''):5}"
+                f" {r.get('posSide',''):5} sz={r.get('sz',''):>8} st={r.get('state',''):9}"
+                f" code={r.get('code','')} msg={r.get('msg','')}")
         return 0
 
     if args.fills:
