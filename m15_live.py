@@ -269,6 +269,88 @@ def _repair(api, pos, held, meta, send, log):
     return fixed
 
 
+# ---------------- 保护（止盈/止损） ----------------
+def _exits_state(api, iid):
+    """查这张仓位现在到底有没有止盈、有没有止损。
+
+    止盈有两种形态，都要认：
+      - 条件单 tpTriggerPx（open_position 兜底挂的）
+      - 减仓**挂单** reduceOnly limit（m15 正常形态，maker 0.02%）
+    """
+    out = {"algo_tp": False, "limit_tp": False, "sl": False}
+    try:
+        algos = T.pending_algos(api).get(iid, [])
+    except Exception:
+        algos = []
+    out["algo_tp"] = any(a.get("tpTriggerPx") for a in algos)
+    out["sl"] = any(a.get("slTriggerPx") for a in algos)
+    try:
+        pend = api.private("GET", "/api/v5/trade/orders-pending", {"instType": "SWAP"}) or []
+    except Exception:
+        pend = []
+    for o in pend:
+        if o.get("instId") != iid:
+            continue
+        if str(o.get("reduceOnly", "")).lower() != "true":
+            continue
+        if float(o.get("px") or 0) > 0:
+            out["limit_tp"] = True
+            break
+    return out
+
+
+def _protect_m15(api, iid, t, meta, log, send=True):
+    """开仓后**确认**止盈 + 止损真的挂上了：缺什么补什么，补不上就平仓保命。
+
+    为什么要单独做这一步：open_position 的兜底挂单可能部分失败（网络/精度/仓位已变），
+    而 m15 的止盈要靠「减仓挂单」替换条件单。任何一步错都不能留裸仓。
+    """
+    p = T.current_positions(api).get(iid)
+    if not p:
+        _log(log, f"    {iid} 开仓后立刻看不到仓位")
+        return False
+    long_ = (p.get("side") == "long") if T.HEDGE["on"] else (p.get("pos", 0) > 0)
+    sign = 1 if long_ else -1
+    entry = float(p.get("avg_px") or 0) or float(t["price"])
+    sz = T.rnd_down(abs(p.get("pos") or t["sz"]), meta["lotSz"])
+    sl_px = T.rnd_px(entry * (1 - sign * float(t["sl_pct"])), meta["tickSz"])
+    tp_px = T.rnd_px(entry * (1 + sign * float(t["tp_pct"])), meta["tickSz"])
+
+    for attempt in (1, 2):
+        st_ = _exits_state(api, iid)
+        # 止损必须有；止盈**优先做成 maker 挂单**，条件单止盈只是兜底
+        need_sl, need_tp = not st_["sl"], not st_["limit_tp"]
+        if not need_sl and not need_tp:
+            break
+        if need_sl:
+            try:
+                T.place_leg(api, iid, "sell" if long_ else "buy",
+                            p.get("side") if T.HEDGE["on"] else None, sz, sl_px, "sl")
+                _log(log, f"    补挂止损 {T.fs(sl_px)}")
+            except Exception as e:
+                _log(log, f"    补挂止损失败 {type(e).__name__}: {e}")
+        # 止盈优先做成 maker 挂单；挂成功再把条件单里的止盈撤掉，绝不先撤后挂
+        if need_tp:
+            try:
+                _tp_limit(api, iid, long_, sz, tp_px)
+                if _exits_state(api, iid)["limit_tp"]:
+                    n = _cancel_tp_algo(api, iid)
+                    _log(log, f"    止盈挂单 {T.fs(tp_px)}（maker）"
+                              f"{f'，撤掉条件止盈 {n} 条' if n else ''}")
+            except Exception as e:
+                _log(log, f"    止盈挂单失败 {type(e).__name__}: {e}（保留条件止盈兜底）")
+        time.sleep(0.4)
+
+    st_ = _exits_state(api, iid)
+    if st_["sl"] and (st_["limit_tp"] or st_["algo_tp"]):
+        return True
+    _log(log, f"    ⚠ {iid} 保护挂不上（止损={st_['sl']} 止盈={st_['limit_tp'] or st_['algo_tp']}）"
+              f" → 立即平仓保命")
+    if send:
+        _close(api, iid, p, log, "（保护挂不上）")
+    return False
+
+
 # ---------------- 主循环 ----------------
 def trade(api, cfg, send, log=None, now=None):
     """一轮：时间止损 → 保护巡检 → 残留清理 → 扫 15m 信号开仓。
@@ -454,19 +536,10 @@ def trade(api, cfg, send, log=None, now=None):
         if not ok:
             continue
 
-        # 止盈改成「减仓挂单」（maker），条件单里的止盈撤掉，止损保留
-        try:
-            p_now = T.current_positions(api).get(iid) or {}
-            entry = float(p_now.get("avg_px") or 0) or t["price"]
-            long_ = side > 0
-            sz_actual = T.rnd_down(abs(p_now.get("pos") or t["sz"]), meta[iid]["lotSz"])
-            tp_px = T.rnd_px(entry * (1 + (t["tp_pct"] if long_ else -t["tp_pct"])),
-                             meta[iid]["tickSz"])
-            n_cancel = _cancel_tp_algo(api, iid)
-            _tp_limit(api, iid, long_, sz_actual, tp_px)
-            _log(log, f"    止盈挂单 {T.fs(tp_px)}（maker 0.02%），撤掉条件止盈 {n_cancel} 条")
-        except Exception as e:
-            _log(log, f"    止盈改挂单失败 {type(e).__name__}: {e} → 保留条件止盈兜底")
+        # 确认止盈 + 止损都真的挂上（缺什么补什么，补不上立刻平仓）
+        if send and not _protect_m15(api, iid, t, meta[iid], log, send=send):
+            _log(log, f"    {iid} 保护没挂上、仓位已平 → 本轮不算开仓")
+            continue
 
         st = T.load_state()
         P.attach_state(st)
