@@ -106,7 +106,10 @@ def main():
             for gone in prev_ids - cur_ids:
                 st0 = T.load_state()
                 st0.setdefault("closed", {})[gone] = time.time()
-                info = (st0.get("pos", {}) or {}).get(gone, {}) or {}
+                info = (st0.get("pos", {}) or {}).pop(gone, None)
+                if info is None:
+                    T.save_state(st0)      # 这笔已经记过，不重复记
+                    continue
                 last = prev_snap.get(gone, {})
                 pnl = float(last.get("upl") or 0)
                 margin = float(last.get("margin") or 0)
@@ -158,7 +161,14 @@ def main():
             if time.time() - last_status >= STATUS_EVERY:
                 last_status = time.time()
                 stx = T.load_state()
-                trades = stx.get("trades", [])[-12:]
+                trades = []
+                for tr in sorted(stx.get("trades", []), key=lambda x: x.get("t", 0)):
+                    if trades and trades[-1].get("inst") == tr.get("inst") \
+                            and tr.get("t", 0) - trades[-1].get("t", 0) < 900:
+                        trades[-1] = tr        # 同一笔重复记录，只留最后一条
+                    else:
+                        trades.append(tr)
+                trades = trades[-12:]
                 wins = [t for t in trades if (t.get("pnl") or 0) > 0]
                 push_status({
                     "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
