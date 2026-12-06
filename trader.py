@@ -578,24 +578,48 @@ def reset_tpsl(api, pos, meta, send, verbose=False):
 
 
 def show_positions(api):
-    """打印持仓明细，重点看强平距离：止损必须落在强平线内侧。"""
+    """打印持仓明细：强平距离 + 实际挂着的止盈止损价。
+
+    要看两件事：止损必须落在强平线内侧（否则先爆仓再止损）；
+    每张仓位必须同时有止盈和止损，缺一条就是裸仓。
+    """
     rows = api.private("GET", "/api/v5/account/positions", {"instType": "SWAP"})
     live = [r for r in rows if abs(float(r.get("pos") or 0)) > 0]
+    try:
+        algos = pending_algos(api)
+    except OkxError as e:
+        log(f"  查条件单失败: {e}")
+        algos = {}
     log(f"持仓 {len(live)} 个")
+    naked = []
     for r in live:
-        inst, pos = r["instId"], float(r["pos"])
+        inst, pos = r["instId"], float(r.get("pos") or 0)
         entry = float(r.get("avgPx") or 0)
         lev = float(r.get("lever") or 0)
         liq = float(r.get("liqPx") or 0)
         mark = float(r.get("markPx") or 0)
         side = r.get("posSide") or ("long" if pos > 0 else "short")
-        cur = 1 if pos > 0 else -1
         d_liq = abs(liq - entry) / entry if entry > 0 and liq > 0 else 0.0
         upnl = float(r.get("upl") or 0)
+        alist = algos.get(inst, [])
+        tp = next((a.get("tpTriggerPx") for a in alist if a.get("tpTriggerPx")), "")
+        sl = next((a.get("slTriggerPx") for a in alist if a.get("slTriggerPx")), "")
         log(f"  {inst:20} {side:5} {abs(pos):>10g}张 {lev:g}x 均价 {entry:>12,.6g} "
             f"标记 {mark:>12,.6g} 强平 {liq:>12,.6g}")
-        log(f"  {'':20} 强平距离 {d_liq:.2%}（= {d_liq*lev:.0%} 保证金）"
-            f" 1/lev {1/lev:.2%} 浮盈 {upnl:+,.3f}U")
+        # 止损落在强平外侧 = 先爆仓再谈止损，必须为负的才是安全
+        if sl and liq > 0 and entry > 0:
+            gap = abs(float(sl) - liq) / entry
+            s_msg = f"止损离强平 {gap:+.2%}"
+        elif sl:
+            s_msg = "止损已挂（强平价拿不到）"
+        else:
+            s_msg = "缺止损"
+        log(f"  {'':20} 止盈 {tp or '缺':>10}  止损 {sl or '缺':>10}  "
+            f"强平距离 {d_liq:.2%}（1/lev {1/lev:.2%}）浮盈 {upnl:+,.3f}U  {s_msg}")
+        if not tp or not sl:
+            naked.append(inst)
+    if naked:
+        log(f"  ⚠ 缺止盈或止损 {len(naked)} 个：{', '.join(naked)}")
     return live
 
 
