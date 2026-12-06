@@ -314,10 +314,13 @@ def trade(api, cfg, send, log=None, now=None):
         _log(log, f"  巡检异常 {type(e).__name__}: {e}")
 
     # ---- 3) 开新仓 ----
+    # 名额/日限额满了也**照常扫描**，只是不下单：
+    #   1) 雷达要持续出数据（否则 status.json 里的信号会「停更」，还会误报 STALE_DATA）
+    #   2) 满仓时更需要监控，知道下一根 bar 有没有更好的机会
+    # K 线有缓存，扫一轮几乎不花请求（同一根 bar 内 0 次网络请求）。
     slots = int(cfg.get("max_pos", 6)) - len(pos)
     if slots <= 0:
-        _log(log, f"  名额已满（{len(pos)}），本轮不开新仓")
-        return {"opened": 0, "closed": closed, "slots": 0}
+        _log(log, f"  名额已满（{len(pos)}/{cfg.get('max_pos')}）→ 本轮只扫不开")
 
     # 每日开仓笔数上限：15m 信号多，不掐住的话手续费会吃掉一切
     today = time.strftime("%Y-%m-%d", time.gmtime(now))
@@ -326,11 +329,10 @@ def trade(api, cfg, send, log=None, now=None):
         T.save_state(st)
     st["m15_cap"] = int(mc["max_trades_day"])
     left_today = int(mc["max_trades_day"]) - int(st.get("m15_n") or 0)
+    can_open = slots > 0
     if left_today <= 0:
-        _log(log, f"  今日已开 {st.get('m15_n')} 笔，达到上限 {mc['max_trades_day']} → 不再开仓")
-        P.emit("cycle_end", need=int(mc["need"]), frames={}, state=st, now=now)
-        T.save_state(st)
-        return {"opened": 0, "closed": closed, "slots": slots}
+        _log(log, f"  今日已开 {st.get('m15_n')} 笔，达到上限 {mc['max_trades_day']} → 只扫不开")
+        can_open = False
 
     equity = api.balance_usdt()
     pool, _ = T.get_pool(api, cfg, st)
@@ -395,6 +397,9 @@ def trade(api, cfg, send, log=None, now=None):
     cands.sort(key=lambda x: -x[0])
     if not cands:
         _log(log, "  本轮没有满足条件的 15m 共振信号")
+    if not can_open:
+        return {"opened": 0, "closed": closed, "slots": max(0, slots),
+                "need": int(need), "breadth": breadth}
     for _sc, iid, ev, df in cands:
         if slots <= 0 or left_today <= 0:
             break
