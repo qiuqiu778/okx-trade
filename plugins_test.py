@@ -125,9 +125,18 @@ def test_evaluate():
 
     # 4H 方向不符
     ev2 = S.evaluate(S.build(up, htf=1.0, htf4=-1.0),
-                     {**S.P, "hours": (0, 24), "htf4_align": True})
+                     {**S.P, "hours": (0, 24), "htf4_align": True, "htf_mode": "4h"})
     ok("4H 反向被拦住并给出原因", (not ev2["ok"]) and ev2["blocked"] == "4H方向不符",
        ev2["blocked"])
+    # 新的方向口径：1H 或 4H 有一个一致就放行
+    ev2b = S.evaluate(S.build(up, htf=1.0, htf4=-1.0),
+                      {**S.P, "hours": (0, 24), "htf_mode": "either"})
+    ok("1H 同向时 4H 反向也放行（either）", ev2b["ok"] and ev2b["side"] == 1,
+       ev2b["blocked"])
+    ev2c = S.evaluate(S.build(up, htf=-1.0, htf4=-1.0),
+                      {**S.P, "hours": (0, 24), "htf_mode": "either"})
+    ok("1H 和 4H 都反向才拦", (not ev2c["ok"]) and ev2c["blocked"] == "1H/4H都不符",
+       ev2c["blocked"])
 
     # 时段外：把整段的时区整体平移，让最后一根 bar 落在 UTC 03:00（hours=(12,22) 之外）
     outside = up.copy()
