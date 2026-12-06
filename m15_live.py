@@ -24,11 +24,31 @@ import time
 
 import m15_sig as S
 import plugins as P
+import plugins.indicators as IND
 import trader as T
 import universe as U
 from okx import OkxError
 
 SCAN_SPECS = (("15m", 300), ("1H", 200), ("4H", 120))
+
+
+def _evaluator(cfg):
+    """信号引擎：默认 m15_sig 的 7 因子；cfg["m15"]["signal_set"]="ind" 时用指标插件。
+
+    两套都返回同样字段的 dict（ok/blocked/side/score/valid/need/detail/atr_pct/...），
+    所以下面的开仓、止损、日志、雷达全部不用改——这就是把「策略」变成配置的意义。
+    """
+    if str(cfg.get("signal_set") or "") == "ind":
+        return "ind"
+    return "m15"
+
+
+def _sig_of(kind, df, h1, h4, mc):
+    if kind == "ind":
+        F = IND.build(df, htf=h1, htf4=h4)
+        return IND.evaluate(F, mc.get("ind") or IND.DEFAULT_CFG)
+    f = S.build(df, htf=h1, htf4=h4)
+    return S.evaluate(f, mc)
 
 
 def _log(log, msg):
@@ -265,6 +285,7 @@ def trade(api, cfg, send, log=None, now=None):
     pos = T.current_positions(api)
     opened = closed = 0
     fast = P.get("fast")
+    sig_kind = _evaluator({**mc, "signal_set": mc.get("signal_set")})
     P.emit("cycle_start", now=now)
 
     # ---- 1) 持满 24 小时 → 时间止损 ----
@@ -348,8 +369,7 @@ def trade(api, cfg, send, log=None, now=None):
             h1, h4 = _dirs_of(row)
             if h1 == 0 or h4 == 0:
                 continue
-            f = S.build(df, htf=h1, htf4=h4)
-            ev = S.evaluate(f, mc)
+            ev = _sig_of(sig_kind, df, h1, h4, mc)
         except Exception as e:
             _log(log, f"    {iid} 计算失败 {type(e).__name__}")
             continue
@@ -398,13 +418,14 @@ def trade(api, cfg, send, log=None, now=None):
         if t is None:
             _log(log, f"  {iid:20} 跳过：{why}")
             continue
-        _log(log, f"  {iid:20} {'多' if side > 0 else '空'} 共振 "
-                  f"{int(abs(ev['score']))}/7 票（门槛 {int(ev['need'])}/7）"
+        _log(log, f"  {iid:20} {'多' if side > 0 else '空'} 信号 "
+                  f"{int(ev['valid'])} 票同向（门槛 {int(ev['need'])}）"
+                  f" 得分 {ev['score']:+.1f}"
                   f" {ev['bar_close_utc']}Z | "
                   f"{t['sz']:g} 张 {t['lev']}x "
                   f"名义 {t['notional']:,.2f} 保证金 {t['margin']:,.2f} | "
                   f"SL {t['sl_pct']:.2%}({t['sl_loss']:.3f}U) TP {t['tp_pct']:.2%}")
-        _log(log, "     指标：" + " ".join(f"{k}{v:+d}" for k, v in ev["detail"].items()))
+        _log(log, "     指标：" + " ".join(f"{k}{v:+d}" for k, v in (ev.get("detail") or {}).items()))
         row = {"instId": iid, "meta": meta[iid]}
         if not send:
             slots -= 1
@@ -489,8 +510,7 @@ def scan_signals(api, cfg, send=False, log=None):
             continue
         try:
             h1, h4 = _dirs_of(row)
-            f = S.build(df, htf=h1, htf4=h4)
-            ev = S.evaluate(f, mc)
+            ev = _sig_of(_evaluator(mc), df, h1, h4, mc)
         except Exception as e:
             _log(log, f"  {iid} 跳过 {type(e).__name__}")
             continue
