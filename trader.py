@@ -531,9 +531,12 @@ def main():
                            {"instType": "SWAP", "limit": "40"})
         log(f"最近 {len(rows)} 笔成交")
         for r in rows:
-            ts = datetime.fromtimestamp(int(r["ts"]) / 1000, timezone.utc)
-            log(f"  {ts:%m-%d %H:%M:%S} {r['instId']:20} {r['side']:5} "
-                f"sz={r['sz']:>9} px={r['fillPx']:>12}  {r.get('fillTime','')}")
+            ts = datetime.fromtimestamp(int(r.get("ts", 0)) / 1000, timezone.utc)
+            sz = r.get("fillSz") or r.get("sz") or "?"
+            px = r.get("fillPx") or r.get("px") or "?"
+            log(f"  {ts:%m-%d %H:%M:%S} {r.get('instId',''):20} {r.get('side',''):5}"
+                f" {r.get('posSide',''):5} sz={sz:>10} px={px:>12}"
+                f" fee={r.get('fee','')}")
         return 0
 
     if args.pool:
