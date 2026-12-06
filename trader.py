@@ -49,20 +49,20 @@ CFG = {
     "reentry_cool_min": 45, # 同一个币平仓后 45 分钟内不再进（防来回打）
     "margin_pct": 0.05,     # 每单保证金 = 当前权益 × 5%
     "lev_stop_frac": 0.40,  # 止损打满 = 保证金的 40%
-    "lev_min": 20,
-    "lev_max": 50,          # 原 100 → 减半
+    "lev_min": 50,
+    "lev_max": 100,         # 50–100 之间按波动率+信号强度动态取
     "lev_boost": 0.30,      # 信号越强，杠杆最多加 30%
     "lev_mode": "max",      # atr=按波动率反推 | max=尽量用满（取币种上限）
     # 止盈止损 = 保证金收益率（不是价格涨跌幅）
     "sl_roi_min": 0.60,     # 止损下限：亏掉 60% 保证金
     "sl_roi_max": 1.20,     # 止损上限：亏掉 120% 保证金
-    "tp_roi_min": 0.50,     # 止盈下限：赚 50%
-    "tp_roi_max": 1.50,     # 止盈上限：赚 150%
-    "tp_sl_ratio": 1.25,    # 止盈 = 止损 × 1.25（落在 75%–150%）
+    "tp_roi_min": 0.20,     # 止盈下限：赚 20%（反转单快进快出）
+    "tp_roi_max": 1.20,     # 止盈上限：赚 120%
+    "min_hits": 3,          # 多信号组合：至少几个条件同时成立
     "liq_guard": 0.95,      # 止损价不得超过强平距离的 95%
     # 反转：回测（6 币 × 2.7 年 4H）显示逆势抄底/摸顶没有正边际，
     # 超买后做空 48H 平均亏 0.5%，所以反转开仓默认关闭，只留开关。
-    "rev_entry": False,     # True = 允许逆势反转单
+    "rev_entry": True,      # 允许逆势反转单（小仓位、小目标）
     "rev_thr": 0.65,        # 反转信号门槛
     "rev_size_mult": 0.5,   # 反转单仓位折扣
     "rev_adx_max": 26.0,    # 4H ADX 低于此值才算「无强趋势」
@@ -163,22 +163,60 @@ def signal_of(score, cfg):
     return 0
 
 
-def decide(row, cfg):
-    """顺势优先：趋势分过门槛就做顺势；趋势中性时才看反转分。
+COND_NAMES = ("趋势", "动量", "结构", "相对强度", "1H确认", "量能")
 
-    返回 (方向, 类型, 跳过原因)。类型 trend=顺势单 rev=反转单。
-    反转单还要满足：4H ADX 不能太高（有强趋势时反向就是接刀）。
+
+def conditions(row, cfg):
+    """多信号组合：数一数有几个独立条件同时指向同一个方向。
+
+    六个基础条件（多空镜像）：
+      趋势     EMA48/EMA144 偏离 + 价格相对 EMA200
+      动量     ROC24 + RSI
+      结构     Donchian 通道位置 × ADX
+      相对强度 本币 30 根收益 - BTC 30 根收益
+      1H确认   1 小时均线方向 + 近 12 小时动量
+      量能     20 日均量 / 60 日均量
+    外加一个反向条件：
+      反转     超买超卖 + 乖离 + 背离（rev 分，只做反弹/回落）
+
+    规则：任一方向凑够 min_hits 个条件，且其中必须含「趋势/动量」或「反转」，
+          否则不开单。凑够 4 个以上算强信号（满仓），3 个算普通（7 折）。
     """
-    sig = signal_of(row["score"], cfg)
     rev = float(row.get("rev", 0.0))
-    if sig != 0:
-        return sig, "trend", ""
-    if cfg["rev_entry"] and abs(rev) >= cfg["rev_thr"]:
-        adx = float(row.get("adx", 0.0))
-        if adx > cfg["rev_adx_max"]:
-            return 0, "rev", f"反转分 {rev:+.2f} 但 ADX {adx:.0f} 说明还在强趋势里"
-        return (1 if rev > 0 else -1), "rev", ""
-    return 0, "", ""
+    feats = {
+        "趋势": float(row.get("trend", 0.0)),
+        "动量": float(row.get("momentum", 0.0)),
+        "结构": float(row.get("structure", 0.0)),
+        "相对强度": float(row.get("rs_raw", 0.0)),
+        "1H确认": float(row.get("smomo", 0.0)) + float(row.get("strend", 0.0)) * 0.5,
+        "量能": float(row.get("volume", 0.0)),
+    }
+    best = None
+    for sig in (1, -1):
+        hits = [k for k, v in feats.items() if v * sig > 0]
+        rev_ok = cfg["rev_entry"] and rev * sig >= cfg["rev_thr"]
+        n = len(hits) + (1 if rev_ok else 0)
+        trend_ok = ("趋势" in hits) or ("动量" in hits)
+        if n < cfg["min_hits"] or not (trend_ok or rev_ok):
+            continue
+        # 反转单：反转是主因、且没有明确趋势跟随条件
+        kind = "rev" if (rev_ok and not trend_ok) else "trend"
+        score = n + (0.5 if trend_ok else 0) + (0.3 if rev_ok and not trend_ok else 0)
+        if best is None or score > best[0]:
+            best = (score, sig, kind, hits, rev_ok)
+    if best is None:
+        return 0, "", [], ""
+    _sc, sig, kind, hits, rev_ok = best
+    parts = list(hits) + (["反转"] if rev_ok else [])
+    return sig, kind, parts, ""
+
+
+def decide(row, cfg):
+    """返回 (方向, 类型, 跳过原因)。方向 0 = 不开单。"""
+    sig, kind, parts, _ = conditions(row, cfg)
+    if sig == 0:
+        return 0, "", "条件不足"
+    return sig, kind, ""
 
 
 HEDGE = {"on": False}     # 双向持仓模式标记
@@ -257,18 +295,41 @@ def scan(api, cfg, pool_ids, held_ids=()):
     return rows
 
 
-def tpsl_roi(row, lev, cfg, gross=0.0, equity=0.0):
+def pick_lever(row, cfg, inst_max):
+    """杠杆在 50–100 之间取：波动越低、信号越强，给越高。
+
+    杠杆只改变名义敞口，不改变单笔风险（风险由止损保证金比例决定），
+    所以放宽杠杆真正的代价是占满总敞口上限。
+    """
+    price = row["price"]
+    k = min(1.0, (row["atr"] / price) / max(1e-9, cfg["max_atr_pct"]))
+    s = min(1.0, abs(float(row.get("score", 0.0))) / 2.0)
+    lev = cfg["lev_min"] + (cfg["lev_max"] - cfg["lev_min"]) * (1.0 - k) * (0.5 + 0.5 * s)
+    return int(max(cfg["lev_min"], min(cfg["lev_max"], inst_max, round(lev))))
+
+
+def tpsl_roi(row, lev, cfg, gross=0.0, equity=0.0, kind="trend"):
     """按波动率在「保证金收益率」区间里取止盈止损，再换算成价格距离。
 
-    波动越大 → 止损给越宽（60% → 120% 保证金），止盈跟着按 1.25 倍放大，
-    最后夹在 50%–150% 之间。返回 (sl_pct, tp_pct, sl_roi, tp_roi)，pct 是价格距离。
+    波动越大 → 止损给越宽（60% → 120% 保证金）。
+    止盈分两种：
+      顺势单 60%–120%：波动大、信号强就多拿
+      反转单 20%–50%：快进快出，反弹到均线附近就走
+    返回 (sl_pct, tp_pct, sl_roi, tp_roi)，pct 是价格距离。
     """
     price = row["price"]
     atr_frac = row["atr"] / price if price > 0 else 0.0
     # ATR 越大越靠近区间上沿
     k = min(1.0, atr_frac / max(1e-9, cfg["max_atr_pct"]))
     sl_roi = cfg["sl_roi_min"] + (cfg["sl_roi_max"] - cfg["sl_roi_min"]) * k
-    tp_roi = min(cfg["tp_roi_max"], max(cfg["tp_roi_min"], sl_roi * cfg["tp_sl_ratio"]))
+    if kind == "rev":
+        # 反转单：快进快出，赚 20%–50% 就走（赔率小于 1，靠胜率）
+        tp_roi = cfg["tp_roi_min"] + 0.30 * (1.0 - k)
+    else:
+        # 顺势单：赔率至少 1:1，信号越强目标越大，上限 120%
+        s = min(1.0, abs(float(row.get("score", 0.0))) / 2.0)
+        tp_roi = max(sl_roi, sl_roi * (0.75 + 0.5 * s))
+    tp_roi = min(cfg["tp_roi_max"], max(cfg["tp_roi_min"], tp_roi))
 
     sl_pct = sl_roi / lev
     tp_pct = tp_roi / lev
@@ -292,9 +353,9 @@ def plan_trade(row, equity, cfg, gross=0.0):
     inst_max = float(meta.get("maxLev") or cfg["lev_max"])
 
     if cfg["lev_mode"] == "max":
-        # 拉满：杠杆取上限（已减半到 50），止盈止损按保证金收益率反推价格距离
-        lev = int(min(cfg["lev_max"], inst_max))
-        sl_pct, tp_pct, sl_roi, tp_roi = tpsl_roi(row, lev, cfg, gross, equity)
+        lev = pick_lever(row, cfg, inst_max)
+        sl_pct, tp_pct, sl_roi, tp_roi = tpsl_roi(
+            row, lev, cfg, gross, equity, row.get("kind", "trend"))
         sl_dist = price * sl_pct
         tp_dist = price * tp_pct
     else:
@@ -665,15 +726,17 @@ def run_once(api, cfg, send, pretend=0.0):
     pool_ids, _dropped = get_pool(api, cfg, st)
     rows = scan(api, cfg, pool_ids, held_ids=pos.keys())
     log(f"扫描 {len(rows)} 个币")
-    top = sorted(rows, key=lambda r: abs(r["score"]), reverse=True)[:6]
-    log("信号强度前 6（趋势分 / 反转分）：")
-    for r in top:
-        sig = signal_of(r["score"], cfg)
-        rev = float(r.get("rev", 0.0))
-        log(f"  {r['instId']:20} {r['price']:>13,.4f} score {r['score']:+6.2f} "
-            f"反转 {rev:+5.2f} ADX {r.get('adx',0):4.0f} "
-            f"ATR {r['atr']/r['price']:5.2%} "
-            f"{'→ 多' if sig>0 else ('→ 空' if sig<0 else '→ 趋势中性')}")
+    ranked = []
+    for r in rows:
+        sig, kind, parts, _ = conditions(r, cfg)
+        ranked.append((len(parts) + (0.5 if kind == "trend" else 0), r, sig, kind, parts))
+    ranked.sort(key=lambda x: -x[0])
+    log("条件数前 6（数字=同时成立的条件个数）：")
+    for _sc, r, sig, kind, parts in ranked[:6]:
+        log(f"  {r['instId']:20} {r['price']:>13,.4f} "
+            f"score {r['score']:+6.2f} ATR {r['atr']/r['price']:5.2%} ADX {r.get('adx',0):4.0f} "
+            f"{('→ 多[' + kind + ']') if sig>0 else (('→ 空[' + kind + ']') if sig<0 else '→ 无')} "
+            f"{len(parts)}个:{'/'.join(parts)}")
 
     # 0a) 杠杆超过新上限的仓位 → 先把杠杆降到 lev_max（不砍仓位，只降风险）
     for iid, p in list(pos.items()):
@@ -708,6 +771,9 @@ def run_once(api, cfg, send, pretend=0.0):
     except Exception as e:
         log(f"止盈止损同步失败: {type(e).__name__}: {e}")
 
+    def kind_of(iid):
+        return (load_state().get("pos", {}).get(iid, {}) or {}).get("kind", "trend")
+
     # 1) 已有仓位：趋势反转平仓；反转分极端反向也平（反转出场）
     for iid, p in list(pos.items()):
         row = next((r for r in rows if r["instId"] == iid), None)
@@ -722,8 +788,9 @@ def run_once(api, cfg, send, pretend=0.0):
         why = ""
         if tsig == -cur:                       # 4H 趋势明确转向
             why = f"趋势反转 {tsig:+d}"
-        elif cfg["rev_entry"] and rev * cur <= -0.80:   # 只在使用反转单时生效
-            why = f"反转分 {rev:+.2f} 极端反向"
+        elif kind_of(iid) == "rev" and rev * cur <= -0.80:
+            # 只对反转单做「极端反向就撤」，顺势单不因为超买超卖提前下车
+            why = f"反转单走到极端 {rev:+.2f}"
         if why:
             log(f"  {iid:20} {why} → 平掉 {cur:+d}")
             if send:
@@ -735,15 +802,12 @@ def run_once(api, cfg, send, pretend=0.0):
     for row in rows:
         if row["instId"] in pos:
             continue
-        sig, kind, why = decide(row, cfg)
+        sig, kind, parts, _ = conditions(row, cfg)
         if sig == 0:
-            if why:
-                log(f"  {row['instId']:20} 跳过：{why}")
             continue
-        # 1H 动量必须同向：4H 看结构，1H 看是不是正在动
+        # 1H 动量反向时只降级不加否决——它已经是条件之一，数够 3 个就能开
         if cfg["require_1h_confirm"] and sig * row.get("smomo", 0.0) <= 0:
-            log(f"  {row['instId']:20} 跳过：1H 动量 {row.get('smomo',0):+.2%} 与方向不一致")
-            continue
+            log(f"  {row['instId']:20} 1H 动量 {row.get('smomo',0):+.2%} 反向，按 7 折处理")
         # 波动太大时止损必被扫
         cool = float(cfg.get("reentry_cool_min", 45)) * 60
         gone = float(st.get("closed", {}).get(row["instId"], 0))
@@ -755,14 +819,20 @@ def run_once(api, cfg, send, pretend=0.0):
             log(f"  {row['instId']:20} 跳过：ATR {atr_pct:.1%} 超过 {cfg['max_atr_pct']:.0%}")
             continue
         row["sig"], row["kind"] = sig, kind
-        row["size_mult"] = cfg["rev_size_mult"] if kind == "rev" else 1.0
+        hits = len(parts)
+        row["hits"] = hits
+        if kind == "rev":
+            row["size_mult"] = cfg["rev_size_mult"]
+        else:
+            row["size_mult"] = 1.0 if hits >= 4 else 0.7
+        if sig * row.get("smomo", 0.0) <= 0:
+            row["size_mult"] *= 0.7
         rev = float(row.get("rev", 0.0))
         if kind == "rev":
             rank = abs(rev)
         else:
-            # 反转分和趋势方向相反（趋势多 + 超买）→ 动能延续，加权
             align = -1.0 if rev * sig < 0 else 1.0
-            rank = abs(row["score"]) + cfg["rev_bonus"] * abs(rev) * align
+            rank = hits + 0.3 * abs(rev) * align
         cands.append((rank, row, sig, kind))
     # 顺势单永远排在反转单前面
     cands.sort(key=lambda x: (x[3] != "trend", -x[0]))
@@ -927,7 +997,8 @@ def main():
         f"每单{CFG['margin_pct']:.0%}保证金 / 杠杆{CFG['lev_min']}-{CFG['lev_max']}自适应 / "
         f"最多{CFG['max_pos']}仓 / 模式 {CFG['mode']} / 杠杆{CFG['lev_mode']} / "
         f"止损{CFG['sl_roi_min']:.0%}-{CFG['sl_roi_max']:.0%}/止盈"
-        f"{CFG['tp_roi_min']:.0%}-{CFG['tp_roi_max']:.0%}保证金")
+        f"{CFG['tp_roi_min']:.0%}-{CFG['tp_roi_max']:.0%}保证金 / "
+        f"至少{CFG['min_hits']}个条件")
 
     while True:
         try:
