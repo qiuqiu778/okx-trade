@@ -52,7 +52,8 @@ CFG = {
     "bb_n": 48,
     "atr_n": 14,
     "min_score": {"trend": 0.005, "breakout": 0.5, "meanrev": 1.0, "multi": 0.5},
-    "max_gross": 3.0,       # 所有仓位名义合计上限 = 权益 × 3
+    "allow": ("crypto", "commodity"),   # 保留加密 + 大宗商品，剔除股票代币
+    "max_gross": 25.0,      # 总名义上限 = 权益 × 25（10仓 × 5% × 50x 刚好用满）
     "max_dd": 0.35,
 }
 
@@ -146,7 +147,9 @@ def current_positions(api):
 
 
 def scan(api, cfg):
-    picked, meta = U.universe(api, cfg["top_n"])
+    picked, meta, dropped = U.universe(api, cfg["top_n"], cfg["allow"])
+    if dropped:
+        log(f"按类型过滤：{dropped}")
     rows = []
     for r in picked:
         iid = r["instId"]
@@ -447,7 +450,7 @@ def main():
     api = Okx(demo=args.demo)
 
     if args.min_sizes:
-        picked, meta = U.universe(api, CFG["top_n"])
+        picked, meta, _ = U.universe(api, CFG["top_n"], CFG["allow"])
         rows = sorted(
             (meta[r["instId"]]["minSz"] * meta[r["instId"]]["ctVal"] * r["price"],
              r["instId"]) for r in picked)
