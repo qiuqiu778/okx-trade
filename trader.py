@@ -46,6 +46,7 @@ CFG = {
     "w_alt": {"trend": 0.15, "momentum": 0.20, "structure": 0.10,
               "volume": 0.13, "rs": 0.15, "strend": 0.17, "smomo": 0.10},
     "max_pos": 10,          # 最多同时持仓
+    "reentry_cool_min": 45, # 同一个币平仓后 45 分钟内不再进（防来回打）
     "margin_pct": 0.05,     # 每单保证金 = 当前权益 × 5%
     "lev_stop_frac": 0.40,  # 止损打满 = 保证金的 40%
     "lev_min": 20,
@@ -744,6 +745,11 @@ def run_once(api, cfg, send, pretend=0.0):
             log(f"  {row['instId']:20} 跳过：1H 动量 {row.get('smomo',0):+.2%} 与方向不一致")
             continue
         # 波动太大时止损必被扫
+        cool = float(cfg.get("reentry_cool_min", 45)) * 60
+        gone = float(st.get("closed", {}).get(row["instId"], 0))
+        if gone and time.time() - gone < cool:
+            log(f"  {row['instId']:20} 跳过：{(time.time()-gone)/60:.0f} 分钟前刚平过，冷却中")
+            continue
         atr_pct = row["atr"] / row["price"]
         if atr_pct > cfg["max_atr_pct"]:
             log(f"  {row['instId']:20} 跳过：ATR {atr_pct:.1%} 超过 {cfg['max_atr_pct']:.0%}")
