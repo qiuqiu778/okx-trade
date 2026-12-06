@@ -256,7 +256,7 @@ def scan(api, cfg, pool_ids, held_ids=()):
     return rows
 
 
-def tpsl_roi(row, lev, cfg):
+def tpsl_roi(row, lev, cfg, gross=0.0, equity=0.0):
     """按波动率在「保证金收益率」区间里取止盈止损，再换算成价格距离。
 
     波动越大 → 止损给越宽（60% → 120% 保证金），止盈跟着按 1.25 倍放大，
@@ -272,8 +272,12 @@ def tpsl_roi(row, lev, cfg):
     sl_pct = sl_roi / lev
     tp_pct = tp_roi / lev
 
-    # 保命：止损价必须落在强平线内侧，否则等于没设止损
-    cap = cfg["liq_guard"] / lev
+    # 保命：止损价必须落在账户强平线内侧。
+    # cross 全仓下，账户强平距离 ≈ 权益 / 总名义；预留一半缓冲。
+    if equity > 0 and gross > 0:
+        cap = 0.45 * equity / gross
+    else:
+        cap = cfg["max_sl_pct"]
     if sl_pct > cap:
         ratio = cap / sl_pct
         sl_pct, tp_pct = cap, tp_pct * ratio
@@ -282,14 +286,14 @@ def tpsl_roi(row, lev, cfg):
     return sl_pct, tp_pct, sl_roi, tp_roi
 
 
-def plan_trade(row, equity, cfg):
+def plan_trade(row, equity, cfg, gross=0.0):
     price, meta = row["price"], row["meta"]
     inst_max = float(meta.get("maxLev") or cfg["lev_max"])
 
     if cfg["lev_mode"] == "max":
         # 拉满：杠杆取上限（已减半到 50），止盈止损按保证金收益率反推价格距离
         lev = int(min(cfg["lev_max"], inst_max))
-        sl_pct, tp_pct, sl_roi, tp_roi = tpsl_roi(row, lev, cfg)
+        sl_pct, tp_pct, sl_roi, tp_roi = tpsl_roi(row, lev, cfg, gross, equity)
         sl_dist = price * sl_pct
         tp_dist = price * tp_pct
     else:
@@ -302,7 +306,7 @@ def plan_trade(row, equity, cfg):
         strength = min(1.0, abs(row["score"]) / (thr * 4))
         lev = base * (1 + cfg["lev_boost"] * strength)
         lev = int(round(max(cfg["lev_min"], min(cfg["lev_max"], lev))))
-        cap = cfg["liq_guard"] / lev
+        cap = 0.45 * equity / gross if (equity > 0 and gross > 0) else cfg["max_sl_pct"]
         if sl_pct > cap:
             sl_pct = cap
             sl_dist = price * sl_pct
@@ -434,7 +438,7 @@ def reset_tpsl(api, pos, meta, send, verbose=False):
                     lev = float(CFG["lev_max"])
                 except OkxError as e:
                     log(f"    降杠杆失败: {e}")
-        sl_pct = min(algos_mid / lev, CFG["liq_guard"] / lev)
+        sl_pct = algos_mid / lev
         tp_roi = min(CFG["tp_roi_max"], max(CFG["tp_roi_min"], algos_mid * CFG["tp_sl_ratio"]))
         tp_pct = tp_roi / lev
         long_ = p.get("side") == "long"
@@ -773,7 +777,7 @@ def run_once(api, cfg, send, pretend=0.0):
     for _, row, sig, kind in cands:
         if slots <= 0:
             break
-        t, why = plan_trade(row, equity, cfg)
+        t, why = plan_trade(row, equity, cfg, gross)
         if t is None:
             log(f"  {row['instId']:20} 跳过：{why}")
             continue
