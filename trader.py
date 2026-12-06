@@ -173,10 +173,14 @@ def open_position(api, row, t, cfg):
 def run_once(api, cfg, send, pretend=0.0):
     equity = api.balance_usdt() if not pretend else pretend
     pos = current_positions(api)
-    st = load_state()
-    st["hwm"] = max(float(st.get("hwm", 0)), equity)
-    save_state(st)
-    dd = 1 - equity / st["hwm"] if st["hwm"] > 0 else 0.0
+    if pretend:
+        # 试算用虚拟权益，绝不能污染真实的风控高水位
+        st, dd = load_state(), 0.0
+    else:
+        st = load_state()
+        st["hwm"] = max(float(st.get("hwm", 0)), equity)
+        save_state(st)
+        dd = 1 - equity / st["hwm"] if st["hwm"] > 0 else 0.0
 
     log(f"权益 {equity:,.2f} USDT  回撤 {dd:.1%}  当前持仓 {len(pos)} 个")
     if dd > cfg["max_dd"]:
