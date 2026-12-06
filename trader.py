@@ -796,10 +796,23 @@ def open_position(api, row, t, cfg):
             f"（止损 {t.get('sl_roi', 0):.0%} 保证金 / 止盈 {t.get('tp_roi', 0):.0%}）")
         # 记住开仓时的止损距离和类型，供保本止损和反转出场用
         st = load_state()
+        flow_now = ((st.get("flow") or {}).get("majors") or {})
+        flow_snap = {}
+        for ccy, v in flow_now.items():
+            flow_snap[ccy] = {"ls": v.get("ls_acct"), "tp": v.get("top_pos"),
+                              "net": (v.get("taker") or {}).get("net")}
         st.setdefault("pos", {})[iid] = {
             "entry": entry, "sl_dist": abs(entry - sl), "tp_dist": abs(tp - entry),
             "kind": t.get("kind", "trend"), "lev": t["lev"],
-            "sig": t["sig"], "t": int(time.time())}
+            "sig": t["sig"], "t": int(time.time()),
+            # 开仓当时的证据：日后拿它和盈亏做归因，别靠回忆
+            "hits": int(row.get("hits") or 0),
+            "parts": list(row.get("parts") or []),
+            "score": round(float(row.get("score") or 0.0), 3),
+            "atr_pct": round(float(row["atr"]) / row["price"], 4) if row.get("price") else None,
+            "oi1h": round(float(row["oi_chg"]), 4) if row.get("oi_chg") is not None else None,
+            "maker": bool(filled_by_maker),
+            "flow": flow_snap}
         save_state(st)
     except OkxError as e:
         log(f"    {iid} 止盈止损挂单失败: {e} → 立即平仓保命")
@@ -1021,6 +1034,7 @@ def run_once(api, cfg, send, pretend=0.0):
             skip_cnt["波动过大"] = skip_cnt.get("波动过大", 0) + 1
             continue
         row["sig"], row["kind"] = sig, kind
+        row["parts"] = list(parts)
         hits = len(parts)
         row["hits"] = hits
         if kind == "rev":
