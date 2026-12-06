@@ -20,6 +20,7 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
+import plugins as P
 import trader as T
 import universe as U
 from okx import Okx, OkxError
@@ -29,7 +30,14 @@ ALGO_EVERY = 60
 SIGNAL_EVERY = 180
 STATUS_EVERY = 300      # 每 5 分钟把状态推到仓库 status.json，方便外部实时查看
 FEE_EVERY = 1800        # 每 30 分钟统计一次成交成本（多一次接口调用，别太勤）
-ENTRY_EVERY = 180       # 每 3 分钟扫一次信号并开仓（30 个币，再快会拖慢轮询）
+ENTRY_EVERY = 180       # 保底：每 3 分钟扫一次信号并开仓
+BAR_SEC_15 = 900        # 15m bar 长度：收线后 75 秒内必须扫一次，保证信号不迟到
+
+
+def _entry_due(now, last_entry):
+    """15m 收线后 75 秒内跑一次开仓扫描（进得太晚会被 max_gap_min 判定过期）。"""
+    b = int(now // BAR_SEC_15) * BAR_SEC_15
+    return now - b <= 75 and float(last_entry) < b + 0.5
 
 
 def push_status(payload):
@@ -252,6 +260,10 @@ def main():
     except OkxError as e:
         hb(f"读账户配置失败: {e}")
 
+    P.load(cfg, api, hb)
+    pls = [pl.name for pl in (P.bus().plugins if P.bus() else [])]
+    hb(f"插件 {len(pls)} 个：{', '.join(pls) if pls else '无'}")
+
     enabled = os.getenv("TRADE_ENABLED", "").strip().lower() in ("1", "true", "yes")
     hb(f"交易开关 TRADE_ENABLED={os.getenv('TRADE_ENABLED')!r} → "
        f"{'真实下单' if enabled else '只监控不下单'}")
@@ -285,15 +297,18 @@ def main():
                 if g_real is not None:
                     pnl = g_real + fee_real
                 tr = {"inst": gone, "side": last.get("side"),
-                      "kind": info.get("kind", "trend"), "entry": info.get("entry"),
+                      "kind": info.get("kind", "trend") or info.get("strategy"),
+                      "entry": info.get("entry") or last.get("avg"),
                       "pnl": round(pnl, 4),
                       "pnl_gross": g_real if g_real is not None else round(pnl, 4),
                       "fee": fee_real if fee_real is not None else None,
                       "roi": round(pnl / margin, 4) if margin > 0 else None,
                       "held_min": round((time.time() - float(info.get("t") or time.time())) / 60, 1),
                       "t": int(time.time())}
-                # 把开仓时的证据一起带进成交记录，归因靠它
-                for k in ("hits", "parts", "score", "atr_pct", "oi1h", "maker", "flow"):
+                # 把开仓时的证据一起带进成交记录，归因靠它（analysis 插件按这些算 R/跳空）
+                for k in ("hits", "parts", "score", "atr_pct", "oi1h", "maker", "flow",
+                          "sl_loss", "sig_price", "regime", "need", "size_mult",
+                          "valid", "votes", "lev"):
                     if info.get(k) is not None:
                         tr[k] = info[k]
                 st0.setdefault("trades", []).append(tr)
@@ -301,6 +316,8 @@ def main():
                 T.save_state(st0)
                 hb(f"  {gone} 已平仓 估算 {pnl:+.3f}U"
                    f"（{tr['roi']*100:+.0f}% 保证金），冷却 {cfg['reentry_cool_min']:.0f} 分钟")
+                P.attach_state(st0)
+                P.emit("trade_closed", trade=tr)
             prev_ids = cur_ids
             prev_snap = {k: dict(v) for k, v in pos.items()}
             eq = api.balance_usdt()
@@ -358,7 +375,7 @@ def main():
                         hb(f"  手续费统计失败 {type(e).__name__}")
                 if "fees" not in extra and stx.get("fees_last"):
                     extra["fees"] = stx["fees_last"]
-                push_status({
+                payload = {
                     "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     "equity": round(eq, 4),
                     "positions": [{"inst": iid, "side": p.get("side"),
@@ -388,10 +405,18 @@ def main():
                                "updated": (stx.get("shadow") or {}).get("updated")},
                     "maker_skip": stx.get("maker_skip"),
                     **extra,
-                })
+                }
+                # 插件往 status.json 里加：radar(漏斗/近失) alerts health think analysis
+                P.attach_state(stx)
+                P.emit("status", payload=payload, state=stx, api=api, pos=pos,
+                       equity=eq, max_dd=cfg["max_dd"],
+                       max_daily_loss=cfg["max_daily_loss"], rounds=rounds)
+                T.save_state(stx)
+                push_status(payload)
 
             # 4) 每 5 分钟扫信号并开仓（实时跟随，不等整点）
-            if time.time() - last_entry >= ENTRY_EVERY:
+            if time.time() - last_entry >= ENTRY_EVERY \
+                    or _entry_due(time.time(), last_entry):
                 last_entry = time.time()
                 try:
                     T.run_once(api, cfg, send=enabled)
@@ -399,9 +424,12 @@ def main():
                     hb(f"信号扫描异常 {type(e).__name__}: {e}")
 
             rounds += 1
+            P.emit("tick", pos=pos, equity=eq, rounds=rounds, ok=True)
         except OkxError as e:
+            P.emit("tick", ok=False)
             hb(f"OKX 报错 {e}（继续跑）")
         except Exception as e:
+            P.emit("tick", ok=False)
             import traceback
             hb(f"异常 {type(e).__name__}: {e}")
             hb("    " + traceback.format_exc().strip().splitlines()[-1])
@@ -411,6 +439,7 @@ def main():
         time.sleep(max(5, cycles * POLL - time.time()))
 
     el = (time.time() - t_start) / 60
+    P.emit("exit", reason=f"max_minutes={args.max_minutes}")
     hb(f"监控到点退出：跑了 {el:.0f} 分钟，{rounds} 轮")
     if el >= 60:                       # 正常跑完才接力，防出错时疯狂重启
         open("chain_ok", "w").write(f"{el:.0f}\n")
