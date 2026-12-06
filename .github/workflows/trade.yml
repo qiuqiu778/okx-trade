@@ -2,8 +2,8 @@ name: okx-trade
 
 on:
   schedule:
-    # 4H K 线在 UTC 0/4/8/12/16/20 点收盘，延后 5 分钟执行
-    - cron: "5 0,4,8,12,16,20 * * *"
+    # 每小时整点后 5 分钟跑一次：1H 指标每小时刷新，4H 结构每 4 小时变一次
+    - cron: "5 * * * *"
   workflow_dispatch:
     inputs:
       pretend_equity:
