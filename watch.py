@@ -164,7 +164,13 @@ def attribution(trades):
         return {k: {"n": v["n"],
                     "win": round(v["w"] / v["n"], 3) if v["n"] else None,
                     "pnl": round(v["pnl"], 4)} for k, v in d.items()}
+    gross = sum(float(t.get("pnl_gross") if t.get("pnl_gross") is not None
+                       else (t.get("pnl") or 0)) for t in trades)
+    fee_sum = sum(float(t.get("fee") or 0) for t in trades)
     return {"n": len(trades),
+            "gross_pnl": round(gross, 4),
+            "fee_total": round(fee_sum, 4),
+            "net_pnl": round(gross + fee_sum, 4),
             "by_kind": agg(lambda t: t.get("kind")),
             "by_fill": agg(lambda t: "maker" if t.get("maker") else "taker"),
             "by_hits": agg(lambda t: t.get("hits"))}
