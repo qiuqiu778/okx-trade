@@ -20,6 +20,7 @@ def swap_meta(api):
                 "lotSz": float(d["lotSz"]),
                 "minSz": float(d["minSz"]),
                 "tickSz": float(d["tickSz"]),
+                "maxLev": float(d.get("lever") or 100),
             }
         except (KeyError, ValueError):
             continue
