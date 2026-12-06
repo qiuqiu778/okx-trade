@@ -48,6 +48,12 @@ jobs:
           key: state-watch-${{ github.run_id }}
           restore-keys: state-
 
+      - name: 离线自测（假 API，不联网、不下单）
+        if: steps.alive.outputs.skip != '1'
+        run: |
+          echo "== 插件自测 ==" && python plugins_test.py
+          echo "== 执行链路冒烟 ==" && python m15_smoke.py
+
       - name: 常驻监控
         if: steps.alive.outputs.skip != '1'
         env:
