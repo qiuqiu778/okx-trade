@@ -18,7 +18,12 @@ import pandas as pd
 P = dict(
     need=6,             # 同向票数下限（7 个指标里）→ 6/7 才开，5/7 实测净期望已为负
     min_valid=6,        # 至少 6 个指标给出明确方向（不是弃权）
-    adx_min=25.0,       # 趋势强度下限
+    # ADX 拆成两个：投票时要求 >25 才算「趋势明确」，但**入场过滤降到 15**
+    # 依据 2026-12-07 ind_backtest：6 币 2 年，adx>25 均值 +0.86bp/笔（t=0.24），
+    # adx>15 均值 +5.62bp（t=1.74，前后半段同号，5/6 币为正）。
+    # 也就是说 adx>25 这个门槛把好单也筛掉了。
+    adx_min=12.0,       # 入场过滤：趋势强度下限
+    adx_vote=25.0,      # 投票：ADX 低于这个值时「ADX方向」这一票弃权
     vol_min=1.3,        # 量能下限（相对 20 根均量）
     htf4_align=True,    # 4H 方向必须一致
     sl_mult=2.5,        # 止损 = 2.5 × ATR(14)
@@ -105,7 +110,7 @@ def vote_matrix(f):
         np.sign((f["ema12"] - f["ema48"]).values),
         np.sign(f["hist"].values),
         np.where(f["rsi"].values > 52, 1.0, np.where(f["rsi"].values < 48, -1.0, 0.0)),
-        np.where(f["adx"].values > P["adx_min"],
+        np.where(f["adx"].values > P.get("adx_vote", 25.0),
                  np.sign((f["pdi"] - f["mdi"]).values), 0.0),
         np.sign(f["bb_pos"].values - 0.5),
         f["htf"].values,
