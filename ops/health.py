@@ -226,6 +226,28 @@ def check_signals(r, st):
                               f"dir={t0.get('dir')} why={t0.get('why')}")
 
 
+def check_strategy(r, st):
+    """策略插件层：当前的主动略 + 影子策略账本。"""
+    s = st.get("strategy") or {}
+    if not s:
+        r.add("INFO", "策略", "status 里没有 strategy 块（旧版 watch）")
+        return
+    p = s.get("params") or {}
+    bits = []
+    if p.get("need"):
+        bits.append(f"门槛 {p.get('min_valid')}/{p.get('need')}")
+    if p.get("max_trades_day"):
+        bits.append(f"每日上限 {p['max_trades_day']} 笔")
+    r.add("OK", "策略", f"{s.get('label') or s.get('name')} · {' · '.join(bits)}")
+    for sh in s.get("shadow") or []:
+        if not sh.get("n"):
+            txt = "无信号"
+        else:
+            txt = (f"{sh['n']} 笔 · 胜率 {pct(sh.get('win'))} · "
+                   f"均值 {pct(sh.get('mean'))} · 累计 {pct(sh.get('sum'))}")
+        r.add("INFO", "策略", f"影子 {sh.get('name')}：{txt}（在场 {sh.get('open')}）")
+
+
 def check_trades(r, st, now):
     trades = st.get("recent_trades") or []
     recent = [t for t in trades if now - float(t.get("t") or 0) <= 86400]
@@ -299,6 +321,7 @@ def main():
         check_risk(r, st)
         check_positions(r, st)
         check_signals(r, st)
+        check_strategy(r, st)
         check_trades(r, st, now)
         check_equity(r, st, now)
     c = r.counts()
