@@ -1,0 +1,262 @@
+"""插件总线：把「加速 / 决策 / 监控 / 分析」四类能力挂到交易进程上。
+
+为什么要插件化（而不是继续往 trader.py 里堆 if）：
+  trader.py 已经 1400 行，m15_live.py 又 370 行，每加一个「过滤/统计/告警」
+  就要在 run_once 里插一段，最后没人敢动——这也是 12-06 那次「两套出场逻辑打架」
+  的根因。插件把「看盘、算账、报警、加缓存」这些**不影响下单正确性**的东西
+  隔离开：即使某个插件炸了，仓位管理、止盈止损、开仓逻辑照常跑。
+
+用法（调用方）：
+    import plugins as P
+    P.load(cfg, api, log)          # 进程启动一次
+    P.attach_state(state)          # 每次要用 state 的钩子之前挂上
+    P.emit("candidate", inst=..., ev=..., frames=..., ret24=...)
+    need = P.need(base_need)       # 合并各插件对门槛的建议
+    verdict = P.decide(inst=..., ...)   # 合并否决/仓位系数
+    P.hooks_for_status(payload)    # 让插件往 status.json 里加字段
+
+开关：CFG["plugins"]，见 DEFAULT_CFG。任何插件都可以单独关掉，
+关掉后调用方要走**不依赖插件**的原有代码路径（不能变成没插件就不能交易）。
+"""
+import threading
+import traceback
+
+from .base import Plugin
+
+# 插件默认参数。CFG["plugins"] 里的同名子字典做浅合并覆盖。
+DEFAULT_CFG = {
+    "enabled": ["fast", "think", "radar", "analysis"],
+    "fast": {
+        "workers": 8,            # 并行抓 K 线的线程数（IO 密集，8 个够）
+        "meta_ttl": 300,         # 合约参数缓存 5 分钟（一天也不变，纯为省请求）
+        "ticker_ttl": 60,        # 全市场 tickers 缓存 1 分钟
+        "bar_pad_sec": 2,        # K 线缓存到「下一根收线 +2 秒」，保证不漏新 bar
+        "skip_legacy_scan": True,  # m15 模式下跳过老的 4H 全池扫描（省 ~60 次请求）
+    },
+    "think": {
+        "max_same_side": 4,      # 同方向最多几个仓（山寨高度相关，6 个多单≈1 个 BTC 多单）
+        "chop_need": 7,          # 震荡市把门槛从 6/7 提到 7/7
+        "chop_avg24": 0.006,     # 24h 平均涨跌幅低于 0.6% 且上涨占比 40%-60% 算震荡
+        "edge_min_n": 12,        # 至少这么多笔才看滚动期望
+        "edge_warn_r": 0.0,      # 滚动期望 < 0 → 仓位打 5 折
+        "edge_halt_r": -0.20,    # 滚动期望 < -0.2R → 暂停开新仓（自动恢复）
+        "coin_min_n": 3,         # 单币样本 ≥ 3 笔才看它的战绩
+        "coin_halt_r": -0.60,    # 单币平均 < -0.6R → 该币停 24 小时
+        "coin_halt_h": 24,
+        "risk_scale": True,      # 允许按滚动期望缩放仓位
+    },
+    "radar": {
+        "near_miss": True,       # 记录「差 1 票」的机会
+        "followup_bars": [16, 96],   # 记录后 4 小时 / 24 小时的价格变化（用来看门槛严不严）
+        "keep": 40,              # state 里最多留多少条近失记录
+        "stale_min": 20,         # 15m 数据超过 20 分钟没更新 → 告警
+    },
+    "analysis": {
+        "min_n": 5,              # 样本少于这个数只显示笔数，不下结论
+        "out_dir": "out",        # 日报写这里
+    },
+}
+
+
+def deep_merge(base, over):
+    """只对 dict 做一层递归合并，其它类型直接覆盖。"""
+    out = dict(base)
+    for k, v in (over or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+class Bus:
+    def __init__(self, cfg=None, api=None, log=None):
+        self.cfg = deep_merge(DEFAULT_CFG, cfg or {})
+        self.api = api
+        self.log = log
+        self.state = None
+        self.plugins = []
+        self.errors = {}         # 插件名 -> 最近一次异常摘要
+        self.error_n = 0
+        self.events = 0
+        self.t0 = None           # 第一次 emit 的时间（算一轮耗时）
+
+    # ---------- 注册 ----------
+    def add(self, plugin):
+        plugin.bus = self
+        self.plugins.append(plugin)
+        self.plugins.sort(key=lambda p: (p.order, p.name))
+        return plugin
+
+    def get(self, name):
+        for p in self.plugins:
+            if p.name == name:
+                return p
+        return None
+
+    def attach(self, state):
+        """挂上当前 state（插件直接读 bus.state 即可，不用层层传参）。"""
+        self.state = state
+        return state
+
+    # ---------- 事件 ----------
+    def emit(self, event, **payload):
+        """触发事件。返回 {插件名: 返回值}；任何插件抛异常都只记一笔，不上抛。"""
+        if self.t0 is None:
+            self.t0 = _now()
+        out = {}
+        for p in self.plugins:
+            fn = getattr(p, "on_" + event, None)
+            if fn is None:
+                continue
+            try:
+                r = fn(**payload)
+            except Exception as e:
+                self.error_n += 1
+                self.errors[p.name] = f"{type(e).__name__}: {e}"
+                if self.log:
+                    last = traceback.format_exc().strip().splitlines()[-1]
+                    self.log(f"    插件 {p.name}.on_{event} 异常（已跳过）: {last}")
+                continue
+            if isinstance(r, dict):
+                out[p.name] = r
+        self.events += 1
+        return out
+
+    # ---------- 合并型钩子 ----------
+    def need(self, base, breadth=None):
+        """合并各插件对「几个指标同向」的建议。取**最大值**：只会更严，不会更松。
+
+        breadth = 大盘状态（avg24 / up_ratio / regime），think 用它判断震荡市。
+        """
+        need = int(base)
+        why = []
+        for name, r in self.emit("need", base=base, breadth=breadth).items():
+            v = r.get("need")
+            if isinstance(v, int) and v > need:
+                need = v
+                why.append(r.get("why") or name)
+        return need, why
+
+    def decide(self, **kw):
+        """合并开单裁决：任何插件 veto 就否决；size_mult 相乘；reasons 汇总。"""
+        verdict = {"veto": "", "size_mult": 1.0, "reasons": [], "by": {}}
+        for name, r in self.emit("decide", **kw).items():
+            if not isinstance(r, dict):
+                continue
+            v = r.get("veto")
+            if v and not verdict["veto"]:
+                verdict["veto"] = str(v)
+            sm = r.get("size_mult")
+            if isinstance(sm, (int, float)) and 0 < sm <= 2:
+                verdict["size_mult"] *= float(sm)
+                if sm != 1.0:
+                    verdict["reasons"].append(f"{name}仓位×{sm:g}")
+            verdict["by"][name] = r
+        verdict["size_mult"] = round(min(verdict["size_mult"], 2.0), 3)
+        return verdict
+
+    def summary(self):
+        return {"events": self.events, "errors": self.error_n, "last_error": self.errors,
+                "plugins": [p.summary() for p in self.plugins]}
+
+    def close(self):
+        self.emit("exit", reason="")
+        self.plugins = []
+
+
+def _now():
+    import time
+    return time.time()
+
+
+# ---------------- 单例入口 ----------------
+_LOCK = threading.Lock()
+_BUS = None
+
+
+def load(cfg=None, api=None, log=None, force=False):
+    """加载插件（进程内只真正加载一次；测试可用 force=True 重建）。"""
+    global _BUS
+    with _LOCK:
+        if _BUS is not None and not force:
+            return _BUS
+        # 注意：调用方传的是**整份交易 CFG**，里面还有 "fast": 48 这种同名字段
+        # （EMA 快线周期）。直接合并会把插件配置覆盖成 int，所以只取 plugins 子树。
+        pc = {}
+        if isinstance(cfg, dict):
+            if isinstance(cfg.get("plugins"), dict):
+                pc = cfg["plugins"]
+            else:
+                pc = cfg
+        bus = Bus(pc, api, log)
+        pcfg = bus.cfg
+        enabled = pcfg.get("enabled") or []
+        # 每个插件单独 try：某个插件 import 失败不能拖垮交易进程
+        for name in enabled:
+            try:
+                mod = __import__(f"plugins.{name}", fromlist=["*"])
+                cls = getattr(mod, "PLUGIN", None) or getattr(mod, "PLUGIN_CLASS")
+                if cls is None:
+                    raise RuntimeError("模块里没有 PLUGIN 类")
+                bus.add(cls(pcfg.get(name) or {}))
+            except Exception as e:
+                bus.errors[name] = f"加载失败 {type(e).__name__}: {e}"
+                bus.error_n += 1
+                if log:
+                    log(f"插件 {name} 加载失败（跳过）: {type(e).__name__}: {e}")
+        _BUS = bus
+        bus.emit("start", cfg=cfg or {}, api=api)
+        return bus
+
+
+def bus():
+    """拿当前总线；没初始化时返回 None（调用方必须能容忍 None）。"""
+    return _BUS
+
+
+def get(name):
+    b = _BUS
+    if b is None:
+        return None
+    return b.get(name)
+
+
+def emit(event, **payload):
+    b = _BUS
+    return b.emit(event, **payload) if b else {}
+
+
+def attach_state(state):
+    if _BUS is not None:
+        _BUS.attach(state)
+    return state
+
+
+def need(base, breadth=None):
+    b = _BUS
+    return b.need(base, breadth) if b else (int(base), [])
+
+
+def decide(**kw):
+    b = _BUS
+    if b is None:
+        return {"veto": "", "size_mult": 1.0, "reasons": [], "by": {}}
+    return b.decide(**kw)
+
+
+def summary():
+    b = _BUS
+    if b is None:
+        return {"events": 0, "errors": 0, "last_error": {}, "plugins": []}
+    return b.summary()
+
+
+def reset():
+    """测试用：清掉单例。"""
+    global _BUS
+    _BUS = None
+
+
+__all__ = ["Plugin", "Bus", "load", "bus", "get", "emit", "attach_state",
+           "need", "decide", "summary", "reset", "DEFAULT_CFG", "deep_merge"]
