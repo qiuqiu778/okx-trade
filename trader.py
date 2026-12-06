@@ -27,6 +27,7 @@ import pandas as pd
 import factors
 import universe as U
 from okx import Okx, OkxError
+import shadow as SH
 
 BAR = "4H"
 
@@ -324,7 +325,10 @@ def scan(api, cfg, pool_ids, held_ids=()):
                    "strend": f4["strend"], "smomo": f4["smomo"],
                    "rev": factors.reversal(df15, cfg["atr_n"]),   # 15m 反转
                    "trig_long": trig_long, "trig_short": trig_short,
-                   "price15": price15}
+                   "price15": price15,
+                   # 纸面跟踪用：4H 均线交叉（事件型）+ 这根 bar 的时间戳（去重）
+                   "ema_cross": SH.ema_cross(df4),
+                   "bar_ts": int(df4.index[-1].value // 10**9)}
             rows.append(row)
         except Exception as e:
             log(f"  {iid} 取数失败: {type(e).__name__}")
@@ -878,6 +882,18 @@ def run_once(api, cfg, send, pretend=0.0):
     pool_ids, _dropped = get_pool(api, cfg, st)
     rows = scan(api, cfg, pool_ids, held_ids=pos.keys())
     log(f"扫描 {len(rows)} 个币")
+
+    # 纸面跟踪：EMA48/144 趋势信号，只记假想成交，不下单
+    try:
+        sinfo = SH.update(rows, st)
+        save_state(st)
+        stt = sinfo["stats"]
+        wr = "-" if stt["win"] is None else "%d%%" % round(stt["win"] * 100)
+        mu = "-" if stt["mean"] is None else "%+.3f%%" % (stt["mean"] * 100)
+        log("纸面(EMA趋势)：开 %d 平 %d，累计 %d 笔 胜率 %s 均值 %s"
+            % (sinfo["opened"], sinfo["closed"], stt["n"], wr, mu))
+    except Exception as e:
+        log(f"  纸面跟踪异常: {type(e).__name__}: {e}")
 
     # 订单流：全市场持仓量变化 + 主力币的多空比 / 主动买卖
     try:
