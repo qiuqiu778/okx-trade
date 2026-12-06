@@ -251,6 +251,8 @@ def main():
     ap.add_argument("--confirm-live", action="store_true", help="实盘二次确认")
     ap.add_argument("--demo", action="store_true", help="模拟盘")
     ap.add_argument("--loop", action="store_true")
+    ap.add_argument("--min-sizes", action="store_true",
+                    help="打印各币种最小下单额后退出")
     ap.add_argument("--pretend-equity", type=float, default=0.0,
                     help="dry-run 用虚拟权益试算，不影响真实账户")
     args = ap.parse_args()
@@ -262,6 +264,20 @@ def main():
         return 2
 
     api = Okx(demo=args.demo)
+    if args.min_sizes:
+        picked, meta = U.universe(api, CFG["top_n"])
+        print(f"{'instId':22}{'price':>13}{'ctVal':>12}{'minSz':>8}{'minNotional':>13}")
+        rows = []
+        for r in picked:
+            m = meta[r["instId"]]
+            mn = m["minSz"] * m["ctVal"] * r["price"]
+            rows.append((mn, r["instId"], r["price"], m["ctVal"], m["minSz"]))
+        rows.sort()
+        for mn, iid, px, ct, msz in rows[:15]:
+            print(f"{iid:22}{px:>13,.4f}{ct:>12,.6g}{msz:>8,.4g}{mn:>13,.2f} USDT")
+        print(f"... 最小下单额中位数 {sorted(x[0] for x in rows)[len(rows)//2]:.2f} USDT")
+        print(f"    最大值 {rows[-1][0]:.2f} USDT")
+        return 0
     log(f"启动 {('模拟盘' if api.demo else '实盘')} / "
         f"{'真实下单' if args.send else 'DRY-RUN'} / 前{CFG['top_n']}币 / "
         f"每单{CFG['margin_pct']:.0%}保证金 / 杠杆{CFG['lev_min']}-{CFG['lev_max']}倍自适应 / "
