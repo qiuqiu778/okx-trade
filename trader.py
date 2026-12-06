@@ -155,13 +155,28 @@ def current_positions(api):
     return out
 
 
-def scan(api, cfg):
-    picked, meta, dropped = U.pick_pool(api, cfg["n_major"], cfg["n_alt"], cfg["allow"])
-    if dropped:
-        log(f"按类型过滤：{dropped}")
+def get_pool(api, cfg, st):
+    """池子每天只重建一次，日内固定，避免按小时换手。"""
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if st.get("pool_day") == today and st.get("pool"):
+        log(f"沿用今日池子（{today}）：{len(st['pool'])} 个")
+        return st["pool"], {}
+    picked, _meta, dropped = U.pick_pool(api, cfg["n_major"], cfg["n_alt"], cfg["allow"])
+    ids = [r["instId"] for r in picked]
+    st["pool_day"] = today
+    st["pool"] = ids
+    save_state(st)
+    log(f"重建今日池子（{today}）：{len(ids)} 个  过滤掉 {dropped}")
+    return ids, dropped
+
+
+def scan(api, cfg, pool_ids, held_ids=()):
+    meta = U.swap_meta(api)
+    ids = list(dict.fromkeys(list(pool_ids) + list(held_ids)))
     rows = []
-    for r in picked:
-        iid = r["instId"]
+    for iid in ids:
+        if iid not in meta:
+            continue
         try:
             df = api.candles(iid, BAR, 220)
             need = max(cfg["slow"], cfg["brk_n"], cfg["bb_n"]) + 5
@@ -370,7 +385,8 @@ def run_once(api, cfg, send, pretend=0.0):
         log(f"当日亏损 {day_loss:.1%} ≥ {cfg['max_daily_loss']:.0%} → 今天不开新单")
         return
 
-    rows = scan(api, cfg)
+    pool_ids, _dropped = get_pool(api, cfg, st)
+    rows = scan(api, cfg, pool_ids, held_ids=pos.keys())
     log(f"扫描 {len(rows)} 个币")
     top = sorted(rows, key=lambda r: abs(r["score"]), reverse=True)[:6]
     log("信号强度前 6：")
@@ -393,17 +409,7 @@ def run_once(api, cfg, send, pretend=0.0):
                 except OkxError as e:
                     log(f"    平仓失败: {e}")
 
-    # 0b) 池外的仓位（被类型过滤或跌出前 N）→ 平掉
-    universe_ids = {r["instId"] for r in rows}
-    for iid, p in list(pos.items()):
-        if iid not in universe_ids:
-            log(f"  {iid:20} 不在当前池 → 平仓")
-            if send:
-                try:
-                    api.close_position(iid, pos_side=p.get("side") if HEDGE["on"] else None)
-                    pos.pop(iid, None)
-                except OkxError as e:
-                    log(f"    平仓失败: {e}")
+    # 0b) 池子变化不再强制平仓：老仓位只按信号/止盈止损出场
 
     # 0) 仓位管理：保本止损 + 短期反向收紧
     try:
