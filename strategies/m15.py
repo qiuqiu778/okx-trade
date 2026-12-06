@@ -37,7 +37,10 @@ class M15Strategy(Strategy):
                 "sl_mult": mc.get("sl_mult"), "tp_r": mc.get("tp_r"),
                 "hold_h": round(float(mc.get("hold_bars") or 96) * 0.25, 1),
                 "hours_skip": list(mc.get("hours_skip") or ()),
-                "max_trades_day": int(mc.get("max_trades_day") or 0)}
+                "max_trades_day": int(mc.get("max_trades_day") or 0),
+                "max_pos": int((self.cfg or {}).get("max_pos") or 0),
+                "scan_all": bool((self.cfg or {}).get("scan_all")),
+                "scan_min": 5}
 
     def daily_cap(self):
         return int(self.mc.get("max_trades_day") or 0) or None

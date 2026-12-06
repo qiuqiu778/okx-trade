@@ -438,6 +438,8 @@ def trade(api, cfg, send, log=None, now=None):
             if left_today <= 0:
                 _log(log, f"  今日已开 {st.get(n_key)} 笔，达到上限 {cap} → 只扫不开")
                 can_open = False
+        else:
+            st[f"{strat.name}_cap"] = 0     # 每日不限：清掉额度，雷达不再报「额度用完」
 
     equity = api.balance_usdt()
     pool, _ = T.get_pool(api, cfg, st)

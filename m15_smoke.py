@@ -128,7 +128,8 @@ def prep_state(**kw):
     import trader as _T
     st = {"hwm": 0.0, "pool_day": time.strftime("%Y-%m-%d", time.gmtime()),
           "pool": ["ARB-USDT-SWAP"],
-          "pool_sig": f"{_T.CFG['n_major']}+{_T.CFG['n_alt']}",
+          "pool_sig": ("all" if _T.CFG.get("scan_all")
+                       else f"{_T.CFG['n_major']}+{_T.CFG['n_alt']}"),
           "m15_day": time.strftime("%Y-%m-%d", time.gmtime()), "m15_n": 0}
     st.update(kw)
     T.save_state(st)
@@ -276,12 +277,14 @@ def main():
     m15_live.trade(api9, cfg, send=True, now=NOW)
     check("已平仓", "ARB-USDT-SWAP" not in api9.pos)
 
-    print("\n10) 今日已开 6 笔 → 达上限不再开")
+    print("\n10) 每日不限：已开 6 笔仍然继续开（总上限只有 max_pos=10）")
     prep_state(m15_n=6)
     S.evaluate = lambda f, c: canned_signal(1)
     api10 = FakeOkx()
     res10 = m15_live.trade(api10, cfg, send=True, now=NOW)
-    check("没开仓", res10["opened"] == 0, res10)
+    check("照常开仓", res10["opened"] == 1, res10)
+    check("额度标记清成 0（雷达不报额度用完）",
+          T.load_state().get("m15_cap") == 0, T.load_state().get("m15_cap"))
 
     print("\n11) 已平仓币种的残留挂单 → 清理")
     prep_state()

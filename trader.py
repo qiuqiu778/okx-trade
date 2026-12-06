@@ -40,6 +40,9 @@ CFG = {
     # ===== 策略插件（strategies/ 注册表）=====
     "strategy": "m15",          # 主动略：m15 = 15m 多指标共振；ema = 4H EMA48/144
     "shadow": ["ema"],          # 影子策略：只记账、不下单，用来和主动略同屏对比
+    # 2026-12-07 用户要求：雷达 5 分钟扫一次**全部** USDT 永续（只剔除股票代币），
+    # 不再只取成交额前 100 个。K 线有「缓存到下一根收线」，大部分周期是缓存命中。
+    "scan_all": True,
     "top_n": 50,
     "n_major": 8,           # 主流几个
     "n_alt": 92,            # 山寨几个（合计 100 个，只剔除股票代币；用户 2026-12-07 要求扫前 100）
@@ -115,7 +118,7 @@ CFG = {
         # 但这 4 个整点历史边际显著为负（22:-31.7bp / 23:-17.1 / 01:-20.7 / 13:-16.0），
         # 用户选择「全时段 + 只跳过最差的 4 个整点」。清空 () 即恢复真正 0-24。
         "hours_skip": (22, 23, 1, 13),
-        "max_trades_day": 6,    # 每天最多 6 笔
+        "max_trades_day": 0,    # 0 = 每日不限（用户 2026-12-07 要求）；只有 max_pos=10 的总上限
         "max_gap_min": 8.0,     # 信号 bar 收盘超过 8 分钟不追
         # 信号引擎："m15" = 老 7 因子（有回测证据）；"ind" = 指标插件投票。
         # 换引擎只改这一个字段，开仓/止损/雷达/日志全部复用。
@@ -330,13 +333,20 @@ def current_positions(api):
 
 
 def get_pool(api, cfg, st):
-    """池子每天只重建一次，日内固定，避免按小时换手。"""
+    """池子每天只重建一次，日内固定，避免按小时换手。
+
+    cfg["scan_all"]=True（用户 2026-12-07 要求）时取**全部** USDT 永续，
+    只按 allow 剔除股票代币；false 时才走「成交额前 N 个」的老路子。
+    """
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    sig = f"{cfg['n_major']}+{cfg['n_alt']}"
+    sig = "all" if cfg.get("scan_all") else f"{cfg['n_major']}+{cfg['n_alt']}"
     if st.get("pool_day") == today and st.get("pool") and st.get("pool_sig") == sig:
         log(f"沿用今日池子（{today}）：{len(st['pool'])} 个")
         return st["pool"], {}
-    picked, _meta, dropped = U.pick_pool(api, cfg["n_major"], cfg["n_alt"], cfg["allow"])
+    if cfg.get("scan_all"):
+        picked, _meta, dropped = U.universe(api, 10 ** 6, cfg["allow"])
+    else:
+        picked, _meta, dropped = U.pick_pool(api, cfg["n_major"], cfg["n_alt"], cfg["allow"])
     ids = [r["instId"] for r in picked]
     st["pool_day"] = today
     st["pool_sig"] = sig
