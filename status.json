@@ -1,1 +1,1 @@
-{"updated": "2026-12-06T04:28:49+00:00", "equity": 11.3049, "positions": [{"inst": "SOL-USDT-SWAP", "side": "long", "lev": 50.0, "sz": 0.47, "avg": 59.05}], "max_pos": 10, "rounds": 0, "uptime_min": 0.1}
+{"updated": "2026-12-06T04:34:00+00:00", "equity": 11.2109, "positions": [{"inst": "SOL-USDT-SWAP", "side": "long", "lev": 50.0, "sz": 0.47, "avg": 59.05}], "max_pos": 10, "rounds": 11, "uptime_min": 5.3}
