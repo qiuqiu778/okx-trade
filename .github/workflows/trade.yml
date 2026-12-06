@@ -13,7 +13,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -44,10 +44,10 @@ jobs:
           TRADE_ENABLED: ${{ vars.TRADE_ENABLED }}
         run: |
           if [ "$TRADE_ENABLED" = "true" ]; then
-            python live.py --send --confirm-live
+            python trader.py --send --confirm-live
           else
-            echo "TRADE_ENABLED 未开启：只检查信号，不下单"
-            python live.py --check
+            echo "TRADE_ENABLED 未开启：只扫描信号，不下单"
+            python trader.py --check
           fi
 
       - name: 保存风控状态
