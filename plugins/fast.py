@@ -110,6 +110,32 @@ def bar_ttl(bar, now=None, pad=2.0):
     return (sec - (now % sec)) + pad
 
 
+class RateLimiter:
+    """匀速放行：OKX 行情接口限 40 次/2 秒（约 20 次/秒），8 线程并发很容易撞上。
+
+    不撞限频比"再快一点"重要：一次 429 会让整轮扫描缺币、甚至被判成没信号。
+    代价是 90 次请求从 3 秒变成 ~7 秒——仍然远快于串行 25 秒。
+    """
+
+    def __init__(self, per_sec=12.0):
+        self.rate = max(1.0, float(per_sec))
+        self.next_t = 0.0
+        self.lk = threading.Lock()
+        self.count = 0
+
+    def wait(self):
+        with self.lk:
+            now = time.time()
+            if self.next_t <= now:
+                self.next_t = now + 1.0 / self.rate
+                self.count += 1
+                return
+            delay = self.next_t - now
+            self.next_t += 1.0 / self.rate
+            self.count += 1
+        time.sleep(delay)
+
+
 class Fast(Plugin):
     name = "fast"
     order = 10
@@ -120,6 +146,7 @@ class Fast(Plugin):
         super().__init__(cfg)
         self.api = None
         self.cache = TTL()
+        self.lim = RateLimiter(self.cfg.get("max_req_per_sec", 12))
         self.last = {}          # 上一轮的耗时/命中率，进 status.json
         self._tickers_at = 0.0
         self._tickers = None
@@ -147,6 +174,7 @@ class Fast(Plugin):
         pad = float(self.cfg.get("bar_pad_sec", 2))
 
         def fetch():
+            self.lim.wait()          # 缓存未命中才走这里，所以限的是真实请求
             return api.candles(iid, bar, n)
 
         def ttl_of(df):
