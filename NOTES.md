@@ -734,3 +734,19 @@ adx 10~18 是一整片高原，不是孤点。结论：`ADX>25` 这个门槛把�
 
 **修法**：near_miss 增加 `valid` 字段；面板改成 `need - valid`（面板由 app-plugin 更新）。
 顺带把 plugins_test 里依赖「当前小时」的用例改成显式 `hours_skip=()`，避免 22 点跑测试假失败。
+
+## 2026-12-07 06:40 6 小时体检脚本 + 股票代币漏进池子
+
+**新增 `ops/health.py`**（只读，定时体检用）：一次给出 PASS/WARN/FAIL 清单，覆盖
+watch 是否在跑、status 新鲜度、回撤/当日亏损、持仓保护（裸仓/缺止盈止损）、信号漏斗、
+24h 手续费与 maker 占比、插件错误、6h 权益变化。数据只读 GitHub 上的 status.json +
+`gh run list`（手机直连 OKX 不通，别绕路）。
+同目录 `health-log.md` 记每轮结论，新的在前面的历史后面追加。
+定时任务：每 6 小时（00/06/12/18 点）跑一次，见会话里的 schedule。
+
+**修 bug：股票代币混进 100 币池子。** `universe.STOCK` 最初是按常见美股 ticker 猜的：
+写的是 `SPACEX`/`SKHYNIX`，但 OKX 实际上架的 instId 是 `SPCX`/`SKHY`，匹配不上。
+实测池子里有 SPCX、SAMSUNG、SKHY、MU、MSTU、SNXX 六个股票代币，SPCX 还被开过仓
+（134.58 开多）。补齐黑名单，另把 BZ（布伦特原油）归到商品。
+股票代币不在回测样本里、也不是 24 小时连续交易，不该进池子。
+`plugins_test.py` 80 项全过。

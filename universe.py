@@ -13,18 +13,26 @@ _META = {"t": 0.0, "v": None}
 # 大宗商品：保留（黄金、白银、铂、钯、原油、天然气、铜）
 COMMODITY = {
     "XAU", "XAG", "XPT", "XPD",                      # 贵金属
-    "OIL", "USOIL", "UKOIL", "CL", "BRENT",          # 原油
+    "OIL", "USOIL", "UKOIL", "CL", "BRENT", "BZ",    # 原油（BZ = 布伦特）
     "NG", "NATGAS", "GAS",                           # 天然气
     "COPPER", "HG", "ALU", "ALUMINUM", "ZINC",       # 工业金属
 }
 
-# 股票 / ETF 代币：剔除
+# 股票 / ETF 代币：剔除（这些标的不在 24 小时连续交易，波动和流动性跟 crypto 完全不同，
+# 也不在回测样本里）
+#
+# 教训（2026-12-07 06:40）：这份表最初是「按常见美股 ticker 猜的」，和 OKX 实际上架的
+# instId 对不上——OKX 上叫 SPCX 不叫 SPACEX、叫 SKHY 不叫 SKHYNIX。结果股票代币
+# SPCX/SAMSUNG/SKHY/MU/MSTU/SNXX 混进了成交额前 100 的池子，还被开过单。
+# 以后再看到池子里有「价格很高、成交额不高、代码像美股」的品种，先加进这里。
 STOCK = {
     "MSTR", "NVDA", "AAPL", "TSLA", "MSFT", "AMZN", "GOOGL", "GOOG", "META",
     "AMD", "INTC", "NFLX", "BABA", "TSM", "PLTR", "COIN", "HOOD", "SPY", "QQQ",
     "SNDK", "SKHYNIX", "CRCL", "SOXS", "SOXL", "TQQQ", "SQQQ",
     "IBIT", "BITO", "FBTC", "GBTC",                  # 加密 ETF 也是股票
     "ANTHROPIC", "OPENAI", "SPACEX", "STRIPE",
+    # 2026-12-07 按 OKX 实际 instId 补齐（原来是猜的名字，漏掉了）：
+    "SPCX", "SAMSUNG", "SKHY", "MU", "MSTU", "SNXX",
 }
 
 
