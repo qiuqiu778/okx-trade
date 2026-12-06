@@ -354,6 +354,14 @@ def main():
                     "scan_top": stx.get("scan_top"),
                     "flow": stx.get("flow"),
                     "attr": attribution(stx.get("trades") or []),
+                    "shadow": {"stats": (stx.get("shadow") or {}).get("stats"),
+                               "open": [{"inst": x.get("inst"), "side": x.get("side"),
+                                         "entry": x.get("entry")}
+                                        for x in ((stx.get("shadow") or {}).get("open") or [])],
+                               "recent": [{"inst": t.get("inst"), "side": t.get("side"),
+                                           "pnl": t.get("pnl")}
+                                          for t in ((stx.get("shadow") or {}).get("trades") or [])[-5:]],
+                               "updated": (stx.get("shadow") or {}).get("updated")},
                     "maker_skip": stx.get("maker_skip"),
                     **extra,
                 })
