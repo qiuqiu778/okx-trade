@@ -127,14 +127,26 @@ def fee_block(api):
                        {"instType": "SWAP", "limit": "100",
                         "begin": str((now - 86400) * 1000),
                         "end": str(now * 1000)})
+    # 名义必须乘 ctVal：张数不是币数，不折算会把费率算小 10-100 倍
+    try:
+        ctval = {k: v["ctVal"] for k, v in U.swap_meta(api).items()}
+    except Exception:
+        ctval = {}
     n = len(rows)
     fee = sum(float(r.get("fee") or 0) for r in rows)
-    gross = sum(abs(float(r.get("fillSz") or 0) * float(r.get("fillPx") or 0)) for r in rows)
+    gross = 0.0
+    for r in rows:
+        cv = ctval.get(r.get("instId"), 0.0)
+        if cv > 0:
+            gross += abs(float(r.get("fillSz") or 0) * cv * float(r.get("fillPx") or 0))
     maker = sum(1 for r in rows if (r.get("execType") or "") == "M")
+    fee_m = sum(float(r.get("fee") or 0) for r in rows if (r.get("execType") or "") == "M")
+    fee_t = sum(float(r.get("fee") or 0) for r in rows if (r.get("execType") or "") == "T")
     return {"n": n, "capped": n >= 100, "window_min": 1440,
             "fee": round(fee, 4), "gross": round(gross, 1),
             "maker": maker, "taker": n - maker,
             "maker_ratio": round(maker / n, 3) if n else None,
+            "fee_maker": round(fee_m, 4), "fee_taker": round(fee_t, 4),
             "fee_bps": round(-fee / gross * 1e4, 3) if gross > 0 else None}
 
 
@@ -257,7 +269,8 @@ def main():
                     "positions": [{"inst": iid, "side": p.get("side"),
                                    "lev": p.get("lever"), "sz": abs(p["pos"]),
                                    "avg": p.get("avg_px"), "mark": p.get("mark"),
-                                   "upl": p.get("upl")} for iid, p in pos.items()],
+                                   "liq": p.get("liq"), "upl": p.get("upl")}
+                                  for iid, p in pos.items()],
                     "max_pos": cfg["max_pos"],
                     "rounds": rounds,
                     "uptime_min": round((time.time() - t_start) / 60, 1),
