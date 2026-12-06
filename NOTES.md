@@ -465,3 +465,61 @@ elif kind == "open":
    实盘能做的只是池子里最小合约小的山寨币，等于「同信号、不同标的」。
 
 **开关**：`CFG["entry_mode"]` 改回 `"ema_trend"` 回 4H 版本；改回 `"multi"` 回老信号。
+
+## 2026-12-07 03:45 插件化：更快处理 / 更好决策 / 信号监控 / 分析（先不启动）
+
+**用户指令**：睡觉期间自己优化代码、加需要的插件（必须包含更快处理、更好决策、
+监控信号、分析能力），全部做完但**先不启动脚本**，最后列出插件和优化设计。
+
+### 做法：新增 `plugins/` 插件层（可整体关掉，退回改造前行为）
+| 插件 | 能力 | 关键点 |
+|---|---|---|
+| `fast` | 更快处理 | 30 币 × 3 周期并行抓 + 缓存到下一根收线；合约参数缓存 5 分钟；大盘宽度 1 次 tickers；m15 跳过老的 4H 全池扫描 |
+| `think` | 更好决策 | 震荡市门槛 6/7→7/7；同向仓≥4 否决；滚动期望<0 减半、<-0.2R 暂停；单币 3 笔均<-0.6R 停 24h |
+| `radar` | 信号监控 | 每个币卡在哪道闸、漏斗计数、差 1 票近失 + 后续 4h/24h 走势、停更/裸仓/回撤/手续费告警 |
+| `analysis` | 分析能力 | 真实成交的 R 分布、期望、t 值、Wilson 胜率下界、手续费占毛利、跳空、最大回撤、分组归因、日报 |
+
+### 代码改动
+- `plugins/__init__.py`：Bus + 事件钩子 + 合并规则（need 取最大、decide 否决/仓位相乘）。
+  插件异常只计数不上抛——观测不能拖垮交易。
+- `m15_sig.py`：`last_signal` 拆成 `evaluate`，**把「被哪道闸挡住」说出来**
+  （数据不足/票数不足/ADX<25/4H方向不符/时段外/ATR异常/波动过大），雷达靠它归因。
+- `m15_live.py`：取数改并行 + 复用同一批 1H/4H 算方向（原来每个币额外 2 次请求）；
+  开单前过 `think` 的三道闸；持仓证据补 `sl_loss / sig_price / regime / need / size_mult`。
+- `trader.py`：`CFG["plugins"]`；m15 模式走快速路径（不再先跑 30 币 4H 全池扫描）；
+  `--plugins` 打印插件清单；主循环 sleep 对齐 15 分钟（原来错对齐 4 小时）。
+- `watch.py`：加载插件；`tick / trade_closed / status` 钩子；status.json 增加
+  `radar / alerts / health / analysis / think`；15m 收线后 75 秒内必扫一次。
+- `universe.py`：`swap_meta` 加 5 分钟进程内缓存（一轮原来重复拉 3~4 次）。
+
+### 实测
+- `bench_fast.py`：15 币 × 3 周期、单次 150ms，串行 6.82s → 并行 0.92s，**7.4×**。
+- `plugins_test.py`：50 项全过（假 API、不联网、不下单）。
+- `m15_smoke.py`：12 场景全过（已适配新的 `evaluate` 接口）。
+- `smoke.py` / `ema_smoke.py`：老路径未受影响，全过。
+
+### 没做的事（别误会）
+- **没有启动任何脚本**，没有连 OKX，没有下单。
+- 新增的三道闸默认参数是保守值，**没有回测证据**：它们只是「有数字依据的否决」，
+  上线后先看 `analysis` 的样本，再决定要不要调。`think` 可以整块关掉。
+- 手机端「信号雷达」插件由 app-plugin 队友另做，读 status.json。
+
+### 开关
+- 全部关掉：`CFG["plugins"]["enabled"] = []`
+- 只关某一条：从 enabled 里删名字即可，代码会自动退回原路径。
+
+### 2026-12-07 04:05 手机端「信号雷达」面板（与后端字段对齐）
+
+app-plugin 队友做了 dsh-go 原生插件 `local-signal-radar`（面板 `radar-panel` +
+输入框上方 `radar` 胶囊，`check.mjs --load` 通过、profile 里已 link 安装、HMR 已生效，
+不用重启 App）。它只读 GitHub 上的 `status.json`，缓存 4 分钟防限流。
+
+为了让面板真的有东西显示，后端补了三处对齐：
+- `radar.on_status` 现在把 `state["radar"]` 也塞进 payload（原先只写了 alerts/health）；
+- `radar.top/near_miss/followups` 的 `side` 统一输出 `"long"/"short"`（内部仍用 ±1，
+  面板只认字符串；方向调整用内部 `dir` 字段）；
+- `analysis` 增加 `slippage_bps`（= `entry_gap_bps`，面板读前者）。
+
+契约测试：用后端真实生成的一份 status.json 喂给面板渲染函数，
+v2（可折叠）2059 字节 / v1（老 App）1877 字节都能画，方向、漏斗、近失差票、
+近失回访收益、期望 R、滑点全部有值，无 undefined/NaN。
