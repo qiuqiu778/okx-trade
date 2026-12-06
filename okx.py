@@ -98,7 +98,12 @@ class Okx:
         except json.JSONDecodeError:
             raise OkxError("BADJSON", raw[:300].replace("\n", " "), path)
         if str(js.get("code")) != "0":
-            raise OkxError(js.get("code"), js.get("msg", ""), path)
+            # 下单类接口的顶层 code 常常是 "1"，真正的错误在 data[0].sCode
+            detail = ""
+            for d in (js.get("data") or [])[:1]:
+                if isinstance(d, dict) and d.get("sCode"):
+                    detail = f" sCode={d.get('sCode')} sMsg={d.get('sMsg')}"
+            raise OkxError(js.get("code"), f"{js.get('msg','')}{detail}", path)
         return js.get("data", [])
 
     def public(self, path, params=None):

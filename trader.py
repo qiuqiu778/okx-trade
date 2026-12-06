@@ -248,6 +248,13 @@ def run_once(api, cfg, send, pretend=0.0):
         log("权益为 0，无法开仓（先入金）")
         return
 
+    try:
+        cfgs = api.private("GET", "/api/v5/account/config")
+        if cfgs:
+            log(f"账户模式 posMode={cfgs[0].get('posMode')} acctLv={cfgs[0].get('acctLv')}")
+    except OkxError as e:
+        log(f"读取账户配置失败: {e}")
+
     rows = scan(api, cfg)
     log(f"扫描 {len(rows)} 个币")
     top = sorted(rows, key=lambda r: abs(r["score"]), reverse=True)[:6]
