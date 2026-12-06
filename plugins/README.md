@@ -25,6 +25,26 @@
 | `think` | **更好决策** | `need` / `decide` | 震荡市门槛 6/7→7/7；同向仓 ≥4 否决；滚动期望 <0 仓位减半、<-0.2R 暂停；单币 3 笔均 <-0.6R 停 24 小时 |
 | `radar` | **信号监控** | `candidate` / `cycle_end` / `status` / `tick` | 每个币被哪道闸挡住、漏斗计数、差 1 票的近失机会及后续 4h/24h 走势、数据停更/裸仓/回撤/手续费告警 |
 | `analysis` | **分析能力** | `status` / `trade_closed` | 真实成交的 R 分布、期望 R、t 值、Wilson 胜率下界、盈亏比、手续费占毛利、跳空/滑点、最大回撤、按币/小时/方向/票数/大盘分组、日报 markdown |
+| `indicators` | **可配置策略** | 被 `m15_live` 直接调用 | 36 个指标（OKX 指标设置那一套）每个一个投票；`signal_set: "ind"` 时接管开仓信号，指标/权重/门槛全是配置 |
+
+## 两套信号引擎（`CFG["m15"]["signal_set"]`）
+
+| 值 | 引擎 | 说明 |
+|---|---|---|
+| `"m15"`（默认） | `m15_sig.py` 的 7 因子投票 | 有 2 年 12 币回测证据，扣 9bp 成本 +6.07bp/笔、t=1.92、前后半段同号、6/6 币为正 |
+| `"ind"` | `plugins/indicators.py` 的指标投票 | 36 个指标可自由组合权重/门槛；默认那组实测 **-2.4bp/笔**（比 7 因子差），换它要自己回测过 |
+
+换引擎只改一个字段，开仓、止损、雷达、日志、分析全部复用同一套代码。
+
+## 指标插件（plugins/indicators.py）
+
+- `I.build(df)` → 78 列指标（MA/EMA/WMA/VWMA/BOLL/SAR/超级趋势/唐奇安/VWAP/包络线/AVL/
+  斜率、MACD/PMO/TSI/ROC/MTM/KST/BBP/SMI/RCI/QQE、RSI/KDJ/SKDJ/StochRSI/CCI/WR/PSY、
+  OBV/MFI/PVT/NVI/VR/BRAR/EMV/Mass index、ATR/ADX/DMI）
+- `I.VOTES` → 每个指标一个投票函数，返回 -1/0/+1，按趋势/动量/摆动/量能分组带默认权重
+- `I.evaluate(F, cfg)` → 和 `m15_sig.evaluate` 同结构的信号 dict
+- `I.side_array(F, cfg)` → 回测用的逐 bar 方向数组
+- **因果性有测试**：用前 N 根算出的最后一行必须等于全量算出的第 N 行（`plugins_test_ind.py`）
 
 ## 事件与钩子
 
