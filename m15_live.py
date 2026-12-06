@@ -477,6 +477,11 @@ def trade(api, cfg, send, log=None, now=None):
         st["m15_n"] = int(st.get("m15_n") or 0) + 1
         st.setdefault("m15_seen", {})[iid] = ev["bar_ts"]
         T.save_state(st)
+        # 把刚开的仓写进本轮内存里的 pos，否则同一轮里后面的候选看不到它：
+        # think 的「同方向最多 4 仓」会失效（2026-12-07 实盘就一轮开了 4 个多单）。
+        pos[iid] = {"side": "long" if side > 0 else "short",
+                    "pos": t["sz"] if side > 0 else -t["sz"],
+                    "avg_px": t["price"], "lever": t["lev"], "upl": 0.0}
         P.emit("opened", inst=iid, side=side, detail=t, score=ev["score"], now=now)
         slots -= 1
         left_today -= 1
