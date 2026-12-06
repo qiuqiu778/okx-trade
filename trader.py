@@ -34,12 +34,12 @@ CFG = {
     "max_pos": 10,          # 最多同时持仓
     "margin_pct": 0.05,     # 每单保证金 = 当前权益 × 5%
     "lev_stop_frac": 0.40,  # 止损打满 = 保证金的 40%
-    "lev_min": 3,
+    "lev_min": 20,
     "lev_max": 100,
     "lev_boost": 0.30,      # 信号越强，杠杆最多加 30%
     "lev_mode": "atr",      # atr=按波动率反推 | max=拉满到上限
     "maxlev_sl_frac": 0.60, # max 模式下，止损设在强平距离的 60%
-    "tp_rr": 2.0,           # max 模式下止盈 = 止损 × 2
+    "tp_rr": 3.0,           # 止盈 = 止损 × 3（两种模式统一）
     "max_gross_hi": 10.0,   # max 模式下的总敞口上限（权益倍数）
     "breakeven_r": 1.0,     # 盈利达 1R 后把止损移到开仓价
     "tighten_r": 0.5,       # 短期反向时把止损收紧到 0.5R
@@ -204,6 +204,14 @@ def plan_trade(row, equity, cfg):
         strength = min(1.0, abs(row["score"]) / (thr * 4))
         lev = base * (1 + cfg["lev_boost"] * strength)
         lev = int(round(max(cfg["lev_min"], min(cfg["lev_max"], lev))))
+        # 杠杆有下限后，止损必须收进强平线内侧，否则等于不设止损
+        cap_pct = cfg["maxlev_sl_frac"] / lev
+        if sl_pct > cap_pct:
+            sl_dist = price * cap_pct
+            tp_dist = sl_dist * cfg["tp_rr"]
+            sl_pct = cap_pct
+        else:
+            tp_dist = sl_dist * cfg["tp_rr"]
 
     # 仓位：每次重新按当前权益算 5% 保证金
     margin = equity * cfg["margin_pct"]
