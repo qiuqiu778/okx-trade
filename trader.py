@@ -304,7 +304,9 @@ def scan(api, cfg, pool_ids, held_ids=()):
             price15 = float(c.iloc[-1])
             trig_long = bool(sm15 > 0 or up_cross or price15 > hi20)
             trig_short = bool(sm15 < 0 or dn_cross or price15 < lo20)
-            row = {"instId": iid, "meta": meta[iid],
+            c4 = df4["close"]
+            ret24 = float(c4.iloc[-1] / c4.iloc[-7] - 1) if len(c4) >= 7 else 0.0
+            row = {"instId": iid, "meta": meta[iid], "ret24": ret24,
                    "price": f4["price"], "atr": f4["atr"], "atr15": f15["atr"],
                    "trend": f4["trend"], "momentum": f4["momentum"],
                    "structure": f4["structure"], "volume": f4["volume"],
@@ -849,6 +851,21 @@ def run_once(api, cfg, send, pretend=0.0):
                 mark_closed(iid)
                 pos.pop(iid, None)
 
+    # 1.5) 大盘状态：全市场一起涨/一起跌时，不许逆着做
+    rets = [r.get("ret24", 0.0) for r in rows if r.get("ret24") is not None]
+    avg24 = sum(rets) / len(rets) if rets else 0.0
+    up_ratio = (sum(1 for x in rets if x > 0) / len(rets)) if rets else 0.5
+    regime = "中性"
+    if avg24 >= 0.025 and up_ratio >= 0.65:
+        regime = "普涨"
+    elif avg24 <= -0.025 and up_ratio <= 0.35:
+        regime = "普跌"
+    log(f"大盘：24h 平均 {avg24:+.2%}，上涨占比 {up_ratio:.0%} → {regime}")
+    if regime == "普涨":
+        log("  普涨行情 → 本轮不开新空单（逆势做空是被反弹打爆的主因）")
+    elif regime == "普跌":
+        log("  普跌行情 → 本轮不开新多单")
+
     # 2) 开新仓：顺势优先，趋势中性时才做反转单（仓位打折）
     cands = []
     skip_cnt = {}
@@ -931,6 +948,7 @@ def run_once(api, cfg, send, pretend=0.0):
         gross += t["notional"]
         slots -= 1
     st["last_scan"] = {"t": int(time.time()), "coins": len(rows),
+                       "regime": regime, "avg24": round(avg24, 4),
                        "cands": len(cands), "skips": skip_cnt,
                        "slots": max(0, slots)}
     save_state(st)
