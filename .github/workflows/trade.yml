@@ -1,9 +1,7 @@
 name: okx-trade
 
 on:
-  schedule:
-    # 每小时整点后 5 分钟跑一次：1H 指标每小时刷新，4H 结构每 4 小时变一次
-    - cron: "5 * * * *"
+  # 定时交给 watch.yml 的 24 小时常驻监控（GitHub 定时器在这个账号不触发）
   workflow_dispatch:
     inputs:
       pretend_equity:
