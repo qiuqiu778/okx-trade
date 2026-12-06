@@ -13,8 +13,11 @@
   每整点 05  完整跑一轮 scan + 开新仓
 """
 import argparse
+import base64
+import json
 import os
 import time
+import urllib.request
 from datetime import datetime, timezone
 
 import trader as T
@@ -24,6 +27,40 @@ from okx import Okx, OkxError
 POLL = 30
 ALGO_EVERY = 90
 SIGNAL_EVERY = 300
+STATUS_EVERY = 300      # 每 5 分钟把状态推到仓库 status.json，方便外部实时查看
+
+
+def push_status(payload):
+    """把当前状态写成仓库里的 status.json（走 Contents API）。
+
+    GitHub Actions 的日志要等 job 结束才出来，所以运行中看不了一眼；
+    推这个文件就能随时用 gh api 读到最新的权益/持仓/信号。
+    """
+    tok = os.getenv("GITHUB_TOKEN")
+    repo = os.getenv("GITHUB_REPOSITORY")
+    if not tok or not repo:
+        return
+    path = "status.json"
+    url = f"https://api.github.com/repos/{repo}/contents/{path}"
+    hdr = {"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json",
+           "User-Agent": "okx-watch"}
+    sha = ""
+    try:
+        req = urllib.request.Request(url, headers=hdr)
+        sha = json.loads(urllib.request.urlopen(req, timeout=15).read()).get("sha", "")
+    except Exception:
+        sha = ""
+    body = {"message": "status", "branch": "main",
+            "content": base64.b64encode(
+                json.dumps(payload, ensure_ascii=False).encode()).decode()}
+    if sha:
+        body["sha"] = sha
+    try:
+        req = urllib.request.Request(url, method="PUT", headers=hdr,
+                                     data=json.dumps(body).encode())
+        urllib.request.urlopen(req, timeout=20).read()
+    except Exception as e:
+        T.log(f"  状态推送失败: {type(e).__name__}")
 
 
 def hb(msg):
@@ -51,7 +88,7 @@ def main():
        f"{'真实下单' if enabled else '只监控不下单'}")
     t_start = time.time()
     deadline = t_start + args.max_minutes * 60
-    last_algo = last_signal = 0.0
+    last_algo = last_signal = last_status = 0.0
     last_hour = None
     rounds = 0
 
@@ -105,7 +142,21 @@ def main():
                     except Exception as e:
                         hb(f"信号巡检异常 {type(e).__name__}: {e}")
 
-            # 3) 准点开新仓（每小时 :05 之后一次）
+            # 3) 每 5 分钟把状态推出去
+            if time.time() - last_status >= STATUS_EVERY:
+                last_status = time.time()
+                push_status({
+                    "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "equity": round(eq, 4),
+                    "positions": [{"inst": iid, "side": p.get("side"),
+                                   "lev": p.get("lever"), "sz": abs(p["pos"]),
+                                   "avg": p.get("avg_px")} for iid, p in pos.items()],
+                    "max_pos": cfg["max_pos"],
+                    "rounds": rounds,
+                    "uptime_min": round((time.time() - t_start) / 60, 1),
+                })
+
+            # 4) 准点开新仓（每小时 :05 之后一次）
             now = datetime.now(timezone.utc)
             if now.minute >= 5 and last_hour != (now.date(), now.hour):
                 last_hour = (now.date(), now.hour)
