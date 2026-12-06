@@ -46,6 +46,7 @@ CFG = {
     "bb_n": 48,
     "atr_n": 14,
     "min_score": {"trend": 0.005, "breakout": 0.5, "meanrev": 1.0, "multi": 0.5},
+    "max_gross": 3.0,       # 所有仓位名义合计上限 = 权益 × 3
     "max_dd": 0.35,
 }
 
@@ -281,6 +282,15 @@ def run_once(api, cfg, send, pretend=0.0):
             cands.append((abs(row["score"]), row, sig))
     cands.sort(key=lambda x: x[0], reverse=True)
 
+    # 已有持仓的名义敞口
+    gross = 0.0
+    for iid, p in pos.items():
+        row = next((r for r in rows if r["instId"] == iid), None)
+        if row:
+            gross += abs(p["pos"]) * row["meta"]["ctVal"] * row["price"]
+    gross_cap = equity * cfg["max_gross"]
+    log(f"已有名义敞口 {gross:,.2f} / 上限 {gross_cap:,.2f} U")
+
     slots = cfg["max_pos"] - len(pos)
     log(f"候选 {len(cands)} 个，可用名额 {max(0, slots)} 个")
 
@@ -291,6 +301,10 @@ def run_once(api, cfg, send, pretend=0.0):
         if t is None:
             log(f"  {row['instId']:20} 跳过：{why}")
             continue
+        if gross + t["notional"] > gross_cap:
+            log(f"  {row['instId']:20} 跳过：总敞口超上限 "
+                f"({gross+t['notional']:,.1f} > {gross_cap:,.1f} U)")
+            continue
         log(f"  {row['instId']:20} {row['price']:>13,.4f} {'多' if sig>0 else '空'} "
             f"{t['sz']:g} 张 {t['lev']}x 名义 {t['notional']:,.2f} "
             f"保证金 {t['margin']:,.2f} TP {t['tp']:,.6g} SL {t['sl']:,.6g}")
@@ -300,6 +314,7 @@ def run_once(api, cfg, send, pretend=0.0):
             except OkxError as e:
                 log(f"    下单失败: {e}")
                 continue
+        gross += t["notional"]
         slots -= 1
     if not send:
         log("DRY-RUN：以上是计划，没有下单")
