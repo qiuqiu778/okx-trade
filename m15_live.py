@@ -436,8 +436,11 @@ def trade(api, cfg, send, log=None, now=None):
             slots -= 1
             continue
         try:
-            ok = T.open_position(api, row, t, {**cfg, "maker_only": False,
-                                               "maker_wait_sec": 3})
+            # 只做 maker：post_only 挂 8 秒，不成交就放弃这一笔，绝不追市价。
+            # 来回成本从 9bp（maker 开 + 市价平）降到 4.5bp（maker 开 + maker 止盈），
+            # 在当前期望只有几个 bp 的情况下，这半笔成本就是盈亏的分界。
+            ok = T.open_position(api, row, t, {**cfg, "maker_only": True,
+                                               "maker_wait_sec": 8})
         except Exception as e:
             _log(log, f"    下单异常 {type(e).__name__}: {e}")
             try:
