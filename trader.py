@@ -614,7 +614,8 @@ def main():
             sl = rnd_px(sl, m["tickSz"]); tp = rnd_px(tp, m["tickSz"])
             algo = {"instId": iid, "tdMode": "cross",
                     "side": "sell" if p.get("side") == "long" else "buy",
-                    "ordType": "conditional", "sz": fs(abs(p["pos"]) / m["ctVal"]),
+                    "ordType": "conditional",
+                    "sz": fs(rnd_down(abs(p["pos"]), m["lotSz"])),
                     "tpTriggerPx": fs(tp), "tpOrdPx": "-1",
                     "slTriggerPx": fs(sl), "slOrdPx": "-1", "reduceOnly": "true"}
             if HEDGE["on"]:
