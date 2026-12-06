@@ -236,9 +236,10 @@ def run_once(api, cfg, send, pretend=0.0):
         if send:
             try:
                 open_position(api, row, t, cfg)
-                slots -= 1
             except OkxError as e:
                 log(f"    下单失败: {e}")
+                continue
+        slots -= 1   # dry-run 也要扣名额，否则会把所有候选都列出来
     if not send:
         log("DRY-RUN：以上是计划，没有下单")
 
