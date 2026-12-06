@@ -353,14 +353,14 @@ def _protect_m15(api, iid, t, meta, log, send=True):
 
 # ---------------- 主循环 ----------------
 def _rank(ev):
-    """名额不够时怎么挑：票数优势 > 趋势强度(ADX) > 波动(ATR%)。
+    """名额不够时怎么挑：ADX 高的先上，同 ADX 取波动(ATR%)小的。
 
-    为什么不是只看分数：need=6 之后大部分候选都是 6 分，同分时按 ADX 看趋势是真强
-    还是勉强过线，最后按 ATR 看同样的止损距离能换到多大的 R（波动越大，成本占比越低）。
+    依据（12 币 2 年、need=6、成本 4.5bp，按 R 口径）：
+      · ADX 每高 1 个标准差，期望 R +0.044（t=+2.49）→ 趋势强的是好单
+      · ATR 最高四分位 R = -0.026（最差），回归系数 -0.045（t=-2.69）→ 波动大的反而差
+      · 7/7 的 R = +0.006，6/7 是 +0.041 → 票数高低没有预测力，不再参与排序
     """
-    return (abs(float(ev.get("score") or 0)),
-            float(ev.get("adx") or 0),
-            float(ev.get("atr_pct") or 0))
+    return (float(ev.get("adx") or 0), -float(ev.get("atr_pct") or 0))
 
 
 def trade(api, cfg, send, log=None, now=None):

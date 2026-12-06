@@ -674,13 +674,13 @@ def test_protect_m15():
 # ---------------- 12) 名额不足时的择优 ----------------
 def test_rank():
     print("\n[12] 名额不足时的择优顺序")
-    low = {"score": 6, "adx": 18, "atr_pct": 0.010}
-    high = {"score": 6, "adx": 35, "atr_pct": 0.008}
-    best = {"score": 7, "adx": 10, "atr_pct": 0.002}
-    order = sorted([low, high, best], key=m15_live._rank, reverse=True)
-    ok("先比票数：7 票排第一", order[0] is best)
-    ok("同票再比 ADX：趋势强的先上", order[1] is high and order[2] is low,
-       str([m15_live._rank(x) for x in order]))
+    low_atr = {"score": 6, "adx": 30, "atr_pct": 0.005}
+    high_atr = {"score": 6, "adx": 30, "atr_pct": 0.020}
+    weak = {"score": 7, "adx": 18, "atr_pct": 0.001}
+    order = sorted([high_atr, low_atr, weak], key=m15_live._rank, reverse=True)
+    ok("ADX 高的排第一", order[0] is low_atr, str([m15_live._rank(x) for x in order]))
+    ok("同 ADX 时 ATR 小的优先", order[1] is high_atr, str([m15_live._rank(x) for x in order]))
+    ok("7 票但 ADX 低 → 排最后（票数不再参与排序）", order[2] is weak)
 
 
 # ---------------- 13) 策略插件 ----------------

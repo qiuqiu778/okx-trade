@@ -40,7 +40,8 @@ class M15Strategy(Strategy):
                 "max_trades_day": int(mc.get("max_trades_day") or 0),
                 "max_pos": int((self.cfg or {}).get("max_pos") or 0),
                 "scan_all": bool((self.cfg or {}).get("scan_all")),
-                "scan_min": 5}
+                "scan_min": 5,
+                "rank": "adx_desc,atr_asc"}
 
     def daily_cap(self):
         return int(self.mc.get("max_trades_day") or 0) or None
@@ -94,10 +95,13 @@ class M15Strategy(Strategy):
         return out
 
     def rank(self, cand):
+        """名额不够时谁先上：ADX 高的优先，同 ADX 取 ATR 小的。
+
+        2026-12-07 用 12 币 2 年数据验证过：ADX 越高期望越好（+0.044R/σ，t=2.49），
+        ATR 越高越差（-0.045R/σ，t=-2.69），票数 6 vs 7 没有预测力（+0.041 vs +0.006R）。
+        """
         ev = cand["ev"]
-        return (abs(float(ev.get("score") or 0)),
-                float(ev.get("adx") or 0),
-                float(ev.get("atr_pct") or 0))
+        return (float(ev.get("adx") or 0), -float(ev.get("atr_pct") or 0))
 
     def plan(self, cand, ctx):
         ev = cand["ev"]
