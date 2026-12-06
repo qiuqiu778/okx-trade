@@ -226,6 +226,42 @@ def attribution(trades):
             "by_hits": agg(lambda t: t.get("hits"))}
 
 
+
+def strategy_block(stx, cfg=None):
+    """当前策略 + 影子策略的摘要，给面板显示用。"""
+    out = {"name": None, "label": "", "params": {}, "shadow": []}
+    try:
+        import strategies as ST
+        cfg = cfg or T.CFG
+        name = cfg.get("strategy") or "m15"
+        st = ST.get(name, cfg)
+        out.update({"name": name, "label": st.label, "params": st.params()})
+    except Exception:
+        pass
+    try:
+        import strategies.shadow as SH
+        out["shadow"] = SH.summary(stx)
+    except Exception:
+        pass
+    return out
+
+
+def shadow_payload(stx):
+    """老面板的 shadow 字段改成读影子策略的账本（原来那套在 m15 模式下永远是空的）。"""
+    try:
+        import strategies.shadow as SH
+        rows = SH.summary(stx)
+        if not rows:
+            return {"stats": None, "open": [], "recent": [], "updated": None}
+        s = rows[0]
+        return {"stats": {"n": s["n"], "win": s["win"], "mean": s["mean"],
+                          "sum": s["sum"], "open": s["open"]},
+                "open": [], "recent": s["recent"], "updated": s["updated"],
+                "strategy": s["name"]}
+    except Exception:
+        return {"stats": None, "open": [], "recent": [], "updated": None}
+
+
 def fee_block(api):
     """最近 24 小时的成交成本：笔数、名义、手续费、maker 占比。
 
@@ -414,14 +450,8 @@ def main():
                     "flow": stx.get("flow"),
                     "attr": attribution(stx.get("trades") or []),
                     "daily": (daily_ledger(stx, eq) or {}),
-                    "shadow": {"stats": (stx.get("shadow") or {}).get("stats"),
-                               "open": [{"inst": x.get("inst"), "side": x.get("side"),
-                                         "entry": x.get("entry")}
-                                        for x in ((stx.get("shadow") or {}).get("open") or [])],
-                               "recent": [{"inst": t.get("inst"), "side": t.get("side"),
-                                           "pnl": t.get("pnl")}
-                                          for t in ((stx.get("shadow") or {}).get("trades") or [])[-5:]],
-                               "updated": (stx.get("shadow") or {}).get("updated")},
+                    "shadow": shadow_payload(stx),
+                    "strategy": strategy_block(stx, cfg),
                     "maker_skip": stx.get("maker_skip"),
                     **extra,
                 }

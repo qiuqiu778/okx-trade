@@ -1,0 +1,142 @@
+"""15m 多指标共振策略（原 m15_live.py 里的信号/计划部分搬过来）。
+
+行为必须和重构前完全一致：同样的 K 线、同样的参数，scan() 选出的候选和
+plan() 算出的下单计划要逐项相同（plugins_test 的 test_strategy_parity 守这条）。
+重构只换了「谁调谁」，没换公式。
+"""
+import m15_sig as S
+
+from . import register
+from .base import Strategy
+
+
+def _dirs_of(row):
+    """从已经抓好的 K 线算 1H / 4H 方向（0 = 数据不够，不参与）。"""
+    d1, d4 = row.get("1H"), row.get("4H")
+    h1 = S.dir_from(d1, 20, 50) if hasattr(d1, "columns") and len(d1) >= 60 else 0.0
+    h4 = S.dir_from(d4, 12, 48) if hasattr(d4, "columns") and len(d4) >= 60 else 0.0
+    return h1, h4
+
+
+@register
+class M15Strategy(Strategy):
+    name = "m15"
+    label = "15m 多指标共振"
+
+    def __init__(self, cfg=None):
+        super().__init__(cfg)
+        self.mc = {**S.P, **((cfg or {}).get("m15") or {})}
+        self.kind_sig = "ind" if str(self.mc.get("signal_set") or "") == "ind" else "m15"
+        self._log = None
+
+    # ---------- 元信息 ----------
+    def params(self):
+        mc = self.mc
+        return {"need": int(mc["need"]), "min_valid": int(mc["min_valid"]),
+                "vol_min": mc.get("vol_min"), "adx_min": mc.get("adx_min"),
+                "sl_mult": mc.get("sl_mult"), "tp_r": mc.get("tp_r"),
+                "hold_h": round(float(mc.get("hold_bars") or 96) * 0.25, 1),
+                "hours_skip": list(mc.get("hours_skip") or ()),
+                "max_trades_day": int(mc.get("max_trades_day") or 0)}
+
+    def daily_cap(self):
+        return int(self.mc.get("max_trades_day") or 0) or None
+
+    def _evaluate(self, df, h1, h4):
+        if self.kind_sig == "ind":
+            import plugins.indicators as IND
+            F = IND.build(df, htf=h1, htf4=h4)
+            return IND.evaluate(F, self.mc.get("ind") or IND.DEFAULT_CFG)
+        f = S.build(df, htf=h1, htf4=h4)
+        return S.evaluate(f, self.mc)
+
+    # ---------- 决策点 ----------
+    def scan(self, ctx):
+        frames, ids, pos = ctx["frames"], ctx["ids"], ctx["pos"]
+        now = ctx["now"]
+        seen = (ctx["st"].get(self.seen_key()) or {})
+        quiet = bool(ctx.get("quiet"))
+        self._log = ctx.get("log")
+        out = []
+        for iid in ids:
+            if iid in pos:
+                continue
+            row = frames.get(iid) or {}
+            df = row.get("15m")
+            if not hasattr(df, "columns") or len(df) < 260:
+                continue
+            try:
+                h1, h4 = _dirs_of(row)
+                if h1 == 0 or h4 == 0:
+                    continue
+                ev = self._evaluate(df, h1, h4)
+            except Exception as e:
+                if self._log:
+                    self._log(f"    {iid} 计算失败 {type(e).__name__}")
+                continue
+            if not quiet:
+                import plugins as P
+                P.emit("candidate", inst=iid, ev=ev, frames=frames,
+                       ret24=(ctx.get("breadth") or {}).get("rets", {}).get(iid), now=now)
+            if not ev.get("ok"):
+                continue
+            bar_ts = ev["bar_ts"]
+            if seen.get(iid) == bar_ts:
+                continue                       # 这根 bar 已经处理过
+            lag = now - (bar_ts + 900)         # 信号 bar 收盘到现在过了多久
+            out.append({"inst": iid, "bar_ts": bar_ts, "ev": ev, "df": df,
+                        "lag_min": lag / 60.0,
+                        "expired": lag > float(self.mc["max_gap_min"]) * 60,
+                        "price": float(df["close"].iloc[-1])})
+        return out
+
+    def rank(self, cand):
+        ev = cand["ev"]
+        return (abs(float(ev.get("score") or 0)),
+                float(ev.get("adx") or 0),
+                float(ev.get("atr_pct") or 0))
+
+    def plan(self, cand, ctx):
+        ev = cand["ev"]
+        return S.plan(int(ev["side"]), cand["price"], ev["atr_pct"], ctx["equity"],
+                      ctx["meta"][cand["inst"]], self.mc)
+
+    def tune(self, breadth):
+        import plugins as P
+        base = int(self.mc["need"])
+        need, why = P.need(base, breadth)
+        if need != base:
+            self.mc = {**self.mc, "need": need}
+            return f"  决策插件调整门槛：{base}/7 → {need}/7  {'；'.join(why)}"
+        return None
+
+    def scale(self, mult):
+        import copy
+        obj = copy.copy(self)
+        obj.mc = {**self.mc, "risk_pct": float(self.mc["risk_pct"]) * float(mult)}
+        return obj
+
+    def describe(self, cand):
+        ev = cand["ev"]
+        return (f"{int(ev['valid'])} 票同向（门槛 {int(ev['need'])}）"
+                f" 得分 {ev['score']:+.1f} {ev.get('bar_close_utc')}Z")
+
+    def annotate(self, cand, log):
+        detail = (cand.get("ev") or {}).get("detail") or {}
+        if log and detail:
+            log("     指标：" + " ".join(f"{k}{v:+d}" for k, v in detail.items()))
+
+    def entry_fields(self, cand, ctx, verdict):
+        ev = cand["ev"]
+        return {"atr_pct": ev.get("atr_pct"), "bar_ts": ev.get("bar_ts"),
+                "hits": int(abs(ev.get("score") or 0)), "score": ev.get("score"),
+                "valid": int(ev.get("valid") or 0), "votes": ev.get("detail"),
+                "need": int(ev.get("need") or 0)}
+
+    def exit_reason(self, info, ctx):
+        t0 = float(info.get("t") or 0)
+        if not t0:
+            return None
+        if ctx["now"] - t0 >= float(self.mc["hold_bars"]) * 900.0:
+            return "时间止损"
+        return None

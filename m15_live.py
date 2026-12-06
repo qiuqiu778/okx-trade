@@ -29,7 +29,7 @@ import trader as T
 import universe as U
 from okx import OkxError
 
-SCAN_SPECS = (("15m", 300), ("1H", 200), ("4H", 120))
+SCAN_SPECS = (("15m", 300), ("1H", 200), ("4H", 200))
 
 
 def _evaluator(cfg):
@@ -364,37 +364,45 @@ def _rank(ev):
 
 
 def trade(api, cfg, send, log=None, now=None):
-    """一轮：时间止损 → 保护巡检 → 残留清理 → 扫 15m 信号开仓。
+    """一轮：出场 → 保护巡检 → 扫信号开仓。策略由 strategies 注册表决定。
 
-    cfg 是 trader.CFG（账户级：max_pos / 池子），
-    mc 是策略级参数（S.P 被 cfg["m15"] 覆盖）。
+    cfg 是 trader.CFG（账户级：max_pos / 池子 / strategy / shadow）。
+    策略只负责「算」；这里的执行层统一负责名额/日限额、下单、追单、补保护、平仓。
     """
-    mc = {**S.P, **(cfg.get("m15") or {})}
+    import strategies as ST
+    import strategies.shadow as SHMOD
     now = float(now if now is not None else time.time())   # 测试可以注入固定时间
-    hold_sec = float(mc["hold_bars"]) * 900.0
     st = T.load_state()
     P.attach_state(st)
     held = st.get("pos") or {}
     pos = T.current_positions(api)
     opened = closed = 0
     fast = P.get("fast")
-    sig_kind = _evaluator({**mc, "signal_set": mc.get("signal_set")})
     P.emit("cycle_start", now=now)
+    try:
+        strat = ST.get(cfg.get("strategy") or "m15", cfg)
+    except Exception as e:
+        _log(log, f"  策略加载失败 {type(e).__name__}: {e} → 本轮不开新仓")
+        strat = None
 
-    # ---- 1) 持满 24 小时 → 时间止损 ----
+    # ---- 1) 主动出场：按仓位记录里的策略名找对应策略 ----
     for iid, p in list(pos.items()):
         info = held.get(iid) or {}
-        if info.get("strategy") != "m15":
+        sname = info.get("strategy")
+        if not sname:
+            continue                       # 不是策略开的仓，不动它
+        why = None
+        try:
+            stg = strat if (strat is not None and strat.name == sname) else ST.get(sname, cfg)
+            why = stg.exit_reason(info, {"now": now, "pos": pos, "st": st})
+        except Exception as e:
+            _log(log, f"  {iid} 出场判断异常 {type(e).__name__}: {e}")
+        if not why:
+            mins = (now - float(info.get("t") or now)) / 60.0
+            _log(log, f"  {iid:20} 持 {mins:.0f} 分钟，还没到出场条件")
             continue
-        t0 = float(info.get("t") or 0)
-        if not t0:
-            continue
-        mins = (now - t0) / 60.0
-        if now - t0 < hold_sec:
-            _log(log, f"  {iid:20} 持 {mins:.0f} 分钟，未到 24 小时")
-            continue
-        _log(log, f"  {iid:20} 持满 {mins/60:.1f} 小时 → 时间止损平仓")
-        if send and _close(api, iid, p, log, "（时间止损）"):
+        _log(log, f"  {iid:20} {why} → 平仓")
+        if send and _close(api, iid, p, log, f"（{why}）"):
             pos.pop(iid, None)
             closed += 1
 
@@ -415,17 +423,21 @@ def trade(api, cfg, send, log=None, now=None):
     if slots <= 0:
         _log(log, f"  名额已满（{len(pos)}/{cfg.get('max_pos')}）→ 本轮只扫不开")
 
-    # 每日开仓笔数上限：15m 信号多，不掐住的话手续费会吃掉一切
     today = time.strftime("%Y-%m-%d", time.gmtime(now))
-    if st.get("m15_day") != today:
-        st["m15_day"], st["m15_n"] = today, 0
-        T.save_state(st)
-    st["m15_cap"] = int(mc["max_trades_day"])
-    left_today = int(mc["max_trades_day"]) - int(st.get("m15_n") or 0)
-    can_open = slots > 0
-    if left_today <= 0:
-        _log(log, f"  今日已开 {st.get('m15_n')} 笔，达到上限 {mc['max_trades_day']} → 只扫不开")
-        can_open = False
+    cap = strat.daily_cap() if strat is not None else None
+    left_today = 10 ** 9
+    can_open = bool(strat) and slots > 0
+    if strat is not None:
+        day_key, n_key = f"{strat.name}_day", f"{strat.name}_n"
+        if st.get(day_key) != today:
+            st[day_key], st[n_key] = today, 0
+            T.save_state(st)
+        if cap:
+            st[f"{strat.name}_cap"] = int(cap)
+            left_today = int(cap) - int(st.get(n_key) or 0)
+            if left_today <= 0:
+                _log(log, f"  今日已开 {st.get(n_key)} 笔，达到上限 {cap} → 只扫不开")
+                can_open = False
 
     equity = api.balance_usdt()
     pool, _ = T.get_pool(api, cfg, st)
@@ -436,12 +448,17 @@ def trade(api, cfg, send, log=None, now=None):
 
     # 大盘宽度：1 次 tickers。既给决策插件用（震荡市提门槛），也给日志。
     breadth = _breadth(api, set(ids), fast)
-    need, nd_why = P.need(int(mc["need"]), breadth)
-    if need != int(mc["need"]):
-        _log(log, f"  决策插件调整门槛：{int(mc['need'])}/7 → {need}/7  {'；'.join(nd_why)}")
-    mc = {**mc, "need": need}
-    _log(log, f"  扫 {len(ids)} 个币的 15m 信号（门槛：{need}/7 指标同向，"
-              f"大盘 {breadth['regime']}）")
+    need = 0
+    if strat is not None:
+        try:
+            tune = strat.tune(breadth)
+            if tune:
+                _log(log, tune)
+        except Exception as e:
+            _log(log, f"  策略调参异常 {type(e).__name__}: {e}")
+        need = int(getattr(strat, "mc", {}).get("need") or 0)
+    _log(log, f"  扫 {len(ids)} 个币的 {strat.label if strat else '（无策略）'} 信号"
+              f"（大盘 {breadth['regime']}）")
 
     # 并行抓 K 线（fast 插件）；一次拿全 15m/1H/4H
     t0 = time.time()
@@ -451,101 +468,105 @@ def trade(api, cfg, send, log=None, now=None):
         _log(log, f"  并行取数 {len(ids)} 币 × 3 周期：{dt*1000:.0f} ms"
                   f"（缓存命中 {fast.cache.hit} / 未命中 {fast.cache.miss}）")
 
-    seen = st.get("m15_seen") or {}
+    ctx = {"ids": ids, "frames": frames, "meta": meta, "pos": pos,
+           "equity": equity, "breadth": breadth, "now": now, "st": st,
+           "cfg": cfg, "log": log, "quiet": False}
     cands = []
-    for iid in ids:
-        if iid in pos:
-            continue
-        row = frames.get(iid) or {}
-        df = row.get("15m")
-        if not hasattr(df, "columns") or len(df) < 260:
-            continue
+    if strat is not None:
         try:
-            h1, h4 = _dirs_of(row)
-            if h1 == 0 or h4 == 0:
-                continue
-            ev = _sig_of(sig_kind, df, h1, h4, mc)
+            cands = strat.scan(ctx) or []
         except Exception as e:
-            _log(log, f"    {iid} 计算失败 {type(e).__name__}")
-            continue
-        P.emit("candidate", inst=iid, ev=ev, frames=frames, ret24=breadth["rets"].get(iid),
-               now=now)
-        if not ev.get("ok"):
-            continue
-        bar_ts = ev["bar_ts"]
-        if seen.get(iid) == bar_ts:
-            continue                       # 这根 bar 已经处理过
-        lag = now - (bar_ts + 900)         # 信号 bar 收盘到现在过了多久
-        if lag > float(mc["max_gap_min"]) * 60:
-            st.setdefault("m15_seen", {})[iid] = bar_ts   # 过期就不再追，免得每轮重复算
-            _log(log, f"    {iid:20} 信号已过期 {lag/60:.0f} 分钟 → 不追")
-            continue
-        cands.append((_rank(ev), iid, ev, df))
+            _log(log, f"  策略扫描异常 {type(e).__name__}: {e} → 本轮不开新仓")
+            cands = []
+    # 过期的信号记进 seen，免得每轮重复算；剩下的才是真候选
+    expired = [c for c in cands if c.get("expired")]
+    cands = [c for c in cands if not c.get("expired")]
+    for c in expired:
+        st.setdefault(strat.seen_key(), {})[c["inst"]] = c["bar_ts"]
+        _log(log, f"    {c['inst']:20} 信号已过期 {float(c.get('lag_min') or 0):.0f} 分钟 → 不追")
 
     # 一轮结束：把漏斗/近失交给雷达插件（它负责写 state["radar"]）
     P.emit("cycle_end", need=need, frames=frames, state=st, now=now)
     T.save_state(st)
 
-    # 名额有限时先挑质量最高的：票数 > ADX > 波动（见 _rank）
-    cands.sort(key=lambda x: x[0], reverse=True)
+    # ---- 3b) 影子策略：只记账，不下单 ----
+    shadow_res = []
+    for sname in (cfg.get("shadow") or []):
+        try:
+            sg = ST.get(sname, cfg)
+            sc = sg.scan({**ctx, "quiet": True}) or []
+            prices = {}
+            for iid, row in frames.items():
+                df = row.get("15m")
+                if hasattr(df, "columns") and len(df):
+                    prices[iid] = float(df["close"].iloc[-1])
+            shadow_res.append(SHMOD.advance(st, sg, sc, {**ctx, "prices": prices}))
+        except Exception as e:
+            _log(log, f"  影子策略 {sname} 异常 {type(e).__name__}: {e}")
+    if shadow_res:
+        T.save_state(st)
+
+    # 名额有限时先挑质量最高的（排序规则由策略给：票数 > ADX > 波动）
+    if strat is not None:
+        cands.sort(key=lambda c: strat.rank(c), reverse=True)
     if not cands:
-        _log(log, "  本轮没有满足条件的 15m 共振信号")
+        _log(log, "  本轮没有满足条件的信号")
     if not can_open:
         return {"opened": 0, "closed": closed, "slots": max(0, slots),
-                "need": int(need), "breadth": breadth}
+                "need": int(need), "breadth": breadth,
+                "strategy": strat.name if strat else None, "shadow": shadow_res}
+
     take = max(0, min(slots, left_today))
     if take and len(cands) > take:
         tail = cands[take:]
         _log(log, f"  本轮 {len(cands)} 个候选 > 剩余名额 {take}"
-                  f" → 按 票数>ADX>波动 择优，先上 "
-                  f"{'、'.join(x[1].split('-')[0] for x in cands[:take])}")
+                  f" → 按策略优先级择优，先上 "
+                  f"{'、'.join(c['inst'].split('-')[0] for c in cands[:take])}")
         if len(tail) <= 4:
             _log(log, "    排队（名额空出来下一轮还能上）："
-                      + "、".join(f"{x[1].split('-')[0]}({int(x[2]['valid'])}票"
-                                  f"/ADX{float(x[2].get('adx') or 0):.0f})" for x in tail))
-    for rk, iid, ev, df in cands:
+                      + "、".join(c['inst'].split('-')[0] for c in tail))
+    for c in cands:
         if slots <= 0 or left_today <= 0:
             break                          # 名额不够：不标记 seen，下一轮名额空出来还能上
-        st.setdefault("m15_seen", {})[iid] = ev["bar_ts"]
+        iid = c["inst"]
+        st.setdefault(strat.seen_key(), {})[iid] = c["bar_ts"]
         T.save_state(st)
-        side = int(ev["side"])
-        price = float(df["close"].iloc[-1])
+        ev = c.get("ev") or {}
+        side = int(c.get("side") or ev.get("side") or 0)
+        price = float(c["price"])
 
         # 决策插件：滚动期望 / 同向相关 / 单币失效。任何一条否决就不开。
-        verdict = P.decide(inst=iid, side=side, score=ev["score"], meta=meta[iid],
-                           equity=equity, pos=pos, state=st, atr_pct=ev["atr_pct"],
-                           breadth=breadth, now=now)
+        verdict = P.decide(inst=iid, side=side, score=float(ev.get("score") or 0),
+                           meta=meta[iid], equity=equity, pos=pos, state=st,
+                           atr_pct=ev.get("atr_pct"), breadth=breadth, now=now)
         if verdict["veto"]:
             _log(log, f"  {iid:20} 决策插件否决：{verdict['veto']}")
             continue
-        mc_use = mc
+        stg_use = strat
         if abs(verdict["size_mult"] - 1.0) > 1e-6:
-            mc_use = {**mc, "risk_pct": float(mc["risk_pct"]) * verdict["size_mult"]}
-            _log(log, f"  {iid:20} 仓位缩放 ×{verdict['size_mult']:g}"
-                      f"（{'；'.join(verdict['reasons'])}）")
+            try:
+                stg_use = strat.scale(verdict["size_mult"])
+                _log(log, f"  {iid:20} 仓位缩放 ×{verdict['size_mult']:g}"
+                          f"（{'；'.join(verdict['reasons'])}）")
+            except Exception as e:
+                _log(log, f"  {iid:20} 仓位缩放失败 {type(e).__name__}: {e}")
 
-        t, why = S.plan(side, price, ev["atr_pct"], equity, meta[iid], mc_use)
+        t, why = stg_use.plan(c, ctx)
         if t is None:
             _log(log, f"  {iid:20} 跳过：{why}")
             continue
-        _log(log, f"  {iid:20} {'多' if side > 0 else '空'} 信号 "
-                  f"{int(ev['valid'])} 票同向（门槛 {int(ev['need'])}）"
-                  f" 得分 {ev['score']:+.1f}"
-                  f" {ev['bar_close_utc']}Z | "
-                  f"{t['sz']:g} 张 {t['lev']}x "
-                  f"名义 {t['notional']:,.2f} 保证金 {t['margin']:,.2f} | "
+        _log(log, f"  {iid:20} {'多' if side > 0 else '空'} 信号 {strat.describe(c)} | "
+                  f"{t['sz']:g} 张 {t['lev']}x 名义 {t['notional']:,.2f} "
+                  f"保证金 {t['margin']:,.2f} | "
                   f"SL {t['sl_pct']:.2%}({t['sl_loss']:.3f}U) TP {t['tp_pct']:.2%}")
-        _log(log, "     指标：" + " ".join(f"{k}{v:+d}" for k, v in (ev.get("detail") or {}).items()))
+        strat.annotate(c, log)
         row = {"instId": iid, "meta": meta[iid]}
         if not send:
             slots -= 1
             continue
         try:
-            # 只做 maker：post_only 挂 8 秒，不成交就放弃这一笔，绝不追市价。
-            # 来回成本从 9bp（maker 开 + 市价平）降到 4.5bp（maker 开 + maker 止盈），
-            # 在当前期望只有几个 bp 的情况下，这半笔成本就是盈亏的分界。
-            # 只做 maker + 追单：每次挂 4 秒，不成交就刷新盘口再挂，最多 3 次。
-            # 全程 post_only，成本 0.02%；追不到才放弃（绝不转市价）。
+            # 只做 maker：post_only 挂单，不成交就刷新盘口再挂，最多 3 次；
+            # 追不到就放弃这一笔，绝不转市价（成本从 9bp 降到 4.5bp 的关键）。
             ok = T.open_position(api, row, t, {**cfg, "maker_only": True,
                                                "maker_chase": 3,
                                                "maker_wait_sec": 4})
@@ -570,31 +591,31 @@ def trade(api, cfg, send, log=None, now=None):
         st = T.load_state()
         P.attach_state(st)
         pp = st.setdefault("pos", {}).setdefault(iid, {})
-        pp.update({"t": int(now), "strategy": "m15", "sl_pct": t["sl_pct"],
-                   "tp_pct": t["tp_pct"], "atr_pct": ev["atr_pct"],
-                   "bar_ts": ev["bar_ts"], "side": "long" if side > 0 else "short",
+        pp.update({"t": int(now), "strategy": strat.name, "sl_pct": t["sl_pct"],
+                   "tp_pct": t["tp_pct"], "side": "long" if side > 0 else "short",
                    "lev": t["lev"], "sl_dist": t["sl_dist"], "tp_dist": t["tp_dist"],
-                   # ↓ 归因用：止损金额（算 R 的分母）、信号价（算跳空/滑点）、
-                   #   票数与大盘状态（按什么条件赚的）
+                   # ↓ 归因用：止损金额（算 R 的分母）、信号价（算跳空/滑点）
                    "sl_loss": t["sl_loss"], "sig_price": float(price),
-                   "hits": int(abs(ev["score"])), "score": ev["score"],
-                   "valid": int(ev["valid"]), "votes": ev.get("detail"),
-                   "regime": breadth["regime"], "need": int(need),
-                   "size_mult": verdict["size_mult"]})
-        st["m15_n"] = int(st.get("m15_n") or 0) + 1
-        st.setdefault("m15_seen", {})[iid] = ev["bar_ts"]
+                   "regime": breadth["regime"], "size_mult": verdict["size_mult"]})
+        pp.update(strat.entry_fields(c, ctx, verdict))
+        n_key = f"{strat.name}_n"
+        st[n_key] = int(st.get(n_key) or 0) + 1
+        st.setdefault(strat.seen_key(), {})[iid] = c["bar_ts"]
         T.save_state(st)
         # 把刚开的仓写进本轮内存里的 pos，否则同一轮里后面的候选看不到它：
         # think 的「同方向最多 4 仓」会失效（2026-12-07 实盘就一轮开了 4 个多单）。
         pos[iid] = {"side": "long" if side > 0 else "short",
                     "pos": t["sz"] if side > 0 else -t["sz"],
                     "avg_px": t["price"], "lever": t["lev"], "upl": 0.0}
-        P.emit("opened", inst=iid, side=side, detail=t, score=ev["score"], now=now)
+        P.emit("opened", inst=iid, side=side,
+               detail={**t, "strategy": strat.name}, score=float(ev.get("score") or 0),
+               now=now)
         slots -= 1
         left_today -= 1
         opened += 1
     return {"opened": opened, "closed": closed, "slots": max(0, slots),
-            "need": need, "breadth": breadth}
+            "need": need, "breadth": breadth,
+            "strategy": strat.name if strat else None, "shadow": shadow_res}
 
 
 def scan_signals(api, cfg, send=False, log=None):

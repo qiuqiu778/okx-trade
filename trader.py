@@ -37,6 +37,9 @@ STOP_FILE = "STOP_TRADING"
 STATE_FILE = "state.json"
 
 CFG = {
+    # ===== 策略插件（strategies/ 注册表）=====
+    "strategy": "m15",          # 主动略：m15 = 15m 多指标共振；ema = 4H EMA48/144
+    "shadow": ["ema"],          # 影子策略：只记账、不下单，用来和主动略同屏对比
     "top_n": 50,
     "n_major": 8,           # 主流几个
     "n_alt": 92,            # 山寨几个（合计 100 个，只剔除股票代币；用户 2026-12-07 要求扫前 100）

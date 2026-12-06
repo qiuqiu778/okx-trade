@@ -683,6 +683,85 @@ def test_rank():
        str([m15_live._rank(x) for x in order]))
 
 
+# ---------------- 13) 策略插件 ----------------
+def test_strategy():
+    print("\n[13] 策略插件：注册表 / 等价性 / 容错 / 影子")
+    import strategies as ST
+    ok("注册表：m15 + ema", set(ST.names()) >= {"m15", "ema"}, ST.names())
+
+    api = FakeApi(latency=0.0)
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    tmp = tempfile.mkdtemp(prefix="okxgrid-strat-")
+    old_state, old_stop = T.STATE_FILE, T.STOP_FILE
+    T.STATE_FILE, T.STOP_FILE = os.path.join(tmp, "state.json"), os.path.join(tmp, "STOP")
+    try:
+        P.reset()
+        P.load({"enabled": []}, api, None)
+        cfg = {**T.CFG, "entry_mode": "m15"}
+        cfg["m15"] = {**T.CFG["m15"], "hours": (0, 24), "hours_skip": (), "max_gap_min": 999.0}
+        strat = ST.get("m15", cfg)
+        ids = list(api.ids)
+        frames = {iid: {"15m": api.candles(iid, "15m", 300),
+                        "1H": api.candles(iid, "1H", 200),
+                        "4H": api.candles(iid, "4H", 200)} for iid in ids}
+        mets = {iid: {"ctVal": 0.1, "lotSz": 1, "minSz": 1,
+                      "tickSz": 0.0001, "maxLev": 100} for iid in ids}
+        stx = {"pos": {}, "m15_seen": {}}
+        ctx = {"ids": ids, "frames": frames, "meta": mets, "pos": {},
+               "equity": 100.0, "breadth": {"rets": {}, "regime": "普涨"},
+               "now": time.time(), "st": stx, "cfg": cfg, "log": None, "quiet": True}
+        got = {c["inst"]: c for c in strat.scan(ctx)}
+        # 独立重算：同一份 K 线直接调 m15_sig，结果必须一样
+        want = {}
+        for iid in ids:
+            row = frames[iid]
+            h1 = S.dir_from(row["1H"], 20, 50)
+            h4 = S.dir_from(row["4H"], 12, 48)
+            ev = S.evaluate(S.build(row["15m"], htf=h1, htf4=h4), strat.mc)
+            if ev.get("ok"):
+                want[iid] = ev
+        ok("候选集合与直接调 m15_sig 一致", set(got) == set(want),
+           f"got={sorted(got)} want={sorted(want)}")
+        same = all(int(got[i]["ev"]["score"]) == int(want[i]["score"])
+                   and got[i]["ev"]["bar_ts"] == want[i]["bar_ts"] for i in got)
+        ok("票数 / 信号 bar 一致", same)
+        if got:
+            iid = sorted(got)[0]
+            t1, _ = strat.plan(got[iid], ctx)
+            t2, _ = S.plan(int(want[iid]["side"]),
+                           float(frames[iid]["15m"]["close"].iloc[-1]),
+                           want[iid]["atr_pct"], 100.0, mets[iid], strat.mc)
+            ok("下单计划（张数/杠杆/止损距离）一致",
+               t1 is not None and t2 is not None and t1["sz"] == t2["sz"]
+               and t1["lev"] == t2["lev"] and abs(t1["sl_dist"] - t2["sl_dist"]) < 1e-9,
+               f"{t1 and (t1['sz'], t1['lev'])} vs {t2 and (t2['sz'], t2['lev'])}")
+
+        # 容错：策略炸了，trade() 不能跟着炸，也不能开单
+        class Boom(ST._REG["m15"]):
+            name = "boom"
+
+            def scan(self, ctx):
+                raise RuntimeError("故意炸")
+        ST.register(Boom)
+        T.save_state({"pool_day": today, "pool": ids, "pos": {},
+                      "hwm": 100.0, "day_start": 100.0})
+        res = m15_live.trade(api, {**cfg, "strategy": "boom", "shadow": []}, send=False)
+        ok("策略异常不影响 trade() 返回", isinstance(res, dict) and res.get("opened") == 0, res)
+        ST._REG.pop("boom", None)
+
+        # 影子：只记账、不下单
+        T.save_state({"pool_day": today, "pool": ids, "pos": {},
+                      "hwm": 100.0, "day_start": 100.0})
+        res3 = m15_live.trade(api, {**cfg, "shadow": ["ema"]}, send=False)
+        st4 = T.load_state()
+        ok("影子策略建了账本", "ema" in (st4.get("shadow2") or {}),
+           list((st4.get("shadow2") or {}).keys()))
+        ok("影子不下单", not (st4.get("pos") or {}) and int(st4.get("m15_n") or 0) == 0,
+           f"pos={list((st4.get('pos') or {}))} m15_n={st4.get('m15_n')}")
+    finally:
+        T.STATE_FILE, T.STOP_FILE = old_state, old_stop
+
+
 def main():
     t0 = time.time()
     print("=" * 60)
@@ -701,6 +780,7 @@ def main():
     test_protect_m15()
     test_chase()
     test_rank()
+    test_strategy()
     print("\n" + "=" * 60)
     print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项，耗时 {time.time()-t0:.1f}s")
     if FAIL:
