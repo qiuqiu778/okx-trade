@@ -67,6 +67,11 @@ CFG = {
     # 10 秒不成交就转市价，等于白等 10 秒还照付 taker 费。
     # 开了这条就「要么挂成 maker，要么放弃这一笔」，不追价。
     "maker_only": True,
+    # 开仓总闸。2026-12-07 用 edge_check.py 在 6 币 180 天上跑了 2060 笔可执行信号：
+    # 毛期望只有 +1.62% 保证金/笔，来回成本 5.60%（0.14% 名义 × 40 倍），
+    # 净 -3.98% 保证金/笔，打平需要 58.2% 胜率而实际只有 48.5%。
+    # 成本是毛期望的 3.4 倍——这不是调参能补的差距，先关掉新开仓保住本金。
+    "halt_entries": True,
     # 反转：回测（6 币 × 2.7 年 4H）显示逆势抄底/摸顶没有正边际，
     # 超买后做空 48H 平均亏 0.5%，所以反转开仓默认关闭，只留开关。
     "rev_entry": True,      # 允许逆势反转单（小仓位、小目标）
@@ -1062,6 +1067,10 @@ def run_once(api, cfg, send, pretend=0.0):
     cap_mult = cfg["max_gross_hi"] if cfg["lev_mode"] == "max" else cfg["max_gross"]
     gross_cap = equity * cap_mult
     log(f"已有名义敞口 {gross:,.2f} / 上限 {gross_cap:,.2f} U")
+
+    if cfg.get("halt_entries"):
+        log(f"开仓闸门关闭（halt_entries）：本轮 {len(cands)} 个候选全部不执行，只做仓位管理")
+        cands = []
 
     slots = cfg["max_pos"] - len(pos)
     log(f"候选 {len(cands)} 个，可用名额 {max(0, slots)} 个")
