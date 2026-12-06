@@ -10,6 +10,10 @@ on:
         description: "试算权益（0 = 用真实余额）"
         required: false
         default: "0"
+      lev_mode:
+        description: "杠杆模式 atr | max"
+        required: false
+        default: "atr"
 
 concurrency:
   group: okx-trade
@@ -48,12 +52,13 @@ jobs:
           OKX_DEMO: ${{ vars.OKX_DEMO || '1' }}
           TRADE_ENABLED: ${{ vars.TRADE_ENABLED }}
           PRETEND: ${{ github.event.inputs.pretend_equity || '0' }}
+          LEVMODE: ${{ github.event.inputs.lev_mode || 'atr' }}
         run: |
           if [ "$TRADE_ENABLED" = "true" ]; then
-            python trader.py --send --confirm-live
+            python trader.py --send --confirm-live --lev-mode "${LEVMODE:-atr}"
           else
             echo "TRADE_ENABLED 未开启：只扫描信号，不下单"
-            python trader.py --check --pretend-equity "${PRETEND:-0}"
+            python trader.py --check --pretend-equity "${PRETEND:-0}" --lev-mode "${LEVMODE:-atr}"
           fi
 
       - name: 保存风控状态
