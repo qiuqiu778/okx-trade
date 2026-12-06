@@ -125,8 +125,10 @@ class FakeOkx:
 
 
 def prep_state(**kw):
+    import trader as _T
     st = {"hwm": 0.0, "pool_day": time.strftime("%Y-%m-%d", time.gmtime()),
-          "pool": ["ARB-USDT-SWAP"], "pool_sig": "8+22",
+          "pool": ["ARB-USDT-SWAP"],
+          "pool_sig": f"{_T.CFG['n_major']}+{_T.CFG['n_alt']}",
           "m15_day": time.strftime("%Y-%m-%d", time.gmtime()), "m15_n": 0}
     st.update(kw)
     T.save_state(st)
