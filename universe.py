@@ -33,6 +33,8 @@ STOCK = {
     "ANTHROPIC", "OPENAI", "SPACEX", "STRIPE",
     # 2026-12-07 按 OKX 实际 instId 补齐（原来是猜的名字，漏掉了）：
     "SPCX", "SAMSUNG", "SKHY", "MU", "MSTU", "SNXX",
+    # 2026-12-07 07:55 线上雷达抓到的漏网（7/7 通过、ATR 0.02~0.07%）：
+    "AMGN", "SOFTBANK", "MEITUAN", "AMC",
 }
 
 

@@ -683,6 +683,26 @@ def test_rank():
     ok("7 票但 ADX 低 → 排最后（票数不再参与排序）", order[2] is weak)
 
 
+# ---------------- 12b) 股票代币过滤 ----------------
+def test_stock_guard():
+    print("\n[12b] 股票 / ETF 代币不进候选")
+    import universe as U
+    for name in ("AMGN", "SOFTBANK", "MEITUAN", "AMC", "SPCX", "NVDA"):
+        ok(f"{name} 判为 stock", U.classify(f"{name}-USDT-SWAP") == "stock",
+           U.classify(f"{name}-USDT-SWAP"))
+    ok("BTC 仍是 crypto", U.classify("BTC-USDT-SWAP") == "crypto")
+    ok("XAU 仍是 commodity（保留大宗）", U.classify("XAU-USDT-SWAP") == "commodity")
+
+    # 池子层面：allow 只给 crypto/commodity 时，股票代币必须被丢掉
+    api = FakeApi(ids=["AAA-USDT-SWAP", "AMGN-USDT-SWAP", "XAU-USDT-SWAP"], latency=0.0)
+    U._META["v"], U._META["t"] = None, 0
+    picked, _meta, dropped = U.universe(api, 10 ** 6, ("crypto", "commodity"))
+    ids = [r["instId"] for r in picked]
+    ok("股票代币被池子剔除", "AMGN-USDT-SWAP" not in ids, str(ids))
+    ok("加密 + 大宗保留", {"AAA-USDT-SWAP", "XAU-USDT-SWAP"} <= set(ids), str(ids))
+    ok("剔除计数带 stock", dropped.get("stock") == 1, str(dropped))
+
+
 # ---------------- 13) 策略插件 ----------------
 def test_strategy():
     print("\n[13] 策略插件：注册表 / 等价性 / 容错 / 影子")
@@ -780,6 +800,7 @@ def main():
     test_protect_m15()
     test_chase()
     test_rank()
+    test_stock_guard()
     test_strategy()
     print("\n" + "=" * 60)
     print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项，耗时 {time.time()-t0:.1f}s")

@@ -537,6 +537,14 @@ def trade(api, cfg, send, log=None, now=None):
         side = int(c.get("side") or ev.get("side") or 0)
         price = float(c["price"])
 
+        # 股票 / ETF 代币一律不碰（2026-12-07 07:55 实盘发现）：
+        # 当日池子是按天缓存的，universe.STOCK 补的名单要等明天重建池子才生效，
+        # 所以在这里再拦一次。这些标的休市时 15m K 线平躺、ATR 只剩 0.02%，
+        # 手续费 4.5bp 就吃掉一半信号，且不受「跳过时段」以外的任何闸门约束。
+        if U.classify(iid) == "stock":
+            _log(log, f"  {iid:20} 跳过：股票/ETF 代币（不在策略样本内）")
+            continue
+
         # 决策插件：滚动期望 / 同向相关 / 单币失效。任何一条否决就不开。
         verdict = P.decide(inst=iid, side=side, score=float(ev.get("score") or 0),
                            meta=meta[iid], equity=equity, pos=pos, state=st,
