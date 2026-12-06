@@ -52,7 +52,7 @@ jobs:
           OKX_DEMO: ${{ vars.OKX_DEMO || '1' }}
           TRADE_ENABLED: ${{ vars.TRADE_ENABLED }}
           PRETEND: ${{ github.event.inputs.pretend_equity || '0' }}
-          LEVMODE: ${{ github.event.inputs.lev_mode || 'atr' }}
+          LEVMODE: ${{ github.event.inputs.lev_mode || 'max' }}
         run: |
           if [ "$TRADE_ENABLED" = "true" ]; then
             python trader.py --send --confirm-live --lev-mode "${LEVMODE:-max}"
