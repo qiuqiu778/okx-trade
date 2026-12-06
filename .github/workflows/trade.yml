@@ -1,15 +1,17 @@
 name: okx-trade
 
 on:
-  schedule:
-    # 4H K 线在 UTC 0/4/8/12/16/20 点收盘，延后 5 分钟执行
-    - cron: "5 0,4,8,12,16,20 * * *"
+  # 定时交给 watch.yml 的 24 小时常驻监控（GitHub 定时器在这个账号不触发）
   workflow_dispatch:
     inputs:
       pretend_equity:
         description: "试算权益（0 = 用真实余额）"
         required: false
         default: "0"
+      lev_mode:
+        description: "杠杆模式 atr | max"
+        required: false
+        default: "max"
 
 concurrency:
   group: okx-trade
@@ -48,12 +50,13 @@ jobs:
           OKX_DEMO: ${{ vars.OKX_DEMO || '1' }}
           TRADE_ENABLED: ${{ vars.TRADE_ENABLED }}
           PRETEND: ${{ github.event.inputs.pretend_equity || '0' }}
+          LEVMODE: ${{ github.event.inputs.lev_mode || 'max' }}
         run: |
           if [ "$TRADE_ENABLED" = "true" ]; then
-            python trader.py --send --confirm-live
+            python trader.py --send --confirm-live --lev-mode "${LEVMODE:-max}"
           else
             echo "TRADE_ENABLED 未开启：只扫描信号，不下单"
-            python trader.py --check --pretend-equity "${PRETEND:-0}"
+            python trader.py --check --pretend-equity "${PRETEND:-0}" --lev-mode "${LEVMODE:-max}"
           fi
 
       - name: 保存风控状态

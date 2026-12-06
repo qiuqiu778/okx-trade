@@ -27,6 +27,7 @@ import pandas as pd
 import factors
 import universe as U
 from okx import Okx, OkxError
+import shadow as SH
 
 BAR = "4H"
 
@@ -47,7 +48,7 @@ CFG = {
                 "volume": 0.05, "rs": 0.20, "strend": 0.12, "smomo": 0.05},
     "w_alt": {"trend": 0.15, "momentum": 0.20, "structure": 0.10,
               "volume": 0.13, "rs": 0.15, "strend": 0.17, "smomo": 0.10},
-    "max_pos": 8,           # 最多同时持仓（少开 = 少手续费）
+    "max_pos": 6,           # 最多同时持仓（少开 = 少手续费）
     "reentry_cool_min": 120, # 同一个币平仓后 120 分钟内不再进（手续费吃人）
     "min_hold_min": 60,     # 信号反转也要先持有 60 分钟，否则手续费吃光
     "margin_pct": 0.05,     # 每单保证金 = 权益 × 5%（用户硬上限，实际常更低）
@@ -67,6 +68,39 @@ CFG = {
     # 10 秒不成交就转市价，等于白等 10 秒还照付 taker 费。
     # 开了这条就「要么挂成 maker，要么放弃这一笔」，不追价。
     "maker_only": True,
+    # ===== 开仓信号来源 =====
+    # "multi" = 老的 7 因子条件数；"ema_trend" = 4H EMA48/144 交叉（edge_check 之后
+    # 唯一在组合口径下样本内外同号的候选，见 NOTES 2026-12-07 02:45）
+    "entry_mode": "m15",
+    "ema_lev": 5,               # 固定低杠杆：每仓名义 = 权益/6，5 倍下保证金约 3.3%
+    "ema_notional_pct": 1.0 / 6,
+    "ema_sl_pct": 0.08,         # 价格止损 8%（≈ 40% 保证金）
+    "ema_tp_pct": 0.12,         # 价格止盈 12%（≈ 60% 保证金）
+    "ema_hold_h": 24,           # 持满 24 小时无条件平仓（和回测一致）
+    # ===== 15m 多指标共振（用户 2026-12-07 四条红线：15m / 多指标 / 30-75x / 必有止盈止损）=====
+    # 参数含义和回测见 m15_sig.py、m15_final.py、m15_opt.py（12 币 × 2 年）
+    "m15": {
+        "need": 6,              # 7 个指标里至少 6 个同向（5 个实测已是负期望）
+        "min_valid": 6,
+        "adx_min": 25.0,
+        "vol_min": 1.3,
+        "htf4_align": True,
+        "sl_mult": 2.5,         # 止损 = 2.5 × ATR(14)
+        "tp_r": 3.0,            # 止盈 = 3R
+        "hold_bars": 96,        # 持满 24 小时时间止损
+        "sl_lo": 0.004, "sl_hi": 0.012,
+        "sl_margin_frac": 0.30,  # 止损打掉 = 保证金 30% → 反推杠杆 30~75
+        "lev_min": 30, "lev_max": 75,
+        "risk_pct": 0.004,      # 每笔最多亏 0.4% 权益（13U → 0.05U）
+        "hours": (12, 22),      # 只在 UTC 12-22 交易
+        "max_trades_day": 6,    # 每天最多 6 笔
+        "max_gap_min": 8.0,     # 信号 bar 收盘超过 8 分钟不追
+    },
+    # 开仓总闸。2026-12-07 用 edge_check.py 在 6 币 180 天上跑了 2060 笔可执行信号：
+    # 毛期望只有 +1.62% 保证金/笔，来回成本 5.60%（0.14% 名义 × 40 倍），
+    # 净 -3.98% 保证金/笔，打平需要 58.2% 胜率而实际只有 48.5%。
+    # 成本是毛期望的 3.4 倍——这不是调参能补的差距，先关掉新开仓保住本金。
+    "halt_entries": True,
     # 反转：回测（6 币 × 2.7 年 4H）显示逆势抄底/摸顶没有正边际，
     # 超买后做空 48H 平均亏 0.5%，所以反转开仓默认关闭，只留开关。
     "rev_entry": True,      # 允许逆势反转单（小仓位、小目标）
@@ -319,7 +353,10 @@ def scan(api, cfg, pool_ids, held_ids=()):
                    "strend": f4["strend"], "smomo": f4["smomo"],
                    "rev": factors.reversal(df15, cfg["atr_n"]),   # 15m 反转
                    "trig_long": trig_long, "trig_short": trig_short,
-                   "price15": price15}
+                   "price15": price15,
+                   # 纸面跟踪用：4H 均线交叉（事件型）+ 这根 bar 的时间戳（去重）
+                   "ema_cross": SH.ema_cross(df4),
+                   "bar_ts": int(df4.index[-1].value // 10**9)}
             rows.append(row)
         except Exception as e:
             log(f"  {iid} 取数失败: {type(e).__name__}")
@@ -722,14 +759,14 @@ def open_position(api, row, t, cfg):
                 r = api.private("POST", "/api/v5/trade/order", body=body)
                 oid = (r[0] or {}).get("ordId") if r else None
                 if oid:
-                    for _ in range(10):
+                    for _ in range(int(cfg.get("maker_wait_sec", 10))):
                         time.sleep(1)
                         p = current_positions(api).get(iid)
                         if p and abs(p["pos"]) >= t["sz"] * 0.99:
                             filled_by_maker = True
                             break
                     if not filled_by_maker:
-                        log(f"    {iid} 做市挂单 10 秒未成交 → 撤单转市价")
+                        log(f"    {iid} 做市挂单 {int(cfg.get('maker_wait_sec', 10))} 秒未成交 → 撤单转市价")
                         try:
                             api.private("POST", "/api/v5/trade/cancel-order",
                                         body={"instId": iid, "ordId": oid})
@@ -743,6 +780,12 @@ def open_position(api, row, t, cfg):
             p_now = current_positions(api).get(iid)
             if not p_now or abs(p_now["pos"]) <= 0:
                 log(f"    {iid} 做市单没成交 → 放弃这一笔（只做 maker，不追市价）")
+                try:
+                    stx2 = load_state()
+                    stx2["maker_skip"] = int(stx2.get("maker_skip", 0)) + 1
+                    save_state(stx2)
+                except Exception:
+                    pass
                 return False
             log(f"    {iid} 只成交 {abs(p_now['pos'])} 张，按实际仓位挂止盈止损")
         else:
@@ -790,10 +833,24 @@ def open_position(api, row, t, cfg):
             f"（止损 {t.get('sl_roi', 0):.0%} 保证金 / 止盈 {t.get('tp_roi', 0):.0%}）")
         # 记住开仓时的止损距离和类型，供保本止损和反转出场用
         st = load_state()
+        flow_now = ((st.get("flow") or {}).get("majors") or {})
+        flow_snap = {}
+        for ccy, v in flow_now.items():
+            flow_snap[ccy] = {"ls": v.get("ls_acct"), "tp": v.get("top_pos"),
+                              "net": (v.get("taker") or {}).get("net")}
         st.setdefault("pos", {})[iid] = {
             "entry": entry, "sl_dist": abs(entry - sl), "tp_dist": abs(tp - entry),
             "kind": t.get("kind", "trend"), "lev": t["lev"],
-            "sig": t["sig"], "t": int(time.time())}
+            "sig": t["sig"], "t": int(time.time()),
+            # 开仓当时的证据：日后拿它和盈亏做归因，别靠回忆
+            "hits": int(row.get("hits") or 0),
+            "parts": list(row.get("parts") or []),
+            "score": round(float(row.get("score") or 0.0), 3),
+            "atr_pct": (round(float(row["atr"]) / row["price"], 4)
+                        if row.get("atr") and row.get("price") else None),
+            "oi1h": round(float(row["oi_chg"]), 4) if row.get("oi_chg") is not None else None,
+            "maker": bool(filled_by_maker),
+            "flow": flow_snap}
         save_state(st)
     except OkxError as e:
         log(f"    {iid} 止盈止损挂单失败: {e} → 立即平仓保命")
@@ -854,6 +911,33 @@ def run_once(api, cfg, send, pretend=0.0):
     pool_ids, _dropped = get_pool(api, cfg, st)
     rows = scan(api, cfg, pool_ids, held_ids=pos.keys())
     log(f"扫描 {len(rows)} 个币")
+
+    # 纸面跟踪：EMA48/144 趋势信号，只记假想成交，不下单
+    try:
+        sinfo = SH.update(rows, st)
+        save_state(st)
+        stt = sinfo["stats"]
+        wr = "-" if stt["win"] is None else "%d%%" % round(stt["win"] * 100)
+        mu = "-" if stt["mean"] is None else "%+.3f%%" % (stt["mean"] * 100)
+        log("纸面(EMA趋势)：开 %d 平 %d，累计 %d 笔 胜率 %s 均值 %s"
+            % (sinfo["opened"], sinfo["closed"], stt["n"], wr, mu))
+    except Exception as e:
+        log(f"  纸面跟踪异常: {type(e).__name__}: {e}")
+
+    # 订单流：全市场持仓量变化 + 主力币的多空比 / 主动买卖
+    try:
+        import flow as F
+        cur_oi = F.oi_map(api)
+        chg = F.oi_change(st, cur_oi)
+        for r in rows:
+            r["oi_chg"] = chg.get(r["instId"])
+        st["oi"] = {"t": int(time.time()), "map": cur_oi}
+        st["flow"] = {"t": int(time.time()), "majors": F.market(api)}
+        save_state(st)
+        got = sum(1 for r in rows if r.get("oi_chg") is not None)
+        log(f"订单流：持仓量覆盖 {len(cur_oi)} 个合约，{got} 个能算出变化率")
+    except Exception as e:
+        log(f"  订单流取数失败: {type(e).__name__}: {e}")
     ranked = []
     for r in rows:
         sig, kind, parts, _ = conditions(r, cfg)
@@ -952,6 +1036,46 @@ def run_once(api, cfg, send, pretend=0.0):
     elif regime == "普跌":
         log("  普跌行情 → 本轮不开新多单")
 
+    # 拥挤度护栏：散户挤着做多 + 主力持仓偏空 + 主动卖出占优 = 拉高派发的典型结构。
+    # 三个条件必须同时极端才触发，平时不影响开仓。
+    crowded = []
+    for ccy, v in ((st.get("flow") or {}).get("majors") or {}).items():
+        ls = v.get("ls_acct")
+        tp = v.get("top_pos")
+        net = (v.get("taker") or {}).get("net")
+        if ls is not None and tp is not None and net is not None \
+                and float(ls) >= 2.5 and float(tp) < 0.95 and float(net) < -0.15:
+            crowded.append(f"{ccy}(多{float(ls):.2f}/主力{float(tp):.2f}/净卖{float(net):.0%})")
+    if crowded:
+        log(f"  拥挤度警报：{' '.join(crowded)} → 本轮不开新多单")
+
+    # ===== 15m 多指标共振模式：走独立的一套开平仓逻辑 =====
+    if cfg.get("entry_mode") == "m15":
+        import m15_live
+        res = m15_live.trade(api, cfg, send, log=log)
+        st2 = load_state()
+        st2["last_scan"] = {"t": int(time.time()), "coins": len(rows),
+                            "regime": regime, "avg24": round(avg24, 4),
+                            "cands": res.get("opened", 0), "skips": {},
+                            "slots": res.get("slots", 0), "mode": "m15",
+                            "min_hits": int((cfg.get("m15") or {}).get("need", 6)),
+                            "halt_entries": False}
+        save_state(st2)
+        return
+
+    # ===== EMA 趋势模式：走独立的一套开平仓逻辑 =====
+    if cfg.get("entry_mode") == "ema_trend":
+        import ema_live
+        res = ema_live.trade(api, rows, cfg, send, log=log)
+        st2 = load_state()
+        st2["last_scan"] = {"t": int(time.time()), "coins": len(rows),
+                            "regime": regime, "avg24": round(avg24, 4),
+                            "cands": res.get("opened", 0), "skips": {},
+                            "slots": res.get("slots", 0), "mode": "ema_trend",
+                            "min_hits": 0, "halt_entries": False}
+        save_state(st2)
+        return
+
     # 2) 开新仓：顺势优先，趋势中性时才做反转单（仓位打折）
     cands = []
     skip_cnt = {}
@@ -967,6 +1091,9 @@ def run_once(api, cfg, send, pretend=0.0):
             continue
         if regime == "普跌" and sig > 0:
             skip_cnt["普跌不做多"] = skip_cnt.get("普跌不做多", 0) + 1
+            continue
+        if crowded and sig > 0:
+            skip_cnt["资金流拥挤不做多"] = skip_cnt.get("资金流拥挤不做多", 0) + 1
             continue
         # 1H 动量反向时只降级不加否决——它已经是条件之一，数够 3 个就能开
         if cfg["require_1h_confirm"] and sig * row.get("smomo", 0.0) <= 0:
@@ -984,6 +1111,7 @@ def run_once(api, cfg, send, pretend=0.0):
             skip_cnt["波动过大"] = skip_cnt.get("波动过大", 0) + 1
             continue
         row["sig"], row["kind"] = sig, kind
+        row["parts"] = list(parts)
         hits = len(parts)
         row["hits"] = hits
         if kind == "rev":
@@ -1011,6 +1139,10 @@ def run_once(api, cfg, send, pretend=0.0):
     cap_mult = cfg["max_gross_hi"] if cfg["lev_mode"] == "max" else cfg["max_gross"]
     gross_cap = equity * cap_mult
     log(f"已有名义敞口 {gross:,.2f} / 上限 {gross_cap:,.2f} U")
+
+    if cfg.get("halt_entries"):
+        log(f"开仓闸门关闭（halt_entries）：本轮 {len(cands)} 个候选全部不执行，只做仓位管理")
+        cands = []
 
     slots = cfg["max_pos"] - len(pos)
     log(f"候选 {len(cands)} 个，可用名额 {max(0, slots)} 个")
@@ -1040,10 +1172,58 @@ def run_once(api, cfg, send, pretend=0.0):
                 continue
         gross += t["notional"]
         slots -= 1
+    # 信号诊断：每个币算出来几个条件、卡在哪一环，写进 state 给外部看。
+    # 以前这些只打在 Actions 日志里，而日志要等这段监控跑完才出得来。
+    diag = []
+    try:
+        for row in rows:
+            sig, kind, parts, _ = conditions(row, cfg)
+            hits = len(parts)
+            atr_pct_r = (float(row["atr"]) / row["price"]) if row["price"] else 0.0
+            gone_r = float((st.get("closed") or {}).get(row["instId"], 0))
+            cool_r = float(cfg.get("reentry_cool_min", 45)) * 60
+            if row["instId"] in pos:
+                why = "已持仓"
+            elif sig == 0:
+                why = f"条件不足 {hits}/{cfg['min_hits']}"
+            elif regime == "普涨" and sig < 0:
+                why = "普涨不做空"
+            elif regime == "普跌" and sig > 0:
+                why = "普跌不做多"
+            elif crowded and sig > 0:
+                why = "资金流拥挤"
+            elif gone_r and time.time() - gone_r < cool_r:
+                why = f"冷却 {max(0, (cool_r - (time.time() - gone_r)) / 60):.0f}分"
+            elif atr_pct_r > cfg["max_atr_pct"]:
+                why = f"波动过大 {atr_pct_r:.0%}"
+            elif slots <= 0:
+                why = "名额已满"
+            else:
+                why = "候选中"
+            diag.append({
+                "inst": row["instId"],
+                "score": round(float(row.get("score", 0.0)), 3),
+                "hits": hits, "need": cfg["min_hits"],
+                "dir": "多" if sig > 0 else ("空" if sig < 0 else "无"),
+                "kind": kind, "parts": parts,
+                "atr": round(float(row["atr"]) / row["price"], 4) if row["price"] else None,
+                "adx": round(float(row.get("adx", 0.0)) or 0.0, 0),
+                "ret24": round(float(row.get("ret24") or 0.0), 4),
+                "oi1h": round(float(row["oi_chg"]), 4)
+                        if row.get("oi_chg") is not None else None,
+                "why": why})
+        diag.sort(key=lambda x: (-x["hits"], -abs(x["score"])))
+    except Exception as e:
+        log(f"  信号诊断生成失败: {type(e).__name__}")
+
+    st = load_state()          # 重新读：期间 open_position 可能写了 pos/maker_skip
     st["last_scan"] = {"t": int(time.time()), "coins": len(rows),
                        "regime": regime, "avg24": round(avg24, 4),
                        "cands": len(cands), "skips": skip_cnt,
-                       "slots": max(0, slots)}
+                       "slots": max(0, slots), "mode": cfg["mode"],
+                       "min_hits": cfg["min_hits"],
+                       "halt_entries": bool(cfg.get("halt_entries"))}
+    st["scan_top"] = diag[:8]
     save_state(st)
     if not send:
         log("DRY-RUN：以上是计划，没有下单")
@@ -1072,6 +1252,7 @@ def main():
     ap.add_argument("--positions", action="store_true", help="打印持仓明细和强平距离")
     ap.add_argument("--fees", action="store_true", help="统计最近 3 天手续费")
     ap.add_argument("--close-shorts", action="store_true", help="平掉所有空单后退出")
+    ap.add_argument("--flow", action="store_true", help="探测订单流数据源（OI/多空比/主动买卖）")
     args = ap.parse_args()
 
     if args.mode:
@@ -1136,6 +1317,14 @@ def main():
             by_day[d] = by_day.get(d, 0.0) + float(r.get("fee") or 0)
         for d in sorted(by_day):
             log(f"  {d}  手续费 {by_day[d]:+.4f} U")
+        return 0
+
+    if args.flow:
+        import flow as F
+        log("订单流数据源探测：")
+        F.probe(api, log=log)
+        log("单合约快照 BTC：")
+        log(f"  {F.snapshot(api, 'BTC-USDT-SWAP')}")
         return 0
 
     if args.positions:
@@ -1203,6 +1392,18 @@ def main():
         print(f"中位数 {rows[len(rows)//2][0]:.2f}  最大 {rows[-1][0]:.2f} USDT")
         return 0
 
+    if CFG.get("entry_mode") == "m15":
+        m = CFG.get("m15") or {}
+        log(f"信号源 = 15m 多指标共振（{m.get('need', 6)}/7 指标同向，4H 对齐，"
+            f"UTC{m.get('hours', (12, 22))[0]}-{m.get('hours', (12, 22))[1]} 交易）| "
+            f"杠杆 {m.get('lev_min', 30)}-{m.get('lev_max', 75)}x | "
+            f"止损 {m.get('sl_mult', 2.5)}ATR（夹在 {m.get('sl_lo', 0.004):.1%}-"
+            f"{m.get('sl_hi', 0.012):.1%}）| 止盈 {m.get('tp_r', 3.0)}R | "
+            f"持满 {m.get('hold_bars', 96) * 15 / 60:.0f} 小时时间止损")
+    if CFG.get("entry_mode") == "ema_trend":
+        log(f"信号源 = EMA{CFG.get('ema_lev')}x 趋势（4H EMA48/144 交叉，持 "
+            f"{CFG.get('ema_hold_h')}h），每仓名义 = 权益 × "
+            f"{CFG.get('ema_notional_pct'):.2f}")
     log(f"启动 {('模拟盘' if api.demo else '实盘')} / "
         f"{'真实下单' if args.send else 'DRY-RUN'} / 前{CFG['top_n']}币 / "
         f"每单{CFG['margin_pct']:.0%}保证金 / 杠杆{CFG['lev_min']}-{CFG['lev_max']}自适应 / "

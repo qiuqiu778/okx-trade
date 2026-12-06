@@ -8,3 +8,5 @@ state.json
 STOP_TRADING
 .env*
 creds.env
+data15x/
+data15/

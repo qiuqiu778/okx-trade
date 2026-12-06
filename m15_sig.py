@@ -1,0 +1,205 @@
+"""15m 多指标共振信号：**回测和实盘共用这一份代码**。
+
+为什么要共用：以前 4H EMA 那套，回测脚本和实盘脚本各写一遍，
+很容易出现「回测算的是 A、实盘跑的是 B」，而你从日志里看不出来。
+这里把「指标怎么算、几个指标算同向、止损多宽、杠杆给多少」全部收在一个文件，
+回测（m15_final.py）和实盘（m15_live.py）都调它。
+
+红线对照（用户 2026-12-07 定）：
+  1. 15 分钟 K 线       → 信号只用已收线的 15m bar，入场在下一根开盘
+  2. 多指标同时满足      → 7 个指标投票，默认要求至少 5 个同向（valid ≥ 5）
+  3. 杠杆 30~75         → lev 由止损宽度反推，夹在 [30,75]，保证止损 ≈ 保证金 30%
+  4. 止盈止损必须做好    → plan() 必然同时给出 SL/TP 距离，缺一个就拒绝开仓
+"""
+import numpy as np
+import pandas as pd
+
+# 部署参数（和 m15_final.py 验证过的那组保持一致）
+P = dict(
+    need=6,             # 同向票数下限（7 个指标里）→ 6/7 才开，5/7 实测净期望已为负
+    min_valid=6,        # 至少 6 个指标给出明确方向（不是弃权）
+    adx_min=25.0,       # 趋势强度下限
+    vol_min=1.3,        # 量能下限（相对 20 根均量）
+    htf4_align=True,    # 4H 方向必须一致
+    sl_mult=2.5,        # 止损 = 2.5 × ATR(14)
+    tp_r=3.0,           # 止盈 = 3R
+    hold_bars=96,       # 持满 24 小时（96 根 15m）无条件平仓
+    sl_lo=0.004,        # 止损下限 0.4%（再窄会被噪音扫掉）
+    sl_hi=0.012,        # 止损上限 1.2%（再宽 30~75x 下面离强平太近）
+    sl_margin_frac=0.30,  # 止损打掉 = 保证金的 30%（← 由它反推杠杆）
+    lev_min=30, lev_max=75,
+    risk_pct=0.006,     # 每笔最多亏权益的 0.6%
+    max_gap_min=8.0,    # 信号 bar 收盘超过 8 分钟就不追（半根 bar 的容忍）
+    hours=(12, 22),     # 只在 UTC 12:00~22:00（欧美盘）交易：这段流动性最好，回测两段同号
+    max_trades_day=6,   # 每天最多开 6 笔，控制手续费总支出
+)
+
+VOTE_NAMES = ["EMA12/48", "MACD", "RSI", "ADX方向", "布林位置", "1H方向", "量能"]
+
+
+def ema(s, n):
+    return s.ewm(span=n, adjust=False).mean()
+
+
+def rsi(c, n=14):
+    d = c.diff()
+    up = d.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
+    dn = (-d.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
+    return (100 - 100 / (1 + up / dn.replace(0, np.nan))).fillna(50)
+
+
+def build(df, htf=None, htf4=None):
+    """df 需要 open/high/low/close/volume 五列，索引是时间（UTC）。全部只用已收线数据。
+
+    回测时 htf/htf4 传 None，由 15m 重采样出 1H/4H 方向序列；
+    实盘时传「1H / 4H 已收线 K 线算出来的方向」（标量），
+    这样两边用的是同一套判断，只是数据来源不同（实盘拿不到 2 年历史）。
+    """
+    d = df.rename(columns={"open": "o", "high": "h", "low": "l", "close": "c", "volume": "v"})
+    c, h, l, v = d["c"], d["h"], d["l"], d["v"]
+    f = pd.DataFrame(index=d.index)
+    f["o"], f["h"], f["l"], f["c"], f["v"] = d["o"], h, l, c, v
+    pc = c.shift(1)
+    tr = pd.concat([h - l, (h - pc).abs(), (l - pc).abs()], axis=1).max(axis=1)
+    f["atr"] = tr.ewm(alpha=1 / 14, adjust=False).mean()
+    f["atr_pct"] = f["atr"] / c
+    f["ema12"], f["ema48"] = ema(c, 12), ema(c, 48)
+    macd = ema(c, 12) - ema(c, 26)
+    f["hist"] = macd - ema(macd, 9)
+    f["rsi"] = rsi(c, 14)
+    up, dn = h.diff(), -l.diff()
+    plus = np.where((up > dn) & (up > 0), up, 0.0)
+    minus = np.where((dn > up) & (dn > 0), dn, 0.0)
+    a = f["atr"]
+    pdi = 100 * pd.Series(plus, index=f.index).ewm(alpha=1 / 14, adjust=False).mean() / a
+    mdi = 100 * pd.Series(minus, index=f.index).ewm(alpha=1 / 14, adjust=False).mean() / a
+    f["pdi"], f["mdi"] = pdi, mdi
+    dx = 100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan)
+    f["adx"] = dx.ewm(alpha=1 / 14, adjust=False).mean().fillna(0)
+    mid, sd = c.rolling(20).mean(), c.rolling(20).std()
+    f["bb_pos"] = (c - (mid - 2 * sd)) / (4 * sd).replace(0, np.nan)
+    f["vol_r"] = v / v.rolling(20).mean().replace(0, np.nan)
+    f["ret1"] = c.pct_change()
+    if htf is None or htf4 is None:
+        o1 = d.resample("1h").agg({"o": "first", "h": "max", "l": "min", "c": "last", "v": "sum"}).dropna()
+        d1 = np.sign(ema(o1["c"], 20) - ema(o1["c"], 50)).shift(1)
+        f["htf"] = d1.reindex(f.index, method="ffill").fillna(0)
+        o4 = d.resample("4h").agg({"o": "first", "h": "max", "l": "min", "c": "last", "v": "sum"}).dropna()
+        d4 = np.sign(ema(o4["c"], 12) - ema(o4["c"], 48)).shift(1)
+        f["htf4"] = d4.reindex(f.index, method="ffill").fillna(0)
+    else:
+        f["htf"] = float(htf)
+        f["htf4"] = float(htf4)
+    return f
+
+
+def dir_from(df_htf, fast, slow):
+    """从更高周期的**已收线** K 线算方向（+1/-1）。"""
+    c = df_htf["close"]
+    return float(np.sign(ema(c, fast).iloc[-1] - ema(c, slow).iloc[-1]))
+
+
+def vote_matrix(f):
+    """7 个指标各自的方向票：+1 / -1 / 0（弃权）。"""
+    M = np.vstack([
+        np.sign((f["ema12"] - f["ema48"]).values),
+        np.sign(f["hist"].values),
+        np.where(f["rsi"].values > 52, 1.0, np.where(f["rsi"].values < 48, -1.0, 0.0)),
+        np.where(f["adx"].values > P["adx_min"],
+                 np.sign((f["pdi"] - f["mdi"]).values), 0.0),
+        np.sign(f["bb_pos"].values - 0.5),
+        f["htf"].values,
+        np.where(f["vol_r"].values > P["vol_min"], np.sign(f["ret1"].values), 0.0),
+    ])
+    return np.nan_to_num(M, nan=0.0)
+
+
+def last_signal(f, cfg=None):
+    """对最后一根**已收线**的 bar 做判断。返回 dict 或 None。
+
+    返回的 detail 里带每个指标的票，日志/状态里能看出「到底几个指标同意」。
+    """
+    cfg = {**P, **(cfg or {})}
+    if len(f) < 250:
+        return None
+    M = vote_matrix(f)
+    i = -1
+    score = float(M[:, i].sum())
+    valid = int((M[:, i] != 0).sum())
+    side = 0
+    if score >= cfg["need"] and valid >= cfg["min_valid"]:
+        side = 1
+    elif score <= -cfg["need"] and valid >= cfg["min_valid"]:
+        side = -1
+    if side == 0:
+        return None
+    adx = float(f["adx"].iloc[i])
+    if adx <= cfg["adx_min"]:
+        return None
+    if cfg["htf4_align"]:
+        h4 = float(f["htf4"].iloc[i])
+        if (side > 0 and h4 <= 0) or (side < 0 and h4 >= 0):
+            return None
+    if cfg.get("hours"):
+        hr = f.index[i].hour
+        if not (cfg["hours"][0] <= hr < cfg["hours"][1]):
+            return None
+    atr = float(f["atr"].iloc[i])
+    atr_pct = float(f["atr_pct"].iloc[i])
+    if not np.isfinite(atr) or atr <= 0 or not np.isfinite(atr_pct) or atr_pct <= 0:
+        return None
+    if atr_pct > 0.03:      # 太妖的币，0.4~1.2% 的止损等于送
+        return None
+    detail = {VOTE_NAMES[k]: int(M[k, i]) for k in range(len(VOTE_NAMES))}
+    return {"side": side, "score": score, "valid": valid, "atr": atr,
+            "atr_pct": atr_pct, "bar_ts": int(f.index[i].timestamp()),
+            "bar_close_utc": f.index[i].strftime("%Y-%m-%d %H:%M"),
+            "price": float(f["c"].iloc[i]), "detail": detail,
+            "adx": adx, "vol_r": float(f["vol_r"].iloc[i])}
+
+
+def plan(side, price, atr_pct, equity, meta, cfg=None):
+    """算张数/杠杆/止盈止损。任何一项算不出来就返回 (None, 原因)，绝不下裸单。"""
+    cfg = {**P, **(cfg or {})}
+    if side == 0 or price <= 0 or equity <= 0:
+        return None, "参数异常"
+    sl_pct = min(max(cfg["sl_mult"] * atr_pct, cfg["sl_lo"]), cfg["sl_hi"])
+    tp_pct = cfg["tp_r"] * sl_pct
+    # 杠杆：让「止损打掉 = 保证金 × sl_margin_frac」，再夹进 [30,75]
+    lev = int(round(cfg["sl_margin_frac"] / sl_pct / 5.0) * 5)
+    lev = max(cfg["lev_min"], min(cfg["lev_max"], lev))
+    # 币种自身杠杆上限：低于 30 就没法满足「杠杆 30~75」，直接放弃这笔
+    max_lev = int(meta.get("maxLev") or 100)
+    if max_lev < cfg["lev_min"]:
+        return None, f"该币杠杆上限 {max_lev}x < {cfg['lev_min']}x（不符合红线3）"
+    lev = min(lev, max_lev)
+    # 强平距离必须远大于止损（保守要 2 倍以上）
+    if sl_pct * lev > 0.45:
+        lev = max(cfg["lev_min"], int(0.45 / sl_pct / 5.0) * 5)
+    risk = equity * cfg["risk_pct"]
+    target = risk / sl_pct
+    ctval, lotsz, minsz = meta["ctVal"], meta["lotSz"], meta["minSz"]
+    need = minsz * ctval * price
+    if need > target * 1.0:
+        # 最小合约就超过目标仓位：如果按最小合约开，止损亏损仍 ≤ 2×risk 就接受
+        if need * sl_pct <= risk * 2.0:
+            target = need
+        else:
+            return None, f"最小下单 {need:.2f}U 会超风险({need*sl_pct:.3f}U>{risk*2:.3f}U)"
+    q = T_rnd_down(target / (price * ctval), lotsz)
+    if q < minsz:
+        q = minsz
+    notional = q * ctval * price
+    if q <= 0 or notional <= 0:
+        return None, "张数为 0"
+    return {"sig": int(side), "sz": q, "lev": lev, "notional": notional,
+            "margin": notional / lev, "sl_pct": sl_pct, "tp_pct": tp_pct,
+            "sl_dist": price * sl_pct, "tp_dist": price * tp_pct,
+            "sl_roi": sl_pct * lev, "tp_roi": tp_pct * lev,
+            "sl_loss": notional * sl_pct, "kind": "m15", "price": price}, ""
+
+
+def T_rnd_down(x, step):
+    if step <= 0:
+        return x
+    return int(x / step) * step if step >= 1 else round(int(x / step) * step, 8)

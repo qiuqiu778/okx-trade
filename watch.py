@@ -117,6 +117,88 @@ def status_extra(api, stx, eq, pos):
     return out
 
 
+def daily_ledger(st, eq, now=None):
+    """每天 UTC 00:00 记一次权益，用来判定「连续 N 天不亏」。
+
+    目标定的是「每日 00:00 权益不低于前一日」，所以要有日收盘序列，
+    不能只看当前权益。当天反复更新最后一条，跨天时自然定稿。
+    """
+    now = now or time.time()
+    day = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d")
+    rows = list(st.get("daily") or [])
+    if rows and rows[-1].get("day") == day:
+        rows[-1]["eq"] = round(eq, 4)
+    else:
+        rows.append({"day": day, "eq": round(eq, 4)})
+    st["daily"] = rows[-60:]
+    streak = 0
+    for i in range(len(st["daily"]) - 1, 0, -1):
+        if float(st["daily"][i]["eq"]) >= float(st["daily"][i - 1]["eq"]):
+            streak += 1
+        else:
+            break
+    return {"streak": streak, "rows": st["daily"]}
+
+
+def realized(api, inst_id, since_ts):
+    """从成交记录里取这笔仓位的真实盈亏：价格盈亏 + 手续费分开算。
+
+    原来用「仓位消失前最后一次轮询的浮盈亏」估算，会系统性偏乐观
+    （止损单常常在两轮轮询之间就成交了）。这里改成直接读交易所的成交。
+    """
+    try:
+        rows = api.private("GET", "/api/v5/trade/fills-history",
+                           {"instType": "SWAP", "instId": inst_id, "limit": "30"})
+    except Exception:
+        return None, None
+    gross = fee = 0.0
+    n = 0
+    for r in rows or []:
+        try:
+            ts = int(r.get("ts") or 0) / 1000.0
+        except (TypeError, ValueError):
+            continue
+        if since_ts and ts < float(since_ts) - 120:
+            continue
+        try:
+            gross += float(r.get("fillPnl") or 0)
+            fee += float(r.get("fee") or 0)
+            n += 1
+        except (TypeError, ValueError):
+            continue
+    if n == 0:
+        return None, None
+    return round(gross, 4), round(fee, 4)
+
+
+def attribution(trades):
+    """按类型 / maker / 条件数分组的实盘战绩。样本小就明说，不吹。"""
+    def agg(key_fn):
+        d = {}
+        for t in trades:
+            k = key_fn(t)
+            if k is None:
+                continue
+            a = d.setdefault(str(k), {"n": 0, "w": 0, "pnl": 0.0})
+            a["n"] += 1
+            if (t.get("pnl") or 0) > 0:
+                a["w"] += 1
+            a["pnl"] += float(t.get("pnl") or 0)
+        return {k: {"n": v["n"],
+                    "win": round(v["w"] / v["n"], 3) if v["n"] else None,
+                    "pnl": round(v["pnl"], 4)} for k, v in d.items()}
+    gross = sum(float(t.get("pnl_gross") if t.get("pnl_gross") is not None
+                       else (t.get("pnl") or 0)) for t in trades)
+    fee_sum = sum(float(t.get("fee") or 0) for t in trades)
+    return {"n": len(trades),
+            "gross_pnl": round(gross, 4),
+            "fee_total": round(fee_sum, 4),
+            "net_pnl": round(gross + fee_sum, 4),
+            "by_kind": agg(lambda t: t.get("kind")),
+            "by_fill": agg(lambda t: "maker" if t.get("maker") else "taker"),
+            "by_hits": agg(lambda t: t.get("hits"))}
+
+
 def fee_block(api):
     """最近 24 小时的成交成本：笔数、名义、手续费、maker 占比。
 
@@ -199,12 +281,21 @@ def main():
                 last = prev_snap.get(gone, {})
                 pnl = float(last.get("upl") or 0)
                 margin = float(last.get("margin") or 0)
+                g_real, fee_real = realized(api, gone, info.get("t"))
+                if g_real is not None:
+                    pnl = g_real + fee_real
                 tr = {"inst": gone, "side": last.get("side"),
                       "kind": info.get("kind", "trend"), "entry": info.get("entry"),
                       "pnl": round(pnl, 4),
+                      "pnl_gross": g_real if g_real is not None else round(pnl, 4),
+                      "fee": fee_real if fee_real is not None else None,
                       "roi": round(pnl / margin, 4) if margin > 0 else None,
                       "held_min": round((time.time() - float(info.get("t") or time.time())) / 60, 1),
                       "t": int(time.time())}
+                # 把开仓时的证据一起带进成交记录，归因靠它
+                for k in ("hits", "parts", "score", "atr_pct", "oi1h", "maker", "flow"):
+                    if info.get(k) is not None:
+                        tr[k] = info[k]
                 st0.setdefault("trades", []).append(tr)
                 st0["trades"] = st0["trades"][-80:]
                 T.save_state(st0)
@@ -261,8 +352,12 @@ def main():
                     last_fee = time.time()
                     try:
                         extra["fees"] = fee_block(api)
+                        stx["fees_last"] = extra["fees"]
+                        T.save_state(stx)
                     except Exception as e:
                         hb(f"  手续费统计失败 {type(e).__name__}")
+                if "fees" not in extra and stx.get("fees_last"):
+                    extra["fees"] = stx["fees_last"]
                 push_status({
                     "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     "equity": round(eq, 4),
@@ -279,6 +374,19 @@ def main():
                               "win_rate": round(len(wins) / len(trades), 3) if trades else None,
                               "sum_pnl": round(sum(t.get("pnl") or 0 for t in trades), 4)},
                     "last_scan": stx.get("last_scan"),
+                    "scan_top": stx.get("scan_top"),
+                    "flow": stx.get("flow"),
+                    "attr": attribution(stx.get("trades") or []),
+                    "daily": (daily_ledger(stx, eq) or {}),
+                    "shadow": {"stats": (stx.get("shadow") or {}).get("stats"),
+                               "open": [{"inst": x.get("inst"), "side": x.get("side"),
+                                         "entry": x.get("entry")}
+                                        for x in ((stx.get("shadow") or {}).get("open") or [])],
+                               "recent": [{"inst": t.get("inst"), "side": t.get("side"),
+                                           "pnl": t.get("pnl")}
+                                          for t in ((stx.get("shadow") or {}).get("trades") or [])[-5:]],
+                               "updated": (stx.get("shadow") or {}).get("updated")},
+                    "maker_skip": stx.get("maker_skip"),
                     **extra,
                 })
 
