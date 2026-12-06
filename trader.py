@@ -38,7 +38,7 @@ CFG = {
     "top_n": 50,
     "n_major": 8,           # 主流几个
     "n_alt": 22,            # 山寨几个（合计 30 个，只剔除股票代币）
-    "max_daily_loss": 0.40,
+    "max_daily_loss": 0.10,      # 当日亏 10% 就停止开新单（原 40% 太松）
     "require_1h_confirm": True,  # 1H 动量必须和 4H 方向一致才开仓
     "fast_bar": "15m",           # 择时用的短周期
     "max_atr_pct": 0.08,         # 4H ATR 超过 8% 不开（止损必被扫）
@@ -47,9 +47,9 @@ CFG = {
                 "volume": 0.05, "rs": 0.20, "strend": 0.12, "smomo": 0.05},
     "w_alt": {"trend": 0.15, "momentum": 0.20, "structure": 0.10,
               "volume": 0.13, "rs": 0.15, "strend": 0.17, "smomo": 0.10},
-    "max_pos": 10,          # 最多同时持仓
-    "reentry_cool_min": 90, # 同一个币平仓后 90 分钟内不再进（手续费吃人）
-    "min_hold_min": 45,     # 信号反转也要先持有 45 分钟，否则手续费吃光
+    "max_pos": 8,           # 最多同时持仓（少开 = 少手续费）
+    "reentry_cool_min": 120, # 同一个币平仓后 120 分钟内不再进（手续费吃人）
+    "min_hold_min": 60,     # 信号反转也要先持有 60 分钟，否则手续费吃光
     "margin_pct": 0.05,     # 每单保证金 = 权益 × 5%（用户硬上限，实际常更低）
     "lev_stop_frac": 0.40,  # 止损打满 = 保证金的 40%
     "lev_min": 30,
@@ -86,7 +86,7 @@ CFG = {
     "min_score": {"trend": 0.005, "breakout": 0.5, "meanrev": 1.0, "multi": 0.5},
     "allow": ("crypto", "commodity"),   # 保留加密 + 大宗商品，剔除股票代币
     "max_gross": 18.0,      # 总名义上限 = 权益 × 18
-    "max_dd": 0.35,
+    "max_dd": 0.30,              # 回撤 30% 熔断
 }
 
 
@@ -782,8 +782,10 @@ def run_once(api, cfg, send, pretend=0.0):
     log(f"权益 {equity:,.2f} USDT  回撤 {dd:.1%}  持仓 {len(pos)}/{cfg['max_pos']}  "
         f"模式 {cfg['mode']}")
     if dd > cfg["max_dd"]:
-        open(STOP_FILE, "w").write(f"回撤 {dd:.1%} 熔断\n")
-        log(f"熔断：回撤超过 {cfg['max_dd']:.0%}")
+        st["halted"] = f"回撤 {dd:.1%} 超过 {cfg['max_dd']:.0%}"
+        save_state(st)
+        open(STOP_FILE, "w").write(st["halted"] + "\n")
+        log(f"熔断：{st['halted']} → 不再开新仓，等人工处理")
         return
 
     if equity <= 0:
@@ -798,6 +800,10 @@ def run_once(api, cfg, send, pretend=0.0):
                 f"{' (双向持仓)' if HEDGE['on'] else ' (单向持仓)'}")
     except OkxError as e:
         log(f"读取账户配置失败: {e}")
+
+    if st.get("halted"):
+        log(f"熔断中：{st['halted']}")
+        log("  （只做仓位管理，不开新仓；要恢复请清掉 state.json 里的 halted）")
 
     day_loss = 1 - equity / float(st.get("day_start") or equity) if st.get("day_start") else 0.0
     if day_loss >= cfg["max_daily_loss"]:
@@ -886,6 +892,9 @@ def run_once(api, cfg, send, pretend=0.0):
                 api.close_position(iid, pos_side=p.get("side") if HEDGE["on"] else None)
                 mark_closed(iid)
                 pos.pop(iid, None)
+
+    if st.get("halted"):
+        return
 
     # 1.5) 大盘状态：全市场一起涨/一起跌时，不许逆着做
     rets = [r.get("ret24", 0.0) for r in rows if r.get("ret24") is not None]
