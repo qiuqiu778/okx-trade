@@ -34,6 +34,7 @@ CFG = {
     "fast": 48,
     "slow": 144,
     "band": 0.0,
+    "min_bias": 0.005,      # |bias| 小于 0.5% 视为噪音，不参与开仓
     "atr_n": 14,
     "tp_atr": 4.0,          # 止盈 = 4 × ATR
     "sl_atr": 2.0,          # 止损 = 2 × ATR
@@ -111,7 +112,12 @@ def scan(api, cfg):
 
 
 def signal_of(bias, cfg):
-    return 1 if bias > cfg["band"] else (-1 if bias < -cfg["band"] else 0)
+    """开仓方向。|bias| 太小时返回 0，避免在噪音里反复进出。"""
+    if bias > cfg["min_bias"]:
+        return 1
+    if bias < -cfg["min_bias"]:
+        return -1
+    return 0
 
 
 def plan_trade(row, equity, cfg):
@@ -168,6 +174,16 @@ def run_once(api, cfg, send):
 
     rows = scan(api, cfg)
     log(f"扫描 {len(rows)} 个币")
+    if rows:
+        top = sorted(rows, key=lambda r: abs(r["bias"]), reverse=True)[:8]
+        log("信号强度前 8：")
+        for r in top:
+            sig = signal_of(r["bias"], cfg)
+            a = r["atr"] / r["price"] if r["price"] else 0
+            log(f"  {r['instId']:20} {r['price']:>13,.4f} bias {r['bias']:+7.2%} "
+                f"ATR {a:5.2%} {'→ 多' if sig>0 else ('→ 空' if sig<0 else '→ 观望')}")
+    if equity <= 0:
+        log("权益为 0，无法开仓（先入金）")
 
     # 1) 管理已有仓位：信号反转就平
     for iid, p in list(pos.items()):
