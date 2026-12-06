@@ -642,9 +642,15 @@ def main():
         algos = pending_algos(api)
         log(f"持仓 {len(pos)} 个，挂着的条件单覆盖 {len(algos)} 个")
         for iid, p in pos.items():
-            has = len(algos.get(iid, []))
+            alist = algos.get(iid, [])
             log(f"  {iid:20} 方向={p.get('side',''):5} 杠杆={p.get('lever',0):g}x "
-                f"均价={p.get('avg_px',0):.6g} 条件单={has}")
+                f"均价={p.get('avg_px',0):.6g} 条件单={len(alist)}")
+            for a in alist:
+                log(f"      algoId={a.get('algoId','')} sz={a.get('sz','')} "
+                    f"tpTriggerPx={a.get('tpTriggerPx') or '空'} "
+                    f"slTriggerPx={a.get('slTriggerPx') or '空'}")
+                if not a.get("tpTriggerPx"):
+                    log(f"      ⚠ 这张单没有止盈！")
             if has or iid not in meta:
                 continue
             entry = p["avg_px"]
