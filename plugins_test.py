@@ -238,7 +238,7 @@ def test_radar():
     P.emit("cycle_start", now=time.time())
     evs = [
         dict(inst="AAA-USDT-SWAP", side=1, score=6, valid=7, need=6, blocked="", adx=31),
-        dict(inst="BBB-USDT-SWAP", side=1, score=5, valid=6, need=6, blocked="票数不足",
+        dict(inst="BBB-USDT-SWAP", side=1, score=5, valid=5, need=6, blocked="票数不足",
              adx=28, detail={"量能": 0}, bar_ts=int(df.index[-100].timestamp())),
         dict(inst="CCC-USDT-SWAP", side=-1, score=4, valid=5, need=6, blocked="票数不足",
              adx=20),
