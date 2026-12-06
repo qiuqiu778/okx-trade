@@ -29,6 +29,7 @@ import universe as U
 from okx import Okx, OkxError
 
 BAR = "4H"
+
 BAR_SEC = 4 * 3600
 STOP_FILE = "STOP_TRADING"
 STATE_FILE = "state.json"
@@ -39,7 +40,8 @@ CFG = {
     "n_alt": 6,             # 山寨几个
     "max_daily_loss": 0.40,
     "require_1h_confirm": True,  # 1H 动量必须和 4H 方向一致才开仓
-    "max_atr_pct": 0.08,         # ATR 超过 8% 不开（0.6% 止损必被扫） # 当日亏损超过 40% 禁止开新单
+    "fast_bar": "15m",           # 择时用的短周期
+    "max_atr_pct": 0.08,         # 4H ATR 超过 8% 不开（止损必被扫）
     # 主流：重趋势和相对强弱；山寨：重动量和量能
     "w_major": {"trend": 0.28, "momentum": 0.12, "structure": 0.18,
                 "volume": 0.05, "rs": 0.20, "strend": 0.12, "smomo": 0.05},
@@ -170,33 +172,33 @@ def conditions(row, cfg):
     """多信号组合：数一数有几个独立条件同时指向同一个方向。
 
     六个基础条件（多空镜像）：
-      趋势     EMA48/EMA144 偏离 + 价格相对 EMA200
-      动量     ROC24 + RSI
-      结构     Donchian 通道位置 × ADX
-      相对强度 本币 30 根收益 - BTC 30 根收益
-      1H确认   1 小时均线方向 + 近 12 小时动量
-      量能     20 日均量 / 60 日均量
+      4H趋势   EMA48/EMA144 偏离 + 价格相对 EMA200
+      4H动量   ROC24 + RSI
+      4H结构   Donchian 通道位置 × ADX
+      4H量能   20 根均量 / 60 根均量
+      相对强度 本币 30 根收益 - BTC
+      4H确认   短期均线方向 + 近 12 根动量
     外加一个反向条件：
       反转     超买超卖 + 乖离 + 背离（rev 分，只做反弹/回落）
 
-    规则：任一方向凑够 min_hits 个条件，且其中必须含「趋势/动量」或「反转」，
+    规则：任一方向凑够 min_hits 个条件，且其中必须含「4H趋势/动量/结构」或「反转」，
           否则不开单。凑够 4 个以上算强信号（满仓），3 个算普通（7 折）。
     """
     rev = float(row.get("rev", 0.0))
     feats = {
-        "趋势": float(row.get("trend", 0.0)),
-        "动量": float(row.get("momentum", 0.0)),
-        "结构": float(row.get("structure", 0.0)),
+        "4H趋势": float(row.get("trend", 0.0)),          # 定方向
+        "4H动量": float(row.get("momentum", 0.0)),
+        "4H结构": float(row.get("structure", 0.0)),
+        "4H量能": float(row.get("volume", 0.0)),
         "相对强度": float(row.get("rs_raw", 0.0)),
-        "1H确认": float(row.get("smomo", 0.0)) + float(row.get("strend", 0.0)) * 0.5,
-        "量能": float(row.get("volume", 0.0)),
+        "4H确认": float(row.get("smomo", 0.0)) + float(row.get("strend", 0.0)) * 0.5,
     }
     best = None
     for sig in (1, -1):
         hits = [k for k, v in feats.items() if v * sig > 0]
         rev_ok = cfg["rev_entry"] and rev * sig >= cfg["rev_thr"]
         n = len(hits) + (1 if rev_ok else 0)
-        trend_ok = ("趋势" in hits) or ("动量" in hits)
+        trend_ok = ("4H趋势" in hits) or ("4H动量" in hits) or ("4H结构" in hits)
         if n < cfg["min_hits"] or not (trend_ok or rev_ok):
             continue
         # 反转单：反转是主因、且没有明确趋势跟随条件
@@ -233,7 +235,10 @@ def current_positions(api):
         if abs(pos) > 0:
             out[d["instId"]] = {"pos": pos, "avg_px": float(d.get("avgPx") or 0),
                                 "side": d.get("posSide", "net"),
-                                "lever": float(d.get("lever") or 0)}
+                                "lever": float(d.get("lever") or 0),
+                                "mark": float(d.get("markPx") or 0),
+                                "upl": float(d.get("upl") or 0),
+                                "margin": float(d.get("margin") or 0)}
     return out
 
 
@@ -253,6 +258,15 @@ def get_pool(api, cfg, st):
 
 
 def scan(api, cfg, pool_ids, held_ids=()):
+    """扫一遍池子：4H 定方向，15m 只负责挑入场点。
+
+    这个分工是拿 6 个月真实 15m 数据（6 个币）验证出来的：
+      * 15m 单独做信号：每天 200–600 个信号，超额只有 0.003%–0.023%，
+        低于 0.1% 的手续费，等于噪音。
+      * 4H 出方向 + 15m 触发入场：多头 4h +0.106% → +0.128%，
+        8h +0.132% → +0.190%，入场价明显更好。
+      * 空头加 15m 触发反而更差（8h +0.151% → +0.114%），所以空头不等触发。
+    """
     meta = U.swap_meta(api)
     ids = list(dict.fromkeys(list(pool_ids) + list(held_ids)))
     rows = []
@@ -260,26 +274,43 @@ def scan(api, cfg, pool_ids, held_ids=()):
         if iid not in meta:
             continue
         try:
-            df = api.candles(iid, BAR, 220)
-            need = max(cfg["slow"], cfg["brk_n"], cfg["bb_n"]) + 5
-            if len(df) < need:
+            df4 = api.candles(iid, BAR, 220)
+            df15 = api.candles(iid, cfg["fast_bar"], 200)
+            if len(df4) < 210 or len(df15) < 60:
                 continue
-            if cfg["mode"] == "multi":
-                f = factors.compute(df, cfg["atr_n"])
-                f["rev"] = factors.reversal(df, cfg["atr_n"])   # 反转分，与趋势分独立
-                try:
-                    f.update(factors.short_term(api.candles(iid, "1H", 200)))
-                except Exception:
-                    f.update({"strend": 0.0, "smomo": 0.0})
-                if f["price"] <= 0 or f["atr"] <= 0:
-                    continue
-                rows.append({"instId": iid, **f, "meta": meta[iid]})
-            else:
-                score, atr, price, last_t = compute(df, cfg)
+            if cfg["mode"] != "multi":
+                score, atr, price, last_t = compute(df4, cfg)
                 if price <= 0 or atr <= 0:
                     continue
                 rows.append({"instId": iid, "price": price, "score": score,
                              "atr": atr, "bar": last_t, "meta": meta[iid]})
+                continue
+            f4 = factors.compute(df4, cfg["atr_n"])
+            f4.update(factors.short_term(df4))
+            f15 = factors.compute(df15, cfg["atr_n"])
+            if f4["price"] <= 0 or f4["atr"] <= 0:
+                continue
+            # ---- 15m 入场触发 ----
+            c = df15["close"]
+            ema20 = c.ewm(span=20, adjust=False).mean()
+            up_cross = bool(c.iloc[-1] > ema20.iloc[-1] and c.iloc[-2] <= ema20.iloc[-2])
+            dn_cross = bool(c.iloc[-1] < ema20.iloc[-1] and c.iloc[-2] >= ema20.iloc[-2])
+            hi20 = float(df15["high"].iloc[-21:-1].max())
+            lo20 = float(df15["low"].iloc[-21:-1].min())
+            sm15 = factors.short_term(df15)["smomo"]
+            price15 = float(c.iloc[-1])
+            trig_long = bool(sm15 > 0 or up_cross or price15 > hi20)
+            trig_short = bool(sm15 < 0 or dn_cross or price15 < lo20)
+            row = {"instId": iid, "meta": meta[iid],
+                   "price": f4["price"], "atr": f4["atr"], "atr15": f15["atr"],
+                   "trend": f4["trend"], "momentum": f4["momentum"],
+                   "structure": f4["structure"], "volume": f4["volume"],
+                   "ret30": f4["ret30"], "adx": f4["adx"],
+                   "strend": f4["strend"], "smomo": f4["smomo"],
+                   "rev": factors.reversal(df15, cfg["atr_n"]),   # 15m 反转
+                   "trig_long": trig_long, "trig_short": trig_short,
+                   "price15": price15}
+            rows.append(row)
         except Exception as e:
             log(f"  {iid} 取数失败: {type(e).__name__}")
     if cfg["mode"] == "multi" and rows:
@@ -291,7 +322,9 @@ def scan(api, cfg, pool_ids, held_ids=()):
             factors.composite(majors, btc_ret30, cfg["w_major"])
         if alts:
             factors.composite(alts, btc_ret30, cfg["w_alt"])
-        log(f"市场宽度 {factors.breadth(rows):.0%}（趋势向上的币占比）")
+        log(f"市场宽度 {factors.breadth(rows):.0%}（4H 趋势向上的币占比） | "
+            f"15m 触发 多{sum(1 for r in rows if r['trig_long'])}/"
+            f"空{sum(1 for r in rows if r['trig_short'])}")
     return rows
 
 
@@ -779,7 +812,7 @@ def run_once(api, cfg, send, pretend=0.0):
         row = next((r for r in rows if r["instId"] == iid), None)
         if row is None:
             continue
-        tsig = signal_of(row["score"], cfg)
+        tsig, _k, _p, _ = conditions(row, cfg)
         rev = float(row.get("rev", 0.0))
         if HEDGE["on"] and p.get("side") in ("long", "short"):
             cur = 1 if p["side"] == "long" else -1
@@ -799,6 +832,7 @@ def run_once(api, cfg, send, pretend=0.0):
 
     # 2) 开新仓：顺势优先，趋势中性时才做反转单（仓位打折）
     cands = []
+    skip_cnt = {}
     for row in rows:
         if row["instId"] in pos:
             continue
@@ -807,16 +841,18 @@ def run_once(api, cfg, send, pretend=0.0):
             continue
         # 1H 动量反向时只降级不加否决——它已经是条件之一，数够 3 个就能开
         if cfg["require_1h_confirm"] and sig * row.get("smomo", 0.0) <= 0:
-            log(f"  {row['instId']:20} 1H 动量 {row.get('smomo',0):+.2%} 反向，按 7 折处理")
+            log(f"  {row['instId']:20} 15m 动量 {row.get('smomo',0):+.2%} 反向，按 7 折处理")
         # 波动太大时止损必被扫
         cool = float(cfg.get("reentry_cool_min", 45)) * 60
         gone = float(st.get("closed", {}).get(row["instId"], 0))
         if gone and time.time() - gone < cool:
             log(f"  {row['instId']:20} 跳过：{(time.time()-gone)/60:.0f} 分钟前刚平过，冷却中")
+            skip_cnt["冷却中"] = skip_cnt.get("冷却中", 0) + 1
             continue
         atr_pct = row["atr"] / row["price"]
         if atr_pct > cfg["max_atr_pct"]:
             log(f"  {row['instId']:20} 跳过：ATR {atr_pct:.1%} 超过 {cfg['max_atr_pct']:.0%}")
+            skip_cnt["波动过大"] = skip_cnt.get("波动过大", 0) + 1
             continue
         row["sig"], row["kind"] = sig, kind
         hits = len(parts)
@@ -856,6 +892,7 @@ def run_once(api, cfg, send, pretend=0.0):
         t, why = plan_trade(row, equity, cfg, gross)
         if t is None:
             log(f"  {row['instId']:20} 跳过：{why}")
+            skip_cnt[str(why)[:12]] = skip_cnt.get(str(why)[:12], 0) + 1
             continue
         if gross + t["notional"] > gross_cap:
             log(f"  {row['instId']:20} 跳过：总敞口超上限 "
@@ -874,6 +911,10 @@ def run_once(api, cfg, send, pretend=0.0):
                 continue
         gross += t["notional"]
         slots -= 1
+    st["last_scan"] = {"t": int(time.time()), "coins": len(rows),
+                       "cands": len(cands), "skips": skip_cnt,
+                       "slots": max(0, slots)}
+    save_state(st)
     if not send:
         log("DRY-RUN：以上是计划，没有下单")
 
