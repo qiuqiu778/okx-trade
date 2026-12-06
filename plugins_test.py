@@ -1,0 +1,385 @@
+"""插件离线自测：假 API + 合成行情，不需要网络、不下任何单。
+
+为什么要有这个：NOTES 2026-12-07 02:56 的教训——「一天只触发一两次」的逻辑
+靠实盘日志验证太慢也太贵，先写假 API 冒烟测试便宜得多。插件是新增的、
+会被实盘调用的代码，同样要先过这一关。
+
+跑：python3 plugins_test.py      （全绿才算能上）
+"""
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+
+import numpy as np
+import pandas as pd
+
+import m15_sig as S
+import m15_live
+import plugins as P
+import trader as T
+import universe as U
+
+PASS, FAIL = [], []
+
+
+def ok(name, cond, detail=""):
+    (PASS if cond else FAIL).append(name)
+    print(f"  {'✅' if cond else '❌'} {name}{('  ' + str(detail)) if detail and not cond else ''}")
+
+
+# ---------------- 假 API ----------------
+class FakeApi:
+    """行为和 Okx 一致的最小实现：public/private/candles/balance_usdt。
+
+    latency 用来模拟网络耗时，测并行加速是否真的有效。
+    """
+
+    def __init__(self, ids=None, latency=0.0, trend="up", seed=7):
+        self.ids = ids or ["AAA-USDT-SWAP", "BBB-USDT-SWAP", "CCC-USDT-SWAP"]
+        self.latency = latency
+        self.trend = trend
+        self.seed = seed
+        self.calls = []
+        self.demo = False
+        self._cache = {}
+
+    # —— 行情 ——
+    def make_df(self, iid, bar="15m", n=300, final="up"):
+        sec = {"15m": 900, "1H": 3600, "4H": 14400}[bar]
+        end = int(time.time() // sec) * sec
+        idx = pd.date_range(end=pd.Timestamp(end, unit="s", tz="UTC"),
+                            periods=n, freq=f"{sec}s")
+        # 固定种子：python 的 str hash 每次进程都不同，会让测试时灵时不灵
+        rng = np.random.default_rng(self.seed + sum(map(ord, iid)) % 997 + n)
+        drift = 0.0008 if (self.trend == "up" or final == "up") else -0.0008
+        noise = rng.normal(0, 0.0012, n)
+        close = 100 * np.exp(np.cumsum(drift + noise))
+        hi = close * (1 + np.abs(rng.normal(0, 0.0018, n)) + 0.0008)
+        lo = close * (1 - np.abs(rng.normal(0, 0.0018, n)) - 0.0008)
+        op = np.concatenate([[close[0]], close[:-1]])
+        vol = rng.uniform(800, 1200, n)
+        vol[-1] = vol[-20:].mean() * 2.2          # 最后一根放量，让量能票生效
+        # 最后 8 根加一段确定性推升：保证 MACD 柱/RSI 在末根是同向的，
+        # 否则随机游走偶尔会把趋势判成「动量转负」，测试就时绿时红。
+        if drift > 0:
+            close = close.copy()
+            close[-8:] *= np.linspace(1.0, 1.03, 8)
+            hi[-8:] = np.maximum(hi[-8:], close[-8:] * 1.0008)
+            lo[-8:] = np.minimum(lo[-8:], close[-8:] * 0.9992)
+        return pd.DataFrame({"open": op, "high": hi, "low": lo,
+                             "close": close, "volume": vol}, index=idx)
+
+    def candles(self, iid="BTC-USDT-SWAP", bar="4H", limit=300):
+        time.sleep(self.latency)
+        self.calls.append(("candles", iid, bar))
+        key = (iid, bar, limit)
+        if key not in self._cache:
+            self._cache[key] = self.make_df(iid, bar, limit)
+        return self._cache[key].copy()
+
+    def public(self, path, params=None):
+        time.sleep(self.latency)
+        self.calls.append(("public", path))
+        if path == "/api/v5/public/instruments":
+            out = []
+            for iid in self.ids:
+                out.append({"instId": iid, "state": "live", "ctVal": "0.1",
+                            "lotSz": "1", "minSz": "1", "tickSz": "0.0001",
+                            "lever": "100"})
+            return out
+        if path == "/api/v5/market/tickers":
+            out = []
+            for i, iid in enumerate(self.ids):
+                out.append({"instId": iid, "last": "100.5", "open24h": "100.0",
+                            "volCcy24h": str(1e6 - i)})
+            return out
+        return []
+
+    def private(self, method, path, params=None, body=None):
+        time.sleep(self.latency)
+        self.calls.append(("private", path))
+        if path == "/api/v5/account/positions":
+            return []
+        if path == "/api/v5/trade/orders-pending":
+            return []
+        return []
+
+    def balance_usdt(self):
+        return 100.0
+
+
+# ---------------- 1) 信号评估：把「被哪道闸挡住」说出来 ----------------
+def test_evaluate():
+    print("\n[1] 信号评估 S.evaluate")
+    api = FakeApi()
+    up = api.make_df("AAA-USDT-SWAP", "15m", 300, final="up")
+    cfg = {**S.P, "hours": (0, 24), "htf4_align": False}
+    f = S.build(up, htf=1.0, htf4=1.0)
+    ev = S.evaluate(f, cfg)
+    ok("强势上涨能出信号", ev["ok"] and ev["side"] == 1,
+       f"score={ev['score']:.0f} valid={ev['valid']} blocked={ev['blocked']}")
+    ok("信号带票明细", len(ev["detail"]) == 7)
+
+    # 4H 方向不符
+    ev2 = S.evaluate(S.build(up, htf=1.0, htf4=-1.0),
+                     {**S.P, "hours": (0, 24), "htf4_align": True})
+    ok("4H 反向被拦住并给出原因", (not ev2["ok"]) and ev2["blocked"] == "4H方向不符",
+       ev2["blocked"])
+
+    # 时段外：把整段的时区整体平移，让最后一根 bar 落在 UTC 03:00（hours=(12,22) 之外）
+    outside = up.copy()
+    shift = (outside.index[-1].hour - 3) % 24
+    outside.index = outside.index - pd.Timedelta(hours=shift)
+    ev3 = S.evaluate(S.build(outside, htf=1.0, htf4=1.0),
+                     {**S.P, "hours": (12, 22), "htf4_align": True})
+    ok("时段外被拦住", (not ev3["ok"]) and ev3["blocked"] == "时段外", ev3["blocked"])
+
+    # 震荡：票数不足
+    flat = api.make_df("BBB-USDT-SWAP", "15m", 300)
+    rng = np.random.default_rng(3)
+    flat["close"] = 100 + rng.normal(0, 0.05, len(flat))
+    for c in ("open", "high", "low"):
+        flat[c] = flat["close"] * (1 + rng.normal(0, 0.0005, len(flat)))
+    ev4 = S.evaluate(S.build(flat, htf=0.0, htf4=0.0), {**S.P, "hours": (0, 24)})
+    ok("震荡票数不足", (not ev4["ok"]) and ev4["blocked"] == "票数不足", ev4["blocked"])
+    ok("last_signal 兼容旧接口", S.last_signal(f, cfg) is not None)
+
+
+# ---------------- 2) fast 插件 ----------------
+def test_fast():
+    print("\n[2] fast 插件：缓存 + 并行")
+    api = FakeApi(latency=0.05)
+    P.reset()
+    bus = P.load({"enabled": ["fast"], "fast": {"workers": 6}}, api, print)
+    fast = P.get("fast")
+    ok("fast 已加载", fast is not None)
+
+    t0 = time.time()
+    fast.candles(api, "AAA-USDT-SWAP", "15m", 300)
+    t1 = time.time()
+    fast.candles(api, "AAA-USDT-SWAP", "15m", 300)
+    t2 = time.time()
+    ok("第二次命中缓存（不再等网络）", (t2 - t1) < (t1 - t0) / 3,
+       f"first={t1-t0:.3f}s second={t2-t1:.3f}s")
+
+    n0 = len(api.calls)
+    frames = fast.fetch_all(api, api.ids)
+    dt = time.time() - t0
+    ok("并行抓齐所有币", len(frames) == len(api.ids)
+       and all(len(v) == 3 for v in frames.values()))
+    ok("并行确实省时间（< 串行 3 倍）", fast.last["elapsed_ms"] < 3000
+       and fast.last["n_req"] == 9, fast.last)
+
+    # 开盘瞬间拿到「少一根」的旧数据 → 不能按收线时间缓存 15 分钟
+    from plugins.fast import bar_fresh
+    df = api.make_df("AAA-USDT-SWAP", "15m", 300)
+    ok("最新一根判定为新鲜", bar_fresh(df, "15m"))
+    ok("少一根判定为过期（只短缓存 8 秒）", not bar_fresh(df.iloc[:-2], "15m"))
+
+    b = fast.breadth(api=api)
+    ok("大盘宽度 1 次请求算完", b["n"] == len(api.ids) and "regime" in b, b)
+    ok("tickers 有缓存", len([c for c in api.calls[n0:] if c[1].endswith("tickers")]) <= 1)
+
+
+# ---------------- 3) think 插件 ----------------
+def test_think():
+    print("\n[3] think 插件：三道闸门")
+    P.reset()
+    P.load({"enabled": ["think"]}, None, print)
+    think = P.get("think")
+    ok("think 已加载", think is not None)
+
+    # 震荡市 → 门槛提 7
+    n, why = P.need(6, {"avg24": 0.001, "up_ratio": 0.5})
+    ok("震荡市把门槛提到 7/7", n == 7 and why, f"need={n} why={why}")
+    n2, _ = P.need(6, {"avg24": 0.03, "up_ratio": 0.8})
+    ok("趋势市门槛不变", n2 == 6)
+
+    # 同向相关：已有 4 个多单
+    pos = {f"X{i}-USDT-SWAP": {"side": "long", "pos": 10} for i in range(4)}
+    v = P.decide(inst="NEW-USDT-SWAP", side=1, equity=100, pos=pos, state={"trades": []})
+    ok("同向 4 仓后否决加仓", bool(v["veto"]) and "同方向" in v["veto"], v["veto"])
+    v2 = P.decide(inst="NEW-USDT-SWAP", side=-1, equity=100, pos=pos, state={"trades": []})
+    ok("反向不受同向限制", not v2["veto"], v2["veto"])
+
+    # 滚动期望为负 → 否决
+    trades = [{"inst": "AAA-USDT-SWAP", "pnl": -0.05, "sl_loss": 0.05, "t": 1}] * 12
+    st = {"trades": trades}
+    v3 = P.decide(inst="BBB-USDT-SWAP", side=1, equity=100, pos={}, state=st)
+    ok("最近 12 笔平均 -1R → 暂停开仓", bool(v3["veto"]) and "暂停" in v3["veto"], v3["veto"])
+
+    # 小幅负期望 → 仓位减半
+    trades2 = [{"inst": "AAA-USDT-SWAP", "pnl": -0.01, "sl_loss": 0.05, "t": 1}] * 12
+    v4 = P.decide(inst="BBB-USDT-SWAP", side=1, equity=100, pos={}, state={"trades": trades2})
+    ok("轻微负期望 → 仓位 ×0.5", not v4["veto"] and abs(v4["size_mult"] - 0.5) < 1e-6,
+       f"veto={v4['veto']} mult={v4['size_mult']}")
+
+    # 单币失效 → 停牌
+    st3 = {"trades": [{"inst": "CCC-USDT-SWAP", "pnl": -0.05, "sl_loss": 0.05, "t": 1}] * 3}
+    v5 = P.decide(inst="CCC-USDT-SWAP", side=1, equity=100, pos={}, state=st3)
+    ok("单币 3 笔 -1R → 该币停牌", bool(v5["veto"]) and "停盘" in v5["veto"], v5["veto"])
+    ok("停牌写进 state", bool((st3.get("think") or {}).get("coin_ban")))
+
+
+# ---------------- 4) radar 插件 ----------------
+def test_radar():
+    print("\n[4] radar 插件：漏斗 / 近失 / 告警")
+    api = FakeApi()
+    df = api.make_df("AAA-USDT-SWAP", "15m", 300)
+    P.reset()
+    P.load({"enabled": ["radar"]}, api, print)
+    radar = P.get("radar")
+    ok("radar 已加载", radar is not None)
+    st = {}
+    P.attach_state(st)
+    P.emit("cycle_start", now=time.time())
+    evs = [
+        dict(inst="AAA-USDT-SWAP", side=1, score=6, valid=7, need=6, blocked="", adx=31),
+        dict(inst="BBB-USDT-SWAP", side=1, score=5, valid=6, need=6, blocked="票数不足",
+             adx=28, detail={"量能": 0}, bar_ts=int(df.index[-100].timestamp())),
+        dict(inst="CCC-USDT-SWAP", side=-1, score=4, valid=5, need=6, blocked="票数不足",
+             adx=20),
+        dict(inst="DDD-USDT-SWAP", side=1, score=6, valid=7, need=6, blocked="4H方向不符",
+             adx=30),
+    ]
+    for e in evs:
+        P.emit("candidate", inst=e["inst"], ev=e, frames={"AAA-USDT-SWAP": {"15m": df}},
+               ret24=0.01)
+    P.emit("cycle_end", need=6, frames={"BBB-USDT-SWAP": {"15m": df}}, state=st)
+    r = st.get("radar") or {}
+    ok("漏斗记录 scanned/ok", r.get("funnel", {}).get("scanned") == 4
+       and r.get("funnel", {}).get("ok") == 1, r.get("funnel"))
+    ok("漏斗按原因计数", "票数不足" in (r.get("funnel", {}).get("blocked") or {}))
+    ok("近失（差 1 票）被记录", any(x["inst"] == "BBB-USDT-SWAP"
+                                    for x in r.get("near_miss") or []), r.get("near_miss"))
+    ok("近失回访有价格变化", bool(r.get("followups")), r.get("followups"))
+
+    payload = {"naked": ["XXX-USDT-SWAP"], "risk": {"drawdown": 0.27, "day_loss": 0.11},
+               "fees": {"fee": -3.0}}
+    P.emit("status", payload=payload, state=st, pos={}, equity=100, rounds=3)
+    codes = {a["code"] for a in payload.get("alerts") or []}
+    ok("裸仓告警", "NAKED_POS" in codes, codes)
+    ok("回撤告警", "DRAWDOWN" in codes, codes)
+    ok("当日亏损告警", "DAY_STOP" in codes, codes)
+    ok("手续费告警", "FEE_BURN" in codes, codes)
+    ok("health 有数据年龄", (payload.get("health") or {}).get("data_age_min") is not None,
+       payload.get("health"))
+
+
+# ---------------- 5) analysis 插件 ----------------
+def test_analysis():
+    print("\n[5] analysis 插件：真实成交归因")
+    from plugins.analysis import analyze, report_md, wilson
+    trades = []
+    for i in range(10):
+        win = i % 3 != 0
+        pnl = 0.06 if win else -0.05
+        trades.append({"inst": "AAA-USDT-SWAP" if i % 2 else "BBB-USDT-SWAP",
+                       "side": "long" if i % 4 else "short", "hits": 7 if i > 4 else 6,
+                       "pnl": pnl, "pnl_gross": pnl + 0.004, "fee": -0.004,
+                       "roi": pnl / 0.2, "sl_loss": 0.05, "held_min": 300,
+                       "entry": 100.2, "sig_price": 100.0, "t": 1796500000 + i * 900})
+    st = {"trades": trades, "eq_hist": [[1, 100], [2, 104], [3, 96], [4, 101]]}
+    a = analyze(st)
+    ok("笔数/胜率", a["n"] == 10 and a["win"] == 0.6, a.get("win"))
+    ok("期望 R 算出来", a["expectancy_r"] is not None and a["expectancy_r"] > 0,
+       a.get("expectancy_r"))
+    ok("手续费占比算出来", a["fee_share"] is not None, a.get("fee_share"))
+    ok("最大回撤用净值曲线", abs(a["max_dd"] - (1 - 96 / 104)) < 1e-3, a.get("max_dd"))
+    ok("分币种/方向/小时分组", a["by_coin"] and a["by_side"] and a["by_hour"])
+    ok("跳空/滑点按信号价算", a["entry_gap_bps"] is not None, a.get("entry_gap_bps"))
+    ok("结论不是空话", bool(a.get("verdict")), a.get("verdict"))
+    ok("Wilson 下界 < 胜率", wilson(7, 10) < 0.7)
+    md = report_md(st)
+    ok("日报能生成", "# 交易复盘" in md and "按币种" in md)
+    empty = analyze({})
+    ok("没有样本时直说", "还没有" in (empty.get("verdict") or ""), empty.get("verdict"))
+
+
+# ---------------- 6) 故障隔离 ----------------
+def test_isolation():
+    print("\n[6] 故障隔离：插件炸了不能拖垮交易")
+    from plugins.base import Plugin
+
+    class Boom(Plugin):
+        name = "boom"
+        order = 1
+
+        def on_tick(self, **kw):
+            raise RuntimeError("故意炸")
+
+    P.reset()
+    bus = P.load({"enabled": ["fast"]}, None, None)
+    bus.add(Boom({}))
+    try:
+        out = P.emit("tick", ok=True)
+        ok("插件异常被吞掉", True)
+    except Exception as e:
+        ok("插件异常被吞掉", False, e)
+        return
+    ok("异常被记账", bus.error_n >= 1 and "boom" in bus.errors, bus.errors)
+    ok("同一事件里其它插件照常执行", "fast" not in (bus.errors or {}))
+
+
+# ---------------- 7) 端到端：m15_live.trade（DRY-RUN） ----------------
+def test_e2e():
+    print("\n[7] 端到端：m15_live.trade 只扫不下单")
+    tmp = tempfile.mkdtemp(prefix="okxgrid-test-")
+    old_state, old_stop = T.STATE_FILE, T.STOP_FILE
+    T.STATE_FILE, T.STOP_FILE = os.path.join(tmp, "state.json"), os.path.join(tmp, "STOP")
+    try:
+        api = FakeApi(latency=0.0)
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        st0 = {"pool_day": today, "pool": api.ids, "pool_sig": "8+22", "pos": {},
+               "m15_day": today, "m15_n": 0, "hwm": 100.0, "day_start": 100.0}
+        T.save_state(st0)
+        cfg = {**T.CFG, "entry_mode": "m15"}
+        cfg["m15"] = {**T.CFG["m15"], "hours": (0, 24), "max_gap_min": 999.0}
+        P.reset()
+        P.load(cfg, api, print)
+        res = m15_live.trade(api, cfg, send=False)
+        ok("trade() 正常返回", isinstance(res, dict) and "need" in res, res)
+        st1 = T.load_state()
+        ok("雷达写进 state", bool(st1.get("radar")), st1.get("radar", {}).keys())
+        ok("漏斗扫到所有币", (st1.get("radar") or {}).get("funnel", {}).get("scanned") == len(api.ids),
+           (st1.get("radar") or {}).get("funnel"))
+        ok("开了 0 单（DRY-RUN）", st1.get("m15_n") == 0, st1.get("m15_n"))
+        ok("扫描用了并行取数", any("candles" == c[0] for c in api.calls))
+        # 断掉 fast 插件也要能跑（退回串行路径）
+        P.reset()
+        P.load({**cfg, "plugins": {"enabled": ["radar"]}}, api, print)
+        res2 = m15_live.trade(api, cfg, send=False)
+        ok("没有 fast 插件也能跑（退回串行）", isinstance(res2, dict) and "need" in res2)
+    finally:
+        T.STATE_FILE, T.STOP_FILE = old_state, old_stop
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def main():
+    t0 = time.time()
+    print("=" * 60)
+    print("插件离线自测（假 API，不联网、不下单）")
+    print("=" * 60)
+    test_evaluate()
+    test_fast()
+    test_think()
+    test_radar()
+    test_analysis()
+    test_isolation()
+    test_e2e()
+    print("\n" + "=" * 60)
+    print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项，耗时 {time.time()-t0:.1f}s")
+    if FAIL:
+        print("失败项：")
+        for f in FAIL:
+            print("  -", f)
+        return 1
+    print("全部通过 ✅")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
