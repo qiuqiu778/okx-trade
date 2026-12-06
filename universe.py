@@ -3,6 +3,11 @@
 只读公开接口，不需要 Key。
 """
 import json
+import time
+
+# 合约参数缓存：一轮扫描里 swap_meta 会被调用 3~4 次（巡检/下单/扫描各一次），
+# 但这份数据一天都不变，每次重拉纯属浪费 0.5~1 秒。默认缓存 5 分钟。
+_META = {"t": 0.0, "v": None}
 
 
 # 大宗商品：保留（黄金、白银、铂、钯、原油、天然气、铜）
@@ -42,8 +47,14 @@ def classify(inst_id):
     return "crypto"
 
 
-def swap_meta(api):
-    """instId -> 合约参数（ctVal 每张面值、lotSz 步长、minSz 最小张数、tickSz 报价精度）"""
+def swap_meta(api, ttl=300):
+    """instId -> 合约参数（ctVal 每张面值、lotSz 步长、minSz 最小张数、tickSz 报价精度）
+
+    ttl>0 时走进程内缓存；拿缓存失败不会写空值（下一次照样重试）。
+    """
+    now = time.time()
+    if ttl > 0 and _META["v"] is not None and now - _META["t"] < ttl:
+        return _META["v"]
     rows = api.public("/api/v5/public/instruments", {"instType": "SWAP"})
     out = {}
     for d in rows:
@@ -61,7 +72,14 @@ def swap_meta(api):
             }
         except (KeyError, ValueError):
             continue
+    if ttl > 0 and out:
+        _META["t"], _META["v"] = now, out
     return out
+
+
+def invalidate_meta():
+    """强制下次重新拉合约参数（换池子/测试用）。"""
+    _META["t"], _META["v"] = 0.0, None
 
 
 def rank_by_volume(api, meta):
