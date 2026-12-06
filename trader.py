@@ -351,6 +351,18 @@ def run_once(api, cfg, send, pretend=0.0):
         log(f"  {r['instId']:20} {r['price']:>13,.4f} score {sc} "
             f"ATR {r['atr']/r['price']:5.2%} {'→ 多' if sig>0 else ('→ 空' if sig<0 else '→ 观望')}")
 
+    # 0a) 池外的仓位（被类型过滤或跌出前 N）→ 平掉
+    universe_ids = {r["instId"] for r in rows}
+    for iid, p in list(pos.items()):
+        if iid not in universe_ids:
+            log(f"  {iid:20} 不在当前池 → 平仓")
+            if send:
+                try:
+                    api.close_position(iid, pos_side=p.get("side") if HEDGE["on"] else None)
+                    pos.pop(iid, None)
+                except OkxError as e:
+                    log(f"    平仓失败: {e}")
+
     # 0) 仓位管理：保本止损 + 短期反向收紧
     try:
         sync_exits(api, rows, pos, send)
