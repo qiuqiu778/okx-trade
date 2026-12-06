@@ -651,7 +651,7 @@ def main():
                     f"slTriggerPx={a.get('slTriggerPx') or '空'}")
                 if not a.get("tpTriggerPx"):
                     log(f"      ⚠ 这张单没有止盈！")
-            if has or iid not in meta:
+            if len(alist) or iid not in meta:
                 continue
             entry = p["avg_px"]
             lev = p.get("lever") or 20
