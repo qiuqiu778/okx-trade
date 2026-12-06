@@ -74,6 +74,11 @@ def rnd_down(x, step):
     return float(np.floor(x / step + 1e-9) * step)
 
 
+def fs(v):
+    """把数字格式化成 OKX 能吃的十进制字符串（避免 2.9e-06 这种科学计数法）。"""
+    return np.format_float_positional(float(v), trim="-", precision=12)
+
+
 def rnd_px(x, tick):
     return float(round(x / tick) * tick)
 
@@ -320,7 +325,7 @@ def sync_exits(api, rows, pos, send):
             try:
                 api.private("POST", "/api/v5/trade/amend-algos", body={
                     "instId": iid, "algoId": a["algoId"],
-                    "newSlTriggerPx": f"{new_sl:g}", "newSlOrdPx": "-1"})
+                    "newSlTriggerPx": fs(new_sl), "newSlOrdPx": "-1"})
             except OkxError as e:
                 log(f"    调整止损失败: {e}")
 
@@ -341,7 +346,7 @@ def open_position(api, row, t, cfg):
     side = "buy" if t["sig"] > 0 else "sell"
     pos_side = ("long" if t["sig"] > 0 else "short") if HEDGE["on"] else None
     body = {"instId": iid, "tdMode": "cross", "side": side,
-            "ordType": "market", "sz": f"{t['sz']:g}"}
+            "ordType": "market", "sz": fs(t["sz"])}
     if pos_side:
         body["posSide"] = pos_side
     api.private("POST", "/api/v5/trade/order", body=body)
@@ -372,16 +377,16 @@ def open_position(api, row, t, cfg):
     algo = {
         "instId": iid, "tdMode": "cross",
         "side": "sell" if t["sig"] > 0 else "buy",
-        "ordType": "conditional", "sz": f"{t['sz']:g}",
-        "tpTriggerPx": f"{tp:g}", "tpOrdPx": "-1",
-        "slTriggerPx": f"{sl:g}", "slOrdPx": "-1",
+        "ordType": "conditional", "sz": fs(t["sz"]),
+        "tpTriggerPx": fs(tp), "tpOrdPx": "-1",
+        "slTriggerPx": fs(sl), "slOrdPx": "-1",
         "reduceOnly": "true",
     }
     if pos_side:
         algo["posSide"] = pos_side
     try:
         api.private("POST", "/api/v5/trade/order-algo", body=algo)
-        log(f"    成交 {entry:.6g} → TP {tp:.6g} SL {sl:.6g}")
+        log(f"    成交 {fs(entry)} → TP {fs(tp)} SL {fs(sl)}")
     except OkxError as e:
         log(f"    {iid} 止盈止损挂单失败: {e} → 立即平仓保命")
         try:
