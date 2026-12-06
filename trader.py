@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 import numpy as np
 import pandas as pd
 
+import factors
 import universe as U
 from okx import Okx, OkxError
 
@@ -39,12 +40,12 @@ CFG = {
     "tp_atr": 4.0,
     "sl_atr": 2.0,
     "max_sl_pct": 0.20,
-    "mode": "trend",        # trend | breakout | meanrev
+    "mode": "multi",        # multi | trend | breakout | meanrev
     "fast": 48, "slow": 144,
     "brk_n": 55,
     "bb_n": 48,
     "atr_n": 14,
-    "min_score": {"trend": 0.005, "breakout": 0.5, "meanrev": 1.0},
+    "min_score": {"trend": 0.005, "breakout": 0.5, "meanrev": 1.0, "multi": 0.5},
     "max_dd": 0.35,
 }
 
@@ -143,13 +144,24 @@ def scan(api, cfg):
             need = max(cfg["slow"], cfg["brk_n"], cfg["bb_n"]) + 5
             if len(df) < need:
                 continue
-            score, atr, price, last_t = compute(df, cfg)
-            if price <= 0 or atr <= 0:
-                continue
-            rows.append({"instId": iid, "price": price, "score": score, "atr": atr,
-                         "bar": last_t, "meta": meta[iid]})
+            if cfg["mode"] == "multi":
+                f = factors.compute(df, cfg["atr_n"])
+                if f["price"] <= 0 or f["atr"] <= 0:
+                    continue
+                rows.append({"instId": iid, **f, "meta": meta[iid]})
+            else:
+                score, atr, price, last_t = compute(df, cfg)
+                if price <= 0 or atr <= 0:
+                    continue
+                rows.append({"instId": iid, "price": price, "score": score,
+                             "atr": atr, "bar": last_t, "meta": meta[iid]})
         except Exception as e:
             log(f"  {iid} 取数失败: {type(e).__name__}")
+    if cfg["mode"] == "multi" and rows:
+        btc = api.candles("BTC-USDT-SWAP", BAR, 220)
+        btc_ret30 = factors.compute(btc, cfg["atr_n"])["ret30"]
+        factors.composite(rows, btc_ret30)
+        log(f"市场宽度 {factors.breadth(rows):.0%}（趋势向上的币占比）")
     return rows
 
 
@@ -241,7 +253,9 @@ def run_once(api, cfg, send, pretend=0.0):
     log("信号强度前 6：")
     for r in top:
         sig = signal_of(r["score"], cfg)
-        log(f"  {r['instId']:20} {r['price']:>13,.4f} score {r['score']:+7.2%} "
+        sc = (f"{r['score']:+6.2f}" if cfg["mode"] == "multi"
+              else f"{r['score']:+7.2%}")
+        log(f"  {r['instId']:20} {r['price']:>13,.4f} score {sc} "
             f"ATR {r['atr']/r['price']:5.2%} {'→ 多' if sig>0 else ('→ 空' if sig<0 else '→ 观望')}")
 
     # 1) 已有仓位：信号反转就平
@@ -298,7 +312,7 @@ def main():
     ap.add_argument("--confirm-live", action="store_true", help="实盘二次确认")
     ap.add_argument("--demo", action="store_true", help="模拟盘")
     ap.add_argument("--loop", action="store_true")
-    ap.add_argument("--mode", choices=["trend", "breakout", "meanrev"],
+    ap.add_argument("--mode", choices=["multi", "trend", "breakout", "meanrev"],
                     help="信号模式，默认用配置里的")
     ap.add_argument("--pretend-equity", type=float, default=0.0)
     ap.add_argument("--min-sizes", action="store_true")

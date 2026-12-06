@@ -1,0 +1,112 @@
+"""多因子打分：把「市场行为」拆成可比较的数，再横向排序。
+
+关键思路是**横截面**：不给每只币设绝对阈值，而是问
+「这个币今天在 50 个币里排第几」。市场整体涨跌会自动被抵消掉，
+剩下的是相对强弱——这才是能持续赚钱的部分。
+
+五个因子：
+  trend      趋势位置   EMA48/EMA144 偏离 + 价格相对 EMA200
+  momentum   动量       ROC24 与 RSI 偏离
+  structure  结构       Donchian 通道内位置、高低点是否抬高
+  volume     量能       近 20 根均量 / 近 60 根均量
+  rs         相对强度   本币 30 根收益 - BTC 30 根收益
+
+每个因子先在当前 universe 内做 z-score，再加权合成。
+"""
+import numpy as np
+import pandas as pd
+
+
+def _rsi(c, n=14):
+    d = c.diff()
+    up = d.clip(lower=0).rolling(n).mean()
+    dn = (-d.clip(upper=0)).rolling(n).mean()
+    rs = up / dn.replace(0, np.nan)
+    return (100 - 100 / (1 + rs)).fillna(50)
+
+
+def _adx(df, n=14):
+    h, l, c = df["high"], df["low"], df["close"]
+    up = h.diff()
+    dn = -l.diff()
+    plus = np.where((up > dn) & (up > 0), up, 0.0)
+    minus = np.where((dn > up) & (dn > 0), dn, 0.0)
+    tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()],
+                   axis=1).max(axis=1)
+    atr = tr.rolling(n).mean()
+    pdi = 100 * pd.Series(plus, index=df.index).rolling(n).mean() / atr
+    mdi = 100 * pd.Series(minus, index=df.index).rolling(n).mean() / atr
+    dx = (abs(pdi - mdi) / (pdi + mdi).replace(0, np.nan)) * 100
+    return dx.rolling(n).mean().fillna(0)
+
+
+def compute(df, atr_n=14):
+    c, h, l, v = df["close"], df["high"], df["low"], df["volume"]
+    price = float(c.iloc[-1])
+
+    ema_f = c.ewm(span=48, adjust=False).mean()
+    ema_s = c.ewm(span=144, adjust=False).mean()
+    ema_l = c.ewm(span=200, adjust=False).mean()
+    trend = float(ema_f.iloc[-1] / ema_s.iloc[-1] - 1.0) + \
+            float(price / ema_l.iloc[-1] - 1.0) * 0.5
+
+    roc24 = float(price / c.iloc[-25] - 1.0) if len(c) > 25 else 0.0
+    rsi = float(_rsi(c).iloc[-1])
+    momentum = roc24 + (rsi - 50) / 1000.0
+
+    n = 55
+    hh = float(h.rolling(n).max().shift(1).iloc[-1])
+    ll = float(l.rolling(n).min().shift(1).iloc[-1])
+    structure = float(np.clip((price - ll) / (hh - ll), 0, 1) * 2 - 1) if hh > ll else 0.0
+    adx = float(_adx(df).iloc[-1])
+    structure *= min(1.0, adx / 25.0)      # 无趋势时结构信号打折
+
+    v20 = float(v.tail(20).mean())
+    v60 = float(v.tail(60).mean())
+    volume = float(np.log((v20 + 1e-9) / (v60 + 1e-9))) if v60 > 0 else 0.0
+
+    tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()],
+                   axis=1).max(axis=1)
+    atr = float(tr.rolling(atr_n).mean().iloc[-1])
+
+    ret30 = float(price / c.iloc[-31] - 1.0) if len(c) > 31 else 0.0
+
+    return {"price": price, "atr": atr, "trend": trend, "momentum": momentum,
+            "structure": structure, "volume": volume, "ret30": ret30,
+            "bar": df.index[-1]}
+
+
+WEIGHTS = {"trend": 0.30, "momentum": 0.22, "structure": 0.16,
+           "volume": 0.10, "rs": 0.22}
+
+
+def _zscore(vals):
+    a = np.asarray(vals, dtype=float)
+    sd = a.std()
+    if not np.isfinite(sd) or sd == 0:
+        return np.zeros_like(a)
+    return (a - a.mean()) / sd
+
+
+def composite(rows, btc_ret30):
+    """给每行算综合分（z-score 加权和），原地写入 row['score'] 和因子明细。"""
+    if not rows:
+        return rows
+    for k in ["trend", "momentum", "structure", "volume"]:
+        zs = _zscore([r[k] for r in rows])
+        for r, z in zip(rows, zs):
+            r.setdefault("z", {})[k] = float(z)
+    zs = _zscore([r["ret30"] - btc_ret30 for r in rows])
+    for r, z in zip(rows, zs):
+        r["z"]["rs"] = float(z)
+
+    for r in rows:
+        r["score"] = float(sum(WEIGHTS[k] * r["z"][k] for k in WEIGHTS))
+    return rows
+
+
+def breadth(rows):
+    """市场宽度：多少比例的币在 0 上方（用 trend 原始值粗判）。"""
+    if not rows:
+        return 0.5
+    return float(sum(1 for r in rows if r["trend"] > 0) / len(rows))
