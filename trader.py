@@ -237,7 +237,7 @@ def run_once(api, cfg, send, pretend=0.0):
             continue
         log(f"  {row['instId']:20} {row['price']:>12,.4f} bias {row['bias']:+6.2%} "
             f"→ {'多' if sig>0 else '空'} {t['sz']:g} 张 "
-            f"{t['lev']}x 名义 {t['notional']:,.0f} 保证金 {t['margin']:,.0f} "
+            f"{t['lev']}x 名义 {t['notional']:,.2f} 保证金 {t['margin']:,.2f} "
             f"TP {t['tp']:,.6g} SL {t['sl']:,.6g}")
         if send:
             try:
