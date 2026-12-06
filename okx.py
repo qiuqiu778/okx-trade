@@ -131,9 +131,11 @@ class Okx:
             "volCcy", "volCcyQuote", "confirm"])
         df = df[df["confirm"] == "1"]          # 只要收过盘的 bar，避免用未完成 K 线
         df["time"] = pd.to_datetime(df["ts"].astype("int64"), unit="ms", utc=True)
-        for c in ["open", "high", "low", "close"]:
+        for c in ["open", "high", "low", "close", "vol"]:
             df[c] = df[c].astype(float)
-        return df.set_index("time").sort_index()[["open", "high", "low", "close"]]
+        df = df.rename(columns={"vol": "volume"})
+        return df.set_index("time").sort_index()[
+            ["open", "high", "low", "close", "volume"]]
 
     def balance_usdt(self):
         d = self.private("GET", "/api/v5/account/balance", {"ccy": "USDT"})
