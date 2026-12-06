@@ -287,9 +287,9 @@ def pending_algos(api):
     return out
 
 
-def ensure_tpsl(api, pos, meta, send):
-    """每次运行都检查：有仓位却没有条件单，就按均价补挂。"""
-    if not pos or not send:
+def ensure_tpsl(api, pos, meta, send, verbose=False):
+    """巡检：每张仓位必须同时有止盈和止损，缺哪条补哪条。"""
+    if not pos:
         return
     try:
         algos = pending_algos(api)
@@ -297,31 +297,41 @@ def ensure_tpsl(api, pos, meta, send):
         log(f"  查询条件单失败: {e}")
         return
     for iid, p in pos.items():
-        if len(algos.get(iid, [])) or iid not in meta:
+        if iid not in meta:
+            continue
+        alist = algos.get(iid, [])
+        has_tp = any(a.get("tpTriggerPx") for a in alist)
+        has_sl = any(a.get("slTriggerPx") for a in alist)
+        if verbose:
+            log(f"  {iid:20} 方向={p.get('side',''):5} 杠杆={p.get('lever',0):g}x "
+                f"均价={p.get('avg_px',0):.6g} 止盈={'有' if has_tp else '缺'} "
+                f"止损={'有' if has_sl else '缺'}")
+        if has_tp and has_sl:
+            continue
+        if not send:
             continue
         entry = p.get("avg_px") or 0
         if entry <= 0:
             continue
+        m = meta[iid]
         lev = p.get("lever") or 20
         sl_pct = min(0.6 / lev, 0.10)
         long_ = p.get("side") == "long"
-        sl = entry * (1 - sl_pct) if long_ else entry * (1 + sl_pct)
-        tp = entry * (1 + sl_pct * 3) if long_ else entry * (1 - sl_pct * 3)
-        m = meta[iid]
-        sl = rnd_px(sl, m["tickSz"]); tp = rnd_px(tp, m["tickSz"])
-        body = {"instId": iid, "tdMode": "cross",
-                "side": "sell" if long_ else "buy",
-                "ordType": "conditional",
-                "sz": fs(rnd_down(abs(p["pos"]), m["lotSz"])),
-                "tpTriggerPx": fs(tp), "tpOrdPx": "-1",
-                "slTriggerPx": fs(sl), "slOrdPx": "-1", "reduceOnly": "true"}
-        if HEDGE["on"]:
-            body["posSide"] = p.get("side")
+        sz = rnd_down(abs(p["pos"]), m["lotSz"])
+        close_side = "sell" if long_ else "buy"
         try:
-            api.private("POST", "/api/v5/trade/order-algo", body=body)
-            log(f"  {iid:20} 裸仓！已补挂 TP {fs(tp)} SL {fs(sl)}")
+            if not has_tp:
+                tp = entry * (1 + sl_pct * 3) if long_ else entry * (1 - sl_pct * 3)
+                place_leg(api, iid, close_side, p.get("side"), sz,
+                          rnd_px(tp, m["tickSz"]), "tp")
+                log(f"  {iid:20} 缺止盈 → 已补 {fs(rnd_px(tp, m['tickSz']))}")
+            if not has_sl:
+                sl = entry * (1 - sl_pct) if long_ else entry * (1 + sl_pct)
+                place_leg(api, iid, close_side, p.get("side"), sz,
+                          rnd_px(sl, m["tickSz"]), "sl")
+                log(f"  {iid:20} 缺止损 → 已补 {fs(rnd_px(sl, m['tickSz']))}")
         except OkxError as e:
-            log(f"  {iid:20} 裸仓补挂失败: {e}")
+            log(f"  {iid:20} 补挂失败: {e}")
 
 
 def sync_exits(api, rows, pos, send):
@@ -369,6 +379,21 @@ def sync_exits(api, rows, pos, send):
                 log(f"    调整止损失败: {e}")
 
 
+def place_leg(api, iid, close_side, pos_side, sz, trigger, kind):
+    """单独挂一条腿：kind=tp 或 sl。OKX 同时传 tp+sl 只会建止损，必须拆开。"""
+    body = {"instId": iid, "tdMode": "cross", "side": close_side,
+            "ordType": "conditional", "sz": fs(sz), "reduceOnly": "true"}
+    if pos_side:
+        body["posSide"] = pos_side
+    if kind == "tp":
+        body["tpTriggerPx"] = fs(trigger)
+        body["tpOrdPx"] = "-1"
+    else:
+        body["slTriggerPx"] = fs(trigger)
+        body["slOrdPx"] = "-1"
+    api.private("POST", "/api/v5/trade/order-algo", body=body)
+
+
 def open_position(api, row, t, cfg):
     """两步下单：先市价成交，再按真实成交价挂止盈止损。
 
@@ -413,18 +438,10 @@ def open_position(api, row, t, cfg):
         sl = max(sl, rnd_px(entry + pad, meta["tickSz"]))
         tp = min(tp, rnd_px(entry - pad, meta["tickSz"]))
 
-    algo = {
-        "instId": iid, "tdMode": "cross",
-        "side": "sell" if t["sig"] > 0 else "buy",
-        "ordType": "conditional", "sz": fs(t["sz"]),
-        "tpTriggerPx": fs(tp), "tpOrdPx": "-1",
-        "slTriggerPx": fs(sl), "slOrdPx": "-1",
-        "reduceOnly": "true",
-    }
-    if pos_side:
-        algo["posSide"] = pos_side
+    close_side = "sell" if t["sig"] > 0 else "buy"
     try:
-        api.private("POST", "/api/v5/trade/order-algo", body=algo)
+        place_leg(api, iid, close_side, pos_side, t["sz"], tp, "tp")
+        place_leg(api, iid, close_side, pos_side, t["sz"], sl, "sl")
         log(f"    成交 {fs(entry)} → TP {fs(tp)} SL {fs(sl)}")
     except OkxError as e:
         log(f"    {iid} 止盈止损挂单失败: {e} → 立即平仓保命")
@@ -639,40 +656,8 @@ def main():
         HEDGE["on"] = bool(cfgs) and cfgs[0].get("posMode") == "long_short_mode"
         meta = U.swap_meta(api)
         pos = current_positions(api)
-        algos = pending_algos(api)
-        log(f"持仓 {len(pos)} 个，挂着的条件单覆盖 {len(algos)} 个")
-        for iid, p in pos.items():
-            alist = algos.get(iid, [])
-            log(f"  {iid:20} 方向={p.get('side',''):5} 杠杆={p.get('lever',0):g}x "
-                f"均价={p.get('avg_px',0):.6g} 条件单={len(alist)}")
-            for a in alist:
-                log(f"      algoId={a.get('algoId','')} sz={a.get('sz','')} "
-                    f"tpTriggerPx={a.get('tpTriggerPx') or '空'} "
-                    f"slTriggerPx={a.get('slTriggerPx') or '空'}")
-                if not a.get("tpTriggerPx"):
-                    log(f"      ⚠ 这张单没有止盈！")
-            if len(alist) or iid not in meta:
-                continue
-            entry = p["avg_px"]
-            lev = p.get("lever") or 20
-            sl_pct = min(0.6 / lev, 0.10)
-            sl = entry * (1 - sl_pct) if p.get("side") == "long" else entry * (1 + sl_pct)
-            tp = entry * (1 + sl_pct * 3) if p.get("side") == "long" else entry * (1 - sl_pct * 3)
-            m = meta[iid]
-            sl = rnd_px(sl, m["tickSz"]); tp = rnd_px(tp, m["tickSz"])
-            algo = {"instId": iid, "tdMode": "cross",
-                    "side": "sell" if p.get("side") == "long" else "buy",
-                    "ordType": "conditional",
-                    "sz": fs(rnd_down(abs(p["pos"]), m["lotSz"])),
-                    "tpTriggerPx": fs(tp), "tpOrdPx": "-1",
-                    "slTriggerPx": fs(sl), "slOrdPx": "-1", "reduceOnly": "true"}
-            if HEDGE["on"]:
-                algo["posSide"] = p.get("side")
-            try:
-                api.private("POST", "/api/v5/trade/order-algo", body=algo)
-                log(f"    → 已补挂 TP {fs(tp)} SL {fs(sl)}")
-            except OkxError as e:
-                log(f"    → 补挂失败: {e}")
+        log(f"持仓 {len(pos)} 个")
+        ensure_tpsl(api, pos, meta, send=True, verbose=True)
         return 0
 
     if args.orders:
