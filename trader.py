@@ -1068,6 +1068,9 @@ def run_once(api, cfg, send, pretend=0.0):
         for row in rows:
             sig, kind, parts, _ = conditions(row, cfg)
             hits = len(parts)
+            atr_pct_r = (float(row["atr"]) / row["price"]) if row["price"] else 0.0
+            gone_r = float((st.get("closed") or {}).get(row["instId"], 0))
+            cool_r = float(cfg.get("reentry_cool_min", 45)) * 60
             if row["instId"] in pos:
                 why = "已持仓"
             elif sig == 0:
@@ -1076,6 +1079,12 @@ def run_once(api, cfg, send, pretend=0.0):
                 why = "普涨不做空"
             elif regime == "普跌" and sig > 0:
                 why = "普跌不做多"
+            elif gone_r and time.time() - gone_r < cool_r:
+                why = f"冷却 {max(0, (cool_r - (time.time() - gone_r)) / 60):.0f}分"
+            elif atr_pct_r > cfg["max_atr_pct"]:
+                why = f"波动过大 {atr_pct_r:.0%}"
+            elif slots <= 0:
+                why = "名额已满"
             else:
                 why = "候选中"
             diag.append({
