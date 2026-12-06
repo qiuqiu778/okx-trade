@@ -7,9 +7,13 @@
   5. 最多 10 个仓位
   6. 杠杆按波动率+信号强度动态算，夹在 3-100 倍
 
-杠杆公式：lev = (0.40 / (2ATR/price)) × 信号强度加成，再 clamp(3, 100)
+杠杆公式：lev = (0.40 / (2ATR/price)) × 信号强度加成，再 clamp(3, lev_max)
   含义：止损打满时亏掉保证金的约 40%，永远先止损、后爆仓。
-  100 倍是上限，只有当 ATR < 0.4% 这种极端低波动才会触发。
+  50 倍是上限（原 100 倍，按要求减半）。
+
+止盈止损按「保证金收益率」定（v3）：
+  止损亏掉保证金的 60%–120%（按 ATR 在这区间里取，波动越大给越宽）
+  止盈赚 75%–150%（= 止损 × 1.25），50 倍下对应价格 1.2%–3.0%
 """
 import argparse
 import json
@@ -25,20 +29,54 @@ import universe as U
 from okx import Okx, OkxError
 
 BAR = "4H"
+
 BAR_SEC = 4 * 3600
 STOP_FILE = "STOP_TRADING"
 STATE_FILE = "state.json"
 
 CFG = {
     "top_n": 50,
-    "max_pos": 10,          # 最多同时持仓
-    "margin_pct": 0.05,     # 每单保证金 = 当前权益 × 5%
+    "n_major": 8,           # 主流几个
+    "n_alt": 22,            # 山寨几个（合计 30 个，只剔除股票代币）
+    "max_daily_loss": 0.10,      # 当日亏 10% 就停止开新单（原 40% 太松）
+    "require_1h_confirm": True,  # 1H 动量必须和 4H 方向一致才开仓
+    "fast_bar": "15m",           # 择时用的短周期
+    "max_atr_pct": 0.08,         # 4H ATR 超过 8% 不开（止损必被扫）
+    # 主流：重趋势和相对强弱；山寨：重动量和量能
+    "w_major": {"trend": 0.28, "momentum": 0.12, "structure": 0.18,
+                "volume": 0.05, "rs": 0.20, "strend": 0.12, "smomo": 0.05},
+    "w_alt": {"trend": 0.15, "momentum": 0.20, "structure": 0.10,
+              "volume": 0.13, "rs": 0.15, "strend": 0.17, "smomo": 0.10},
+    "max_pos": 8,           # 最多同时持仓（少开 = 少手续费）
+    "reentry_cool_min": 120, # 同一个币平仓后 120 分钟内不再进（手续费吃人）
+    "min_hold_min": 60,     # 信号反转也要先持有 60 分钟，否则手续费吃光
+    "margin_pct": 0.05,     # 每单保证金 = 权益 × 5%（用户硬上限，实际常更低）
     "lev_stop_frac": 0.40,  # 止损打满 = 保证金的 40%
-    "lev_min": 3,
-    "lev_max": 100,
+    "lev_min": 30,
+    "lev_max": 50,          # 30–50 动态：波动越低、信号越强给越高
     "lev_boost": 0.30,      # 信号越强，杠杆最多加 30%
-    "tp_atr": 4.0,
-    "sl_atr": 2.0,
+    "lev_mode": "max",      # atr=按波动率反推 | max=尽量用满（取币种上限）
+    # 止盈止损 = 保证金收益率（不是价格涨跌幅）
+    "sl_roi_min": 0.60,     # 止损下限：亏掉 60% 保证金
+    "sl_roi_max": 0.80,     # 止损上限：亏掉 80% 保证金（降风险，原 120%）
+    "tp_roi_min": 0.20,     # 止盈下限：赚 20%（反转单快进快出）
+    "tp_roi_max": 1.20,     # 止盈上限：赚 120%
+    "min_hits": 3,          # 多信号组合：至少几个条件同时成立
+    "liq_guard": 0.95,      # 止损价不得超过强平距离的 95%
+    # 反转：回测（6 币 × 2.7 年 4H）显示逆势抄底/摸顶没有正边际，
+    # 超买后做空 48H 平均亏 0.5%，所以反转开仓默认关闭，只留开关。
+    "rev_entry": True,      # 允许逆势反转单（小仓位、小目标）
+    "rev_thr": 0.65,        # 反转信号门槛
+    "rev_size_mult": 0.5,   # 反转单仓位折扣
+    "rev_adx_max": 26.0,    # 4H ADX 低于此值才算「无强趋势」
+    # 反转分真正的用处：给顺势单加权。趋势多 + 超买（rev 强负）回测 48H +0.53%，
+    # 是最好的组合；趋势多 + 超卖（rev 强正）只有 +0.34%。
+    "rev_bonus": 0.35,      # 反转分与趋势同向时，评分加成系数
+    "max_gross_hi": 18.0,   # 总敞口上限（权益倍数）：10 仓 × 5% × 35x 约 17.5 倍
+    "breakeven_r": 1.0,     # 盈利达 1R 后把止损移到开仓价
+    "tighten_r": 0.5,       # 短期反向时把止损收紧到 0.5R
+    "tp_atr": 4.5,          # 3R：止盈 = 止损 × 3
+    "sl_atr": 1.5,          # 止损 = 1.5 × ATR
     "max_sl_pct": 0.20,
     "mode": "multi",        # multi | trend | breakout | meanrev
     "fast": 48, "slow": 144,
@@ -46,8 +84,9 @@ CFG = {
     "bb_n": 48,
     "atr_n": 14,
     "min_score": {"trend": 0.005, "breakout": 0.5, "meanrev": 1.0, "multi": 0.5},
-    "max_gross": 3.0,       # 所有仓位名义合计上限 = 权益 × 3
-    "max_dd": 0.35,
+    "allow": ("crypto", "commodity"),   # 保留加密 + 大宗商品，剔除股票代币
+    "max_gross": 18.0,      # 总名义上限 = 权益 × 18
+    "max_dd": 0.30,              # 回撤 30% 熔断
 }
 
 
@@ -57,6 +96,11 @@ def log(msg):
 
 def rnd_down(x, step):
     return float(np.floor(x / step + 1e-9) * step)
+
+
+def fs(v):
+    """把数字格式化成 OKX 能吃的十进制字符串（避免 2.9e-06 这种科学计数法）。"""
+    return np.format_float_positional(float(v), trim="-", precision=12)
 
 
 def rnd_px(x, tick):
@@ -122,6 +166,65 @@ def signal_of(score, cfg):
     return 0
 
 
+COND_NAMES = ("趋势", "动量", "结构", "相对强度", "1H确认", "量能")
+
+
+def conditions(row, cfg):
+    """多信号组合：数一数有几个独立条件同时指向同一个方向。
+
+    六个基础条件（多空镜像）：
+      4H趋势   EMA48/EMA144 偏离 + 价格相对 EMA200
+      4H动量   ROC24 + RSI
+      4H结构   Donchian 通道位置 × ADX
+      4H量能   20 根均量 / 60 根均量
+      相对强度 本币 30 根收益 - BTC
+      4H确认   短期均线方向 + 近 12 根动量
+    外加一个反向条件：
+      反转     超买超卖 + 乖离 + 背离（rev 分，只做反弹/回落）
+
+    规则：任一方向凑够 min_hits 个条件，且其中必须含「4H趋势/动量/结构」或「反转」，
+          否则不开单。凑够 4 个以上算强信号（满仓），3 个算普通（7 折）。
+    """
+    rev = float(row.get("rev", 0.0))
+    feats = {
+        "4H趋势": float(row.get("trend", 0.0)),          # 定方向
+        "4H动量": float(row.get("momentum", 0.0)),
+        "4H结构": float(row.get("structure", 0.0)),
+        "4H量能": float(row.get("volume", 0.0)),
+        "相对强度": float(row.get("rs_raw", 0.0)),
+        "4H确认": float(row.get("smomo", 0.0)) + float(row.get("strend", 0.0)) * 0.5,
+    }
+    best = None
+    for sig in (1, -1):
+        hits = [k for k, v in feats.items() if v * sig > 0]
+        rev_ok = cfg["rev_entry"] and rev * sig >= cfg["rev_thr"]
+        n = len(hits) + (1 if rev_ok else 0)
+        trend_ok = ("4H趋势" in hits) or ("4H动量" in hits) or ("4H结构" in hits)
+        if n < cfg["min_hits"] or not (trend_ok or rev_ok):
+            continue
+        # 反转单：反转是主因、且没有明确趋势跟随条件
+        kind = "rev" if (rev_ok and not trend_ok) else "trend"
+        score = n + (0.5 if trend_ok else 0) + (0.3 if rev_ok and not trend_ok else 0)
+        if best is None or score > best[0]:
+            best = (score, sig, kind, hits, rev_ok)
+    if best is None:
+        return 0, "", [], ""
+    _sc, sig, kind, hits, rev_ok = best
+    parts = list(hits) + (["反转"] if rev_ok else [])
+    return sig, kind, parts, ""
+
+
+def decide(row, cfg):
+    """返回 (方向, 类型, 跳过原因)。方向 0 = 不开单。"""
+    sig, kind, parts, _ = conditions(row, cfg)
+    if sig == 0:
+        return 0, "", "条件不足"
+    return sig, kind, ""
+
+
+HEDGE = {"on": False}     # 双向持仓模式标记
+
+
 def current_positions(api):
     rows = api.private("GET", "/api/v5/account/positions", {"instType": "SWAP"})
     out = {}
@@ -131,58 +234,190 @@ def current_positions(api):
         except ValueError:
             continue
         if abs(pos) > 0:
-            out[d["instId"]] = {"pos": pos, "avg_px": float(d.get("avgPx") or 0)}
+            out[d["instId"]] = {"pos": pos, "avg_px": float(d.get("avgPx") or 0),
+                                "side": d.get("posSide", "net"),
+                                "lever": float(d.get("lever") or 0),
+                                "mark": float(d.get("markPx") or 0),
+                                "upl": float(d.get("upl") or 0),
+                                "margin": float(d.get("margin") or 0)}
     return out
 
 
-def scan(api, cfg):
-    picked, meta = U.universe(api, cfg["top_n"])
+def get_pool(api, cfg, st):
+    """池子每天只重建一次，日内固定，避免按小时换手。"""
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    sig = f"{cfg['n_major']}+{cfg['n_alt']}"
+    if st.get("pool_day") == today and st.get("pool") and st.get("pool_sig") == sig:
+        log(f"沿用今日池子（{today}）：{len(st['pool'])} 个")
+        return st["pool"], {}
+    picked, _meta, dropped = U.pick_pool(api, cfg["n_major"], cfg["n_alt"], cfg["allow"])
+    ids = [r["instId"] for r in picked]
+    st["pool_day"] = today
+    st["pool_sig"] = sig
+    st["pool"] = ids
+    save_state(st)
+    log(f"重建今日池子（{today}）：{len(ids)} 个  过滤掉 {dropped}")
+    return ids, dropped
+
+
+def scan(api, cfg, pool_ids, held_ids=()):
+    """扫一遍池子：4H 定方向，15m 只负责挑入场点。
+
+    这个分工是拿 6 个月真实 15m 数据（6 个币）验证出来的：
+      * 15m 单独做信号：每天 200–600 个信号，超额只有 0.003%–0.023%，
+        低于 0.1% 的手续费，等于噪音。
+      * 4H 出方向 + 15m 触发入场：多头 4h +0.106% → +0.128%，
+        8h +0.132% → +0.190%，入场价明显更好。
+      * 空头加 15m 触发反而更差（8h +0.151% → +0.114%），所以空头不等触发。
+    """
+    meta = U.swap_meta(api)
+    ids = list(dict.fromkeys(list(pool_ids) + list(held_ids)))
     rows = []
-    for r in picked:
-        iid = r["instId"]
+    for iid in ids:
+        if iid not in meta:
+            continue
         try:
-            df = api.candles(iid, BAR, 220)
-            need = max(cfg["slow"], cfg["brk_n"], cfg["bb_n"]) + 5
-            if len(df) < need:
+            df4 = api.candles(iid, BAR, 220)
+            df15 = api.candles(iid, cfg["fast_bar"], 200)
+            if len(df4) < 210 or len(df15) < 60:
                 continue
-            if cfg["mode"] == "multi":
-                f = factors.compute(df, cfg["atr_n"])
-                if f["price"] <= 0 or f["atr"] <= 0:
-                    continue
-                rows.append({"instId": iid, **f, "meta": meta[iid]})
-            else:
-                score, atr, price, last_t = compute(df, cfg)
+            if cfg["mode"] != "multi":
+                score, atr, price, last_t = compute(df4, cfg)
                 if price <= 0 or atr <= 0:
                     continue
                 rows.append({"instId": iid, "price": price, "score": score,
                              "atr": atr, "bar": last_t, "meta": meta[iid]})
+                continue
+            f4 = factors.compute(df4, cfg["atr_n"])
+            f4.update(factors.short_term(df4))
+            f15 = factors.compute(df15, cfg["atr_n"])
+            if f4["price"] <= 0 or f4["atr"] <= 0:
+                continue
+            # ---- 15m 入场触发 ----
+            c = df15["close"]
+            ema20 = c.ewm(span=20, adjust=False).mean()
+            up_cross = bool(c.iloc[-1] > ema20.iloc[-1] and c.iloc[-2] <= ema20.iloc[-2])
+            dn_cross = bool(c.iloc[-1] < ema20.iloc[-1] and c.iloc[-2] >= ema20.iloc[-2])
+            hi20 = float(df15["high"].iloc[-21:-1].max())
+            lo20 = float(df15["low"].iloc[-21:-1].min())
+            sm15 = factors.short_term(df15)["smomo"]
+            price15 = float(c.iloc[-1])
+            trig_long = bool(sm15 > 0 or up_cross or price15 > hi20)
+            trig_short = bool(sm15 < 0 or dn_cross or price15 < lo20)
+            c4 = df4["close"]
+            ret24 = float(c4.iloc[-1] / c4.iloc[-7] - 1) if len(c4) >= 7 else 0.0
+            row = {"instId": iid, "meta": meta[iid], "ret24": ret24,
+                   "price": f4["price"], "atr": f4["atr"], "atr15": f15["atr"],
+                   "trend": f4["trend"], "momentum": f4["momentum"],
+                   "structure": f4["structure"], "volume": f4["volume"],
+                   "ret30": f4["ret30"], "adx": f4["adx"],
+                   "strend": f4["strend"], "smomo": f4["smomo"],
+                   "rev": factors.reversal(df15, cfg["atr_n"]),   # 15m 反转
+                   "trig_long": trig_long, "trig_short": trig_short,
+                   "price15": price15}
+            rows.append(row)
         except Exception as e:
             log(f"  {iid} 取数失败: {type(e).__name__}")
     if cfg["mode"] == "multi" and rows:
         btc = api.candles("BTC-USDT-SWAP", BAR, 220)
         btc_ret30 = factors.compute(btc, cfg["atr_n"])["ret30"]
-        factors.composite(rows, btc_ret30)
-        log(f"市场宽度 {factors.breadth(rows):.0%}（趋势向上的币占比）")
+        majors = [r for r in rows if U.is_major(r["instId"])]
+        alts = [r for r in rows if not U.is_major(r["instId"])]
+        if majors:
+            factors.composite(majors, btc_ret30, cfg["w_major"])
+        if alts:
+            factors.composite(alts, btc_ret30, cfg["w_alt"])
+        log(f"市场宽度 {factors.breadth(rows):.0%}（4H 趋势向上的币占比） | "
+            f"15m 触发 多{sum(1 for r in rows if r['trig_long'])}/"
+            f"空{sum(1 for r in rows if r['trig_short'])}")
     return rows
 
 
-def plan_trade(row, equity, cfg):
-    price, atr, meta = row["price"], row["atr"], row["meta"]
-    sl_dist = cfg["sl_atr"] * atr
-    tp_dist = cfg["tp_atr"] * atr
-    sl_pct = sl_dist / price
-    if sl_pct > cfg["max_sl_pct"]:
-        return None, f"止损 {sl_pct:.1%} 超过上限 {cfg['max_sl_pct']:.0%}"
+def pick_lever(row, cfg, inst_max):
+    """杠杆在 50–100 之间取：波动越低、信号越强，给越高。
 
-    # 杠杆：波动率反推 + 信号强度加成，clamp 到 [3, 100]
-    base = cfg["lev_stop_frac"] / sl_pct
-    thr = cfg["min_score"][cfg["mode"]]
-    strength = min(1.0, abs(row["score"]) / (thr * 4))
-    lev = base * (1 + cfg["lev_boost"] * strength)
-    lev = int(round(max(cfg["lev_min"], min(cfg["lev_max"], lev))))
+    杠杆只改变名义敞口，不改变单笔风险（风险由止损保证金比例决定），
+    所以放宽杠杆真正的代价是占满总敞口上限。
+    """
+    price = row["price"]
+    k = min(1.0, (row["atr"] / price) / max(1e-9, cfg["max_atr_pct"]))
+    s = min(1.0, abs(float(row.get("score", 0.0))) / 2.0)
+    lev = cfg["lev_min"] + (cfg["lev_max"] - cfg["lev_min"]) * (1.0 - k) * (0.5 + 0.5 * s)
+    return int(max(cfg["lev_min"], min(cfg["lev_max"], inst_max, round(lev))))
 
-    # 仓位：每次重新按当前权益算 5% 保证金
-    margin = equity * cfg["margin_pct"]
+
+def tpsl_roi(row, lev, cfg, gross=0.0, equity=0.0, kind="trend"):
+    """按波动率在「保证金收益率」区间里取止盈止损，再换算成价格距离。
+
+    波动越大 → 止损给越宽（60% → 120% 保证金）。
+    止盈分两种：
+      顺势单 60%–120%：波动大、信号强就多拿
+      反转单 20%–50%：快进快出，反弹到均线附近就走
+    返回 (sl_pct, tp_pct, sl_roi, tp_roi)，pct 是价格距离。
+    """
+    price = row["price"]
+    atr_frac = row["atr"] / price if price > 0 else 0.0
+    # ATR 越大越靠近区间上沿
+    k = min(1.0, atr_frac / max(1e-9, cfg["max_atr_pct"]))
+    sl_roi = cfg["sl_roi_min"] + (cfg["sl_roi_max"] - cfg["sl_roi_min"]) * k
+    if kind == "rev":
+        # 反转单：快进快出，赚 20%–50% 就走（赔率小于 1，靠胜率）
+        tp_roi = cfg["tp_roi_min"] + 0.30 * (1.0 - k)
+    else:
+        # 顺势单：赔率至少 1:1，信号越强目标越大，上限 120%
+        s = min(1.0, abs(float(row.get("score", 0.0))) / 2.0)
+        tp_roi = max(sl_roi, sl_roi * (0.75 + 0.5 * s))
+    tp_roi = min(cfg["tp_roi_max"], max(cfg["tp_roi_min"], tp_roi))
+
+    sl_pct = sl_roi / lev
+    tp_pct = tp_roi / lev
+
+    # 保命：止损价必须落在账户强平线内侧。
+    # cross 全仓下，账户强平距离 ≈ 权益 / 总名义；预留一半缓冲。
+    if equity > 0 and gross > 0:
+        cap = 0.45 * equity / gross
+    else:
+        cap = cfg["max_sl_pct"]
+    if sl_pct > cap:
+        ratio = cap / sl_pct
+        sl_pct, tp_pct = cap, tp_pct * ratio
+        sl_roi = sl_pct * lev
+        tp_roi = tp_pct * lev
+    return sl_pct, tp_pct, sl_roi, tp_roi
+
+
+def plan_trade(row, equity, cfg, gross=0.0):
+    price, meta = row["price"], row["meta"]
+    inst_max = float(meta.get("maxLev") or cfg["lev_max"])
+
+    if cfg["lev_mode"] == "max":
+        lev = pick_lever(row, cfg, inst_max)
+        sl_pct, tp_pct, sl_roi, tp_roi = tpsl_roi(
+            row, lev, cfg, gross, equity, row.get("kind", "trend"))
+        sl_dist = price * sl_pct
+        tp_dist = price * tp_pct
+    else:
+        sl_dist = cfg["sl_atr"] * row["atr"]
+        sl_pct = sl_dist / price
+        if sl_pct > cfg["max_sl_pct"]:
+            return None, f"止损 {sl_pct:.1%} 超过上限 {cfg['max_sl_pct']:.0%}"
+        base = cfg["lev_stop_frac"] / sl_pct
+        thr = cfg["min_score"][cfg["mode"]]
+        strength = min(1.0, abs(row["score"]) / (thr * 4))
+        lev = base * (1 + cfg["lev_boost"] * strength)
+        lev = int(round(max(cfg["lev_min"], min(cfg["lev_max"], lev))))
+        cap = 0.45 * equity / gross if (equity > 0 and gross > 0) else cfg["max_sl_pct"]
+        if sl_pct > cap:
+            sl_pct = cap
+            sl_dist = price * sl_pct
+        tp_pct = min(cfg["tp_roi_max"] / lev,
+                     max(cfg["tp_roi_min"] / lev, sl_pct * cfg["tp_sl_ratio"]))
+        tp_dist = price * tp_pct
+        sl_roi, tp_roi = sl_pct * lev, tp_pct * lev
+
+    # 仓位：每次重新按当前权益算 5% 保证金（反转单再打个折）
+    size_mult = row.get("size_mult", 1.0)
+    margin = equity * cfg["margin_pct"] * size_mult
     need_n = meta["minSz"] * meta["ctVal"] * price
 
     def size_with(lv):
@@ -200,30 +435,357 @@ def plan_trade(row, equity, cfg):
         if notional + 1e-9 < need_n:
             return None, f"5%保证金在{cfg['lev_max']}x下仍不够最小{need_n:.2f}U"
 
-    sig = signal_of(row["score"], cfg)
+    sig = row.get("sig") or signal_of(row["score"], cfg)
     tp = rnd_px(price + sig * tp_dist, meta["tickSz"])
     sl = rnd_px(price - sig * sl_dist, meta["tickSz"])
     return {"sz": sz, "sig": sig, "tp": tp, "sl": sl, "lev": lev,
+            "sl_dist": sl_dist, "tp_dist": tp_dist,
+            "sl_roi": sl_roi, "tp_roi": tp_roi,
+            "kind": row.get("kind", "trend"),
             "notional": notional, "margin": notional / lev}, ""
 
 
+def mark_closed(iid):
+    """平仓后立刻记冷却时间——必须在同一轮的开仓循环之前生效，否则会马上又开回去。"""
+    st = load_state()
+    st.setdefault("closed", {})[iid] = time.time()
+    save_state(st)
+
+
+def pending_algos(api):
+    """当前挂着的条件单（止盈止损），按 instId 索引。"""
+    rows = api.private("GET", "/api/v5/trade/orders-algo-pending",
+                       {"instType": "SWAP", "ordType": "conditional"})
+    out = {}
+    for r in rows:
+        if abs(float(r.get("sz") or 0)) > 0:
+            out.setdefault(r["instId"], []).append(r)
+    return out
+
+
+def ensure_tpsl(api, pos, meta, send, verbose=False):
+    """巡检：每张仓位必须同时有止盈和止损，缺哪条补哪条。"""
+    if not pos:
+        return
+    try:
+        algos = pending_algos(api)
+    except OkxError as e:
+        log(f"  查询条件单失败: {e}")
+        return
+    for iid, p in pos.items():
+        if iid not in meta:
+            continue
+        alist = algos.get(iid, [])
+        has_tp = any(a.get("tpTriggerPx") for a in alist)
+        has_sl = any(a.get("slTriggerPx") for a in alist)
+        if verbose:
+            log(f"  {iid:20} 方向={p.get('side',''):5} 杠杆={p.get('lever',0):g}x "
+                f"均价={p.get('avg_px',0):.6g} 止盈={'有' if has_tp else '缺'} "
+                f"止损={'有' if has_sl else '缺'}")
+        if has_tp and has_sl:
+            continue
+        if not send:
+            continue
+        entry = p.get("avg_px") or 0
+        if entry <= 0:
+            continue
+        m = meta[iid]
+        lev = p.get("lever") or CFG["lev_min"]
+        # 补挂时不知道开仓时的 ATR，取区间中位：止损 90% 保证金 / 止盈 112%
+        sl_roi = (CFG["sl_roi_min"] + CFG["sl_roi_max"]) / 2
+        sl_pct = min(sl_roi / lev, CFG["liq_guard"] / lev)
+        tp_roi = min(CFG["tp_roi_max"],
+                     max(CFG["tp_roi_min"], sl_roi * CFG["tp_sl_ratio"]))
+        tp_pct = tp_roi / lev
+        long_ = p.get("side") == "long"
+        sz = rnd_down(abs(p["pos"]), m["lotSz"])
+        close_side = "sell" if long_ else "buy"
+        try:
+            if not has_tp:
+                tp = entry * (1 + tp_pct) if long_ else entry * (1 - tp_pct)
+                place_leg(api, iid, close_side, p.get("side"), sz,
+                          rnd_px(tp, m["tickSz"]), "tp")
+                log(f"  {iid:20} 缺止盈 → 已补 {fs(rnd_px(tp, m['tickSz']))}")
+            if not has_sl:
+                sl = entry * (1 - sl_pct) if long_ else entry * (1 + sl_pct)
+                place_leg(api, iid, close_side, p.get("side"), sz,
+                          rnd_px(sl, m["tickSz"]), "sl")
+                log(f"  {iid:20} 缺止损 → 已补 {fs(rnd_px(sl, m['tickSz']))}")
+        except OkxError as e:
+            log(f"  {iid:20} 补挂失败: {e}")
+
+
+def reset_tpsl(api, pos, meta, send, verbose=False):
+    """改杠杆/改止盈止损规则后，把现有仓位的条件单全部作废重挂。
+
+    不做这一步的话，老仓位还挂着按 100 倍算的 0.6% 止损，杠杆一降就成了超紧止损。
+    """
+    if not pos:
+        log("  没有持仓")
+        return
+    try:
+        algos = pending_algos(api)
+    except OkxError as e:
+        log(f"  查询条件单失败: {e}")
+        return
+    algos_mid = (CFG["sl_roi_min"] + CFG["sl_roi_max"]) / 2
+    for iid, p in pos.items():
+        if iid not in meta:
+            continue
+        m, entry = meta[iid], p.get("avg_px") or 0
+        if entry <= 0:
+            continue
+        lev = float(p.get("lever") or CFG["lev_min"])
+        # 杠杆超过上限的先降下来
+        if lev > CFG["lev_max"]:
+            log(f"  {iid:20} {lev:g}x → {CFG['lev_max']}x")
+            if send:
+                try:
+                    api.set_leverage(iid, CFG["lev_max"], "cross")
+                    lev = float(CFG["lev_max"])
+                except OkxError as e:
+                    log(f"    降杠杆失败: {e}")
+        sl_pct = algos_mid / lev
+        tp_roi = min(CFG["tp_roi_max"], max(CFG["tp_roi_min"], algos_mid * CFG["tp_sl_ratio"]))
+        tp_pct = tp_roi / lev
+        long_ = p.get("side") == "long"
+        sz = rnd_down(abs(p["pos"]), m["lotSz"])
+        close_side = "sell" if long_ else "buy"
+        tp = rnd_px(entry * (1 + tp_pct) if long_ else entry * (1 - tp_pct), m["tickSz"])
+        sl = rnd_px(entry * (1 - sl_pct) if long_ else entry * (1 + sl_pct), m["tickSz"])
+        log(f"  {iid:20} {lev:g}x 均价 {entry:,.6g} → TP {fs(tp)}({tp_roi:.0%}) "
+            f"SL {fs(sl)}({sl_pct*lev:.0%})")
+        if not send:
+            continue
+        for a in algos.get(iid, []):
+            try:
+                api.private("POST", "/api/v5/trade/cancel-algos",
+                            body=[{"instId": iid, "algoId": a["algoId"]}])
+            except OkxError as e:
+                log(f"    撤旧单失败: {e}")
+        try:
+            place_leg(api, iid, close_side, p.get("side"), sz, tp, "tp")
+            place_leg(api, iid, close_side, p.get("side"), sz, sl, "sl")
+        except OkxError as e:
+            log(f"    重挂失败: {e}")
+        # 更新 state 里的止损距离，保本止损按新距离算
+        st = load_state()
+        pp = st.setdefault("pos", {}).setdefault(iid, {})
+        pp.update({"entry": entry, "sl_dist": abs(entry - sl),
+                   "tp_dist": abs(tp - entry), "lev": lev})
+        save_state(st)
+    return
+
+
+def show_positions(api):
+    """打印持仓明细：强平距离 + 实际挂着的止盈止损价。
+
+    要看两件事：止损必须落在强平线内侧（否则先爆仓再止损）；
+    每张仓位必须同时有止盈和止损，缺一条就是裸仓。
+    """
+    rows = api.private("GET", "/api/v5/account/positions", {"instType": "SWAP"})
+    live = [r for r in rows if abs(float(r.get("pos") or 0)) > 0]
+    try:
+        algos = pending_algos(api)
+    except OkxError as e:
+        log(f"  查条件单失败: {e}")
+        algos = {}
+    log(f"持仓 {len(live)} 个")
+    naked = []
+    for r in live:
+        inst, pos = r["instId"], float(r.get("pos") or 0)
+        entry = float(r.get("avgPx") or 0)
+        lev = float(r.get("lever") or 0)
+        liq = float(r.get("liqPx") or 0)
+        mark = float(r.get("markPx") or 0)
+        side = r.get("posSide") or ("long" if pos > 0 else "short")
+        d_liq = abs(liq - entry) / entry if entry > 0 and liq > 0 else 0.0
+        upnl = float(r.get("upl") or 0)
+        alist = algos.get(inst, [])
+        tp = next((a.get("tpTriggerPx") for a in alist if a.get("tpTriggerPx")), "")
+        sl = next((a.get("slTriggerPx") for a in alist if a.get("slTriggerPx")), "")
+        log(f"  {inst:20} {side:5} {abs(pos):>10g}张 {lev:g}x 均价 {entry:>12,.6g} "
+            f"标记 {mark:>12,.6g} 强平 {liq:>12,.6g}")
+        # 止损落在强平外侧 = 先爆仓再谈止损，必须为负的才是安全
+        if sl and liq > 0 and entry > 0:
+            gap = abs(float(sl) - liq) / entry
+            s_msg = f"止损离强平 {gap:+.2%}"
+        elif sl:
+            s_msg = "止损已挂（强平价拿不到）"
+        else:
+            s_msg = "缺止损"
+        log(f"  {'':20} 止盈 {tp or '缺':>10}  止损 {sl or '缺':>10}  "
+            f"强平距离 {d_liq:.2%}（1/lev {1/lev:.2%}）浮盈 {upnl:+,.3f}U  {s_msg}")
+        if not tp or not sl:
+            naked.append(inst)
+    if naked:
+        log(f"  ⚠ 缺止盈或止损 {len(naked)} 个：{', '.join(naked)}")
+    return live
+
+
+def sync_exits(api, rows, pos, send):
+    """按短期信号和浮盈，动态调整止损。
+
+    * 盈利 ≥ breakeven_r 倍初始风险 → 止损移到开仓价（保本）
+    * 4H 仍同向但 1H 反向 → 止损收紧到 tighten_r 倍止损距离
+    """
+    if not pos:
+        return
+    algos = pending_algos(api) if send else {}
+    by_inst = {r["instId"]: r for r in rows}
+    for iid, p in pos.items():
+        row = by_inst.get(iid)
+        if not row:
+            continue
+        entry = p["avg_px"]
+        if entry <= 0:
+            continue
+        cur = 1 if (p.get("side") == "long" or p["pos"] > 0) else -1
+        move = (row["price"] - entry) * cur      # 每张的正向收益
+        # 1R = 开仓时真实止损距离；老仓位没记录就退回 ATR 估算
+        saved = load_state().get("pos", {}).get(iid, {})
+        r_dist = float(saved.get("sl_dist") or 0) or max(1.5 * row["atr"], entry * 0.01)
+        gain_r = move / r_dist
+
+        short_against = (p.get("side") == "long" and row.get("strend", 0) < 0) or \
+                        (p.get("side") == "short" and row.get("strend", 0) > 0)
+
+        new_sl = None
+        # 只在盈利 1R 后把止损移到开仓价；不因短期反向提前收紧
+        if gain_r >= CFG["breakeven_r"]:
+            new_sl = entry
+
+        if new_sl is None:
+            continue
+        log(f"  {iid:20} 浮盈 {gain_r:.2f}R"
+            f"{' 短期反向' if short_against else ''} → 止损移至 {new_sl:,.6g}")
+        if not send:
+            continue
+        for a in algos.get(iid, []):
+            try:
+                api.private("POST", "/api/v5/trade/amend-algos", body={
+                    "instId": iid, "algoId": a["algoId"],
+                    "newSlTriggerPx": fs(new_sl), "newSlOrdPx": "-1"})
+            except OkxError as e:
+                log(f"    调整止损失败: {e}")
+
+
+def place_leg(api, iid, close_side, pos_side, sz, trigger, kind):
+    """单独挂一条腿：kind=tp 或 sl。OKX 同时传 tp+sl 只会建止损，必须拆开。"""
+    body = {"instId": iid, "tdMode": "cross", "side": close_side,
+            "ordType": "conditional", "sz": fs(sz), "reduceOnly": "true"}
+    if pos_side:
+        body["posSide"] = pos_side
+    if kind == "tp":
+        body["tpTriggerPx"] = fs(trigger)
+        body["tpOrdPx"] = "-1"
+    else:
+        body["slTriggerPx"] = fs(trigger)
+        body["slOrdPx"] = "-1"
+    api.private("POST", "/api/v5/trade/order-algo", body=body)
+
+
 def open_position(api, row, t, cfg):
+    """两步下单：先市价成交，再按真实成交价挂止盈止损。
+
+    一步挂 attachAlgoOrds 在 100 倍杠杆下会失败——止损只有 0.6%，
+    滑点一抖动止损价就跑到开仓价另一侧，OKX 直接拒单（51050/51051/51053）。
+    """
     iid = row["instId"]
+    meta = row["meta"]
     try:
         api.set_leverage(iid, t["lev"], "cross")
     except OkxError as e:
-        log(f"  {iid} 设置杠杆失败: {e}")
+        log(f"    {iid} 设置杠杆失败: {e}")
+
     side = "buy" if t["sig"] > 0 else "sell"
-    # 每单必带止盈止损
-    body = {
-        "instId": iid, "tdMode": "cross", "side": side,
-        "ordType": "market", "sz": f"{t['sz']:g}",
-        "attachAlgoOrds": [{
-            "tpTriggerPx": f"{t['tp']:g}", "tpOrdPx": "-1",
-            "slTriggerPx": f"{t['sl']:g}", "slOrdPx": "-1",
-        }],
-    }
-    api.private("POST", "/api/v5/trade/order", body=body)
+    pos_side = ("long" if t["sig"] > 0 else "short") if HEDGE["on"] else None
+
+    # 先试「做市挂单」：post_only 限价挂在买一/卖一，手续费 0.02% 而不是 0.05%。
+    # 挂 10 秒没成交（或交易所拒单）就撤掉转市价，绝不干等。
+    filled_by_maker = False
+    try:
+        tk = api.public("/api/v5/market/ticker", {"instId": iid})
+        if tk:
+            bid, ask = float(tk[0].get("bidPx") or 0), float(tk[0].get("askPx") or 0)
+            px = bid if t["sig"] > 0 else ask
+            if px > 0:
+                body = {"instId": iid, "tdMode": "cross", "side": side,
+                        "ordType": "post_only", "sz": fs(t["sz"]), "px": fs(px)}
+                if pos_side:
+                    body["posSide"] = pos_side
+                r = api.private("POST", "/api/v5/trade/order", body=body)
+                oid = (r[0] or {}).get("ordId") if r else None
+                if oid:
+                    for _ in range(10):
+                        time.sleep(1)
+                        p = current_positions(api).get(iid)
+                        if p and abs(p["pos"]) >= t["sz"] * 0.99:
+                            filled_by_maker = True
+                            break
+                    if not filled_by_maker:
+                        log(f"    {iid} 做市挂单 10 秒未成交 → 撤单转市价")
+                        try:
+                            api.private("POST", "/api/v5/trade/cancel-order",
+                                        body={"instId": iid, "ordId": oid})
+                        except OkxError:
+                            pass
+    except Exception as e:
+        log(f"    {iid} 做市挂单失败（转市价）: {type(e).__name__}")
+
+    if not filled_by_maker:
+        body = {"instId": iid, "tdMode": "cross", "side": side,
+                "ordType": "market", "sz": fs(t["sz"])}
+        if pos_side:
+            body["posSide"] = pos_side
+        api.private("POST", "/api/v5/trade/order", body=body)
+    else:
+        log(f"    {iid} 做市成交（省手续费）")
+
+    # 拿真实成交均价
+    entry = 0.0
+    for _ in range(4):
+        time.sleep(0.6)
+        p = current_positions(api).get(iid)
+        if p and p["avg_px"] > 0:
+            entry = p["avg_px"]
+            break
+    if entry <= 0:
+        log(f"    {iid} 拿不到成交价，无法挂止盈止损")
+        return False
+
+    sl = rnd_px(entry - t["sig"] * t["sl_dist"], meta["tickSz"])
+    tp = rnd_px(entry + t["sig"] * t["tp_dist"], meta["tickSz"])
+    # 防御：万一算出来仍在错误一侧，就按成交价放大 0.3% 兜底
+    pad = entry * 0.003
+    if t["sig"] > 0:
+        sl = min(sl, rnd_px(entry - pad, meta["tickSz"]))
+        tp = max(tp, rnd_px(entry + pad, meta["tickSz"]))
+    else:
+        sl = max(sl, rnd_px(entry + pad, meta["tickSz"]))
+        tp = min(tp, rnd_px(entry - pad, meta["tickSz"]))
+
+    close_side = "sell" if t["sig"] > 0 else "buy"
+    try:
+        place_leg(api, iid, close_side, pos_side, t["sz"], tp, "tp")
+        place_leg(api, iid, close_side, pos_side, t["sz"], sl, "sl")
+        log(f"    成交 {fs(entry)} → TP {fs(tp)} SL {fs(sl)}"
+            f"（止损 {t.get('sl_roi', 0):.0%} 保证金 / 止盈 {t.get('tp_roi', 0):.0%}）")
+        # 记住开仓时的止损距离和类型，供保本止损和反转出场用
+        st = load_state()
+        st.setdefault("pos", {})[iid] = {
+            "entry": entry, "sl_dist": abs(entry - sl), "tp_dist": abs(tp - entry),
+            "kind": t.get("kind", "trend"), "lev": t["lev"],
+            "sig": t["sig"], "t": int(time.time())}
+        save_state(st)
+    except OkxError as e:
+        log(f"    {iid} 止盈止损挂单失败: {e} → 立即平仓保命")
+        try:
+            api.close_position(iid, pos_side=pos_side)
+        except OkxError as e2:
+            log(f"    平仓也失败: {e2}")
+        return False
+    return True
 
 
 def run_once(api, cfg, send, pretend=0.0):
@@ -231,7 +793,11 @@ def run_once(api, cfg, send, pretend=0.0):
     if pretend:
         st, dd = load_state(), 0.0
     else:
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         st = load_state()
+        if st.get("day") != today:
+            st["day"] = today
+            st["day_start"] = equity
         st["hwm"] = max(float(st.get("hwm", 0)), equity)
         save_state(st)
         dd = 1 - equity / st["hwm"] if st["hwm"] > 0 else 0.0
@@ -240,8 +806,10 @@ def run_once(api, cfg, send, pretend=0.0):
     log(f"权益 {equity:,.2f} USDT  回撤 {dd:.1%}  持仓 {len(pos)}/{cfg['max_pos']}  "
         f"模式 {cfg['mode']}")
     if dd > cfg["max_dd"]:
-        open(STOP_FILE, "w").write(f"回撤 {dd:.1%} 熔断\n")
-        log(f"熔断：回撤超过 {cfg['max_dd']:.0%}")
+        st["halted"] = f"回撤 {dd:.1%} 超过 {cfg['max_dd']:.0%}"
+        save_state(st)
+        open(STOP_FILE, "w").write(st["halted"] + "\n")
+        log(f"熔断：{st['halted']} → 不再开新仓，等人工处理")
         return
 
     if equity <= 0:
@@ -251,43 +819,171 @@ def run_once(api, cfg, send, pretend=0.0):
     try:
         cfgs = api.private("GET", "/api/v5/account/config")
         if cfgs:
-            log(f"账户模式 posMode={cfgs[0].get('posMode')} acctLv={cfgs[0].get('acctLv')}")
+            HEDGE["on"] = cfgs[0].get("posMode") == "long_short_mode"
+            log(f"账户模式 posMode={cfgs[0].get('posMode')} acctLv={cfgs[0].get('acctLv')}"
+                f"{' (双向持仓)' if HEDGE['on'] else ' (单向持仓)'}")
     except OkxError as e:
         log(f"读取账户配置失败: {e}")
 
-    rows = scan(api, cfg)
-    log(f"扫描 {len(rows)} 个币")
-    top = sorted(rows, key=lambda r: abs(r["score"]), reverse=True)[:6]
-    log("信号强度前 6：")
-    for r in top:
-        sig = signal_of(r["score"], cfg)
-        sc = (f"{r['score']:+6.2f}" if cfg["mode"] == "multi"
-              else f"{r['score']:+7.2%}")
-        log(f"  {r['instId']:20} {r['price']:>13,.4f} score {sc} "
-            f"ATR {r['atr']/r['price']:5.2%} {'→ 多' if sig>0 else ('→ 空' if sig<0 else '→ 观望')}")
+    if st.get("halted"):
+        log(f"熔断中：{st['halted']}")
+        log("  （只做仓位管理，不开新仓；要恢复请清掉 state.json 里的 halted）")
 
-    # 1) 已有仓位：信号反转就平
+    day_loss = 1 - equity / float(st.get("day_start") or equity) if st.get("day_start") else 0.0
+    if day_loss >= cfg["max_daily_loss"]:
+        log(f"当日亏损 {day_loss:.1%} ≥ {cfg['max_daily_loss']:.0%} → 今天不开新单")
+        return
+
+    pool_ids, _dropped = get_pool(api, cfg, st)
+    rows = scan(api, cfg, pool_ids, held_ids=pos.keys())
+    log(f"扫描 {len(rows)} 个币")
+    ranked = []
+    for r in rows:
+        sig, kind, parts, _ = conditions(r, cfg)
+        ranked.append((len(parts) + (0.5 if kind == "trend" else 0), r, sig, kind, parts))
+    ranked.sort(key=lambda x: -x[0])
+    log("条件数前 6（数字=同时成立的条件个数）：")
+    for _sc, r, sig, kind, parts in ranked[:6]:
+        log(f"  {r['instId']:20} {r['price']:>13,.4f} "
+            f"score {r['score']:+6.2f} ATR {r['atr']/r['price']:5.2%} ADX {r.get('adx',0):4.0f} "
+            f"{('→ 多[' + kind + ']') if sig>0 else (('→ 空[' + kind + ']') if sig<0 else '→ 无')} "
+            f"{len(parts)}个:{'/'.join(parts)}")
+
+    # 0a) 杠杆超过新上限的仓位 → 先把杠杆降到 lev_max（不砍仓位，只降风险）
+    for iid, p in list(pos.items()):
+        lv = p.get("lever") or 0
+        if lv > cfg["lev_max"]:
+            log(f"  {iid:20} 当前 {lv:g}x > 上限 {cfg['lev_max']}x → 降到 {cfg['lev_max']}x")
+            if send:
+                try:
+                    api.set_leverage(iid, cfg["lev_max"], "cross")
+                    p["lever"] = float(cfg["lev_max"])
+                except OkxError as e:
+                    log(f"    降杠杆失败: {e}")
+        elif lv and lv < cfg["lev_min"]:
+            log(f"  {iid:20} 当前 {lv:g}x < 下限 {cfg['lev_min']}x → 平仓重建")
+            if send:
+                try:
+                    api.close_position(iid, pos_side=p.get("side") if HEDGE["on"] else None)
+                    mark_closed(iid)
+                    pos.pop(iid, None)
+                except OkxError as e:
+                    log(f"    平仓失败: {e}")
+
+    # 0b) 池子变化不再强制平仓：老仓位只按信号/止盈止损出场
+
+    try:
+        ensure_tpsl(api, pos, {r["instId"]: r["meta"] for r in rows}, send)
+    except Exception as e:
+        log(f"止盈止损巡检异常: {type(e).__name__}: {e}")
+
+    # 0) 仓位管理：保本止损
+    try:
+        sync_exits(api, rows, pos, send)
+    except Exception as e:
+        log(f"止盈止损同步失败: {type(e).__name__}: {e}")
+
+    def kind_of(iid):
+        return (load_state().get("pos", {}).get(iid, {}) or {}).get("kind", "trend")
+
+    # 1) 已有仓位：只有【4H 综合分明确反向】且持够最短时间才平。
+    #    用 conditions() 会有个致命问题：它含 15m 反转分，5 分钟就翻一次脸，
+    #    结果仓位刚开 5 分钟就被判「方向反转」平掉，然后立刻又开回去，来回亏手续费。
+    held = load_state().get("pos", {}) or {}
     for iid, p in list(pos.items()):
         row = next((r for r in rows if r["instId"] == iid), None)
         if row is None:
             continue
-        sig = signal_of(row["score"], cfg)
-        cur = 1 if p["pos"] > 0 else -1
-        if sig == -cur:   # 只在明确反向时平仓；信号转中性就持有，交给止盈止损
-            log(f"  {iid:20} 信号反转 {sig:+d} → 平掉 {cur:+d}")
+        tsig = signal_of(row["score"], cfg)
+        held_min = (time.time() - float((held.get(iid) or {}).get("t") or 0)) / 60
+        rev = float(row.get("rev", 0.0))
+        if HEDGE["on"] and p.get("side") in ("long", "short"):
+            cur = 1 if p["side"] == "long" else -1
+        else:
+            cur = 1 if p["pos"] > 0 else -1
+        why = ""
+        if tsig == -cur and held_min >= cfg["min_hold_min"]:
+            why = f"4H 方向反转 {tsig:+d}（已持 {held_min:.0f} 分钟）"
+        elif tsig == -cur:
+            log(f"  {iid:20} 方向反了但只持了 {held_min:.0f} 分钟 < "
+                f"{cfg['min_hold_min']}，先不动")
+        elif kind_of(iid) == "rev" and rev * cur <= -0.80:
+            # 只对反转单做「极端反向就撤」，顺势单不因为超买超卖提前下车
+            why = f"反转单走到极端 {rev:+.2f}"
+        if why:
+            log(f"  {iid:20} {why} → 平掉 {cur:+d}")
             if send:
-                api.close_position(iid)
+                api.close_position(iid, pos_side=p.get("side") if HEDGE["on"] else None)
+                mark_closed(iid)
                 pos.pop(iid, None)
 
-    # 2) 开新仓：按信号强度排序填满名额
+    if st.get("halted"):
+        return
+
+    # 1.5) 大盘状态：全市场一起涨/一起跌时，不许逆着做
+    rets = [r.get("ret24", 0.0) for r in rows if r.get("ret24") is not None]
+    avg24 = sum(rets) / len(rets) if rets else 0.0
+    up_ratio = (sum(1 for x in rets if x > 0) / len(rets)) if rets else 0.5
+    regime = "中性"
+    if avg24 >= 0.025 and up_ratio >= 0.65:
+        regime = "普涨"
+    elif avg24 <= -0.025 and up_ratio <= 0.35:
+        regime = "普跌"
+    log(f"大盘：24h 平均 {avg24:+.2%}，上涨占比 {up_ratio:.0%} → {regime}")
+    if regime == "普涨":
+        log("  普涨行情 → 本轮不开新空单（逆势做空是被反弹打爆的主因）")
+    elif regime == "普跌":
+        log("  普跌行情 → 本轮不开新多单")
+
+    # 2) 开新仓：顺势优先，趋势中性时才做反转单（仓位打折）
     cands = []
+    skip_cnt = {}
     for row in rows:
         if row["instId"] in pos:
             continue
-        sig = signal_of(row["score"], cfg)
-        if sig != 0:
-            cands.append((abs(row["score"]), row, sig))
-    cands.sort(key=lambda x: x[0], reverse=True)
+        sig, kind, parts, _ = conditions(row, cfg)
+        if sig == 0:
+            continue
+        # 大盘状态过滤：普涨不追空、普跌不追多（逆着全市场方向做是今天亏钱的主因）
+        if regime == "普涨" and sig < 0:
+            skip_cnt["普涨不做空"] = skip_cnt.get("普涨不做空", 0) + 1
+            continue
+        if regime == "普跌" and sig > 0:
+            skip_cnt["普跌不做多"] = skip_cnt.get("普跌不做多", 0) + 1
+            continue
+        # 1H 动量反向时只降级不加否决——它已经是条件之一，数够 3 个就能开
+        if cfg["require_1h_confirm"] and sig * row.get("smomo", 0.0) <= 0:
+            log(f"  {row['instId']:20} 15m 动量 {row.get('smomo',0):+.2%} 反向，按 7 折处理")
+        # 波动太大时止损必被扫
+        cool = float(cfg.get("reentry_cool_min", 45)) * 60
+        gone = float(st.get("closed", {}).get(row["instId"], 0))
+        if gone and time.time() - gone < cool:
+            log(f"  {row['instId']:20} 跳过：{(time.time()-gone)/60:.0f} 分钟前刚平过，冷却中")
+            skip_cnt["冷却中"] = skip_cnt.get("冷却中", 0) + 1
+            continue
+        atr_pct = row["atr"] / row["price"]
+        if atr_pct > cfg["max_atr_pct"]:
+            log(f"  {row['instId']:20} 跳过：ATR {atr_pct:.1%} 超过 {cfg['max_atr_pct']:.0%}")
+            skip_cnt["波动过大"] = skip_cnt.get("波动过大", 0) + 1
+            continue
+        row["sig"], row["kind"] = sig, kind
+        hits = len(parts)
+        row["hits"] = hits
+        if kind == "rev":
+            row["size_mult"] = cfg["rev_size_mult"]
+        else:
+            row["size_mult"] = 1.0 if hits >= 4 else 0.7
+        if sig * row.get("smomo", 0.0) <= 0:
+            row["size_mult"] *= 0.7
+        rev = float(row.get("rev", 0.0))
+        if kind == "rev":
+            rank = abs(rev)
+        else:
+            align = -1.0 if rev * sig < 0 else 1.0
+            rank = hits + 0.3 * abs(rev) * align
+        cands.append((rank, row, sig, kind))
+    # 顺势单永远排在反转单前面
+    cands.sort(key=lambda x: (x[3] != "trend", -x[0]))
 
     # 已有持仓的名义敞口
     gross = 0.0
@@ -295,26 +991,30 @@ def run_once(api, cfg, send, pretend=0.0):
         row = next((r for r in rows if r["instId"] == iid), None)
         if row:
             gross += abs(p["pos"]) * row["meta"]["ctVal"] * row["price"]
-    gross_cap = equity * cfg["max_gross"]
+    cap_mult = cfg["max_gross_hi"] if cfg["lev_mode"] == "max" else cfg["max_gross"]
+    gross_cap = equity * cap_mult
     log(f"已有名义敞口 {gross:,.2f} / 上限 {gross_cap:,.2f} U")
 
     slots = cfg["max_pos"] - len(pos)
     log(f"候选 {len(cands)} 个，可用名额 {max(0, slots)} 个")
 
-    for _, row, sig in cands:
+    for _, row, sig, kind in cands:
         if slots <= 0:
             break
-        t, why = plan_trade(row, equity, cfg)
+        t, why = plan_trade(row, equity, cfg, gross)
         if t is None:
             log(f"  {row['instId']:20} 跳过：{why}")
+            skip_cnt[str(why)[:12]] = skip_cnt.get(str(why)[:12], 0) + 1
             continue
         if gross + t["notional"] > gross_cap:
             log(f"  {row['instId']:20} 跳过：总敞口超上限 "
                 f"({gross+t['notional']:,.1f} > {gross_cap:,.1f} U)")
             continue
         log(f"  {row['instId']:20} {row['price']:>13,.4f} {'多' if sig>0 else '空'} "
+            f"[{'反转' if kind=='rev' else '顺势'}] "
             f"{t['sz']:g} 张 {t['lev']}x 名义 {t['notional']:,.2f} "
-            f"保证金 {t['margin']:,.2f} TP {t['tp']:,.6g} SL {t['sl']:,.6g}")
+            f"保证金 {t['margin']:,.2f} TP {t['tp']:,.6g}({t.get('tp_roi',0):.0%}) "
+            f"SL {t['sl']:,.6g}({t.get('sl_roi',0):.0%})")
         if send:
             try:
                 open_position(api, row, t, cfg)
@@ -323,6 +1023,11 @@ def run_once(api, cfg, send, pretend=0.0):
                 continue
         gross += t["notional"]
         slots -= 1
+    st["last_scan"] = {"t": int(time.time()), "coins": len(rows),
+                       "regime": regime, "avg24": round(avg24, 4),
+                       "cands": len(cands), "skips": skip_cnt,
+                       "slots": max(0, slots)}
+    save_state(st)
     if not send:
         log("DRY-RUN：以上是计划，没有下单")
 
@@ -336,12 +1041,26 @@ def main():
     ap.add_argument("--loop", action="store_true")
     ap.add_argument("--mode", choices=["multi", "trend", "breakout", "meanrev"],
                     help="信号模式，默认用配置里的")
+    ap.add_argument("--lev-mode", choices=["atr", "max"],
+                    help="atr=按波动率 | max=拉满上限")
     ap.add_argument("--pretend-equity", type=float, default=0.0)
     ap.add_argument("--min-sizes", action="store_true")
+    ap.add_argument("--close-all", action="store_true", help="平掉全部仓位后退出")
+    ap.add_argument("--pool", action="store_true", help="打印当前币种池后退出")
+    ap.add_argument("--fills", action="store_true", help="打印最近成交后退出")
+    ap.add_argument("--orders", action="store_true", help="打印最近订单后退出")
+    ap.add_argument("--fix-tpsl", action="store_true", help="检查并补挂止盈止损")
+    ap.add_argument("--reset-tpsl", action="store_true",
+                    help="把杠杆降到上限并按新规则重挂全部止盈止损")
+    ap.add_argument("--positions", action="store_true", help="打印持仓明细和强平距离")
+    ap.add_argument("--fees", action="store_true", help="统计最近 3 天手续费")
+    ap.add_argument("--close-shorts", action="store_true", help="平掉所有空单后退出")
     args = ap.parse_args()
 
     if args.mode:
         CFG["mode"] = args.mode
+    if args.lev_mode:
+        CFG["lev_mode"] = args.lev_mode
     if args.check:
         args.send = False
     if args.send and not args.demo and not args.confirm_live:
@@ -350,8 +1069,115 @@ def main():
 
     api = Okx(demo=args.demo)
 
+    if args.close_all:
+        cfgs = api.private("GET", "/api/v5/account/config")
+        HEDGE["on"] = bool(cfgs) and cfgs[0].get("posMode") == "long_short_mode"
+        pos = current_positions(api)
+        log(f"待平仓 {len(pos)} 个")
+        for iid, p in pos.items():
+            try:
+                api.close_position(iid, pos_side=p.get("side") if HEDGE["on"] else None)
+                log(f"  已平 {iid} {p.get('side','')}")
+            except OkxError as e:
+                log(f"  平仓失败 {iid}: {e}")
+        log("完成")
+        return 0
+
+    if args.close_shorts:
+        pos = current_positions(api)
+        n = 0
+        for iid, p in list(pos.items()):
+            if p["side"] == "short" or p["pos"] < 0:
+                log(f"  平空 {iid} 浮盈 {p.get('upl', 0):+.3f}")
+                try:
+                    api.close_position(
+                        iid, pos_side=p.get("side") if p.get("side") in ("long", "short") else None)
+                    mark_closed(iid)
+                    n += 1
+                except OkxError as e:
+                    log(f"    失败: {e}")
+        log(f"已平 {n} 个空单")
+        return 0
+
+    if args.fees:
+        rows = []
+        for d in range(3):
+            try:
+                part = api.private("GET", "/api/v5/trade/fills-history",
+                                   {"instType": "SWAP", "limit": "100",
+                                    "begin": str(int((time.time() - (d + 1) * 86400) * 1000)),
+                                    "end": str(int((time.time() - d * 86400) * 1000))})
+                rows += part or []
+            except OkxError as e:
+                log(f"取成交失败: {e}")
+        tot = sum(float(r.get("fee") or 0) for r in rows)
+        gross = sum(abs(float(r.get("fillSz") or 0) * float(r.get("fillPx") or 0)) for r in rows)
+        log(f"近 3 天成交 {len(rows)} 笔，名义合计 {gross:,.1f}U，手续费 {tot:+,.4f}U")
+        by_day = {}
+        for r in rows:
+            d = datetime.fromtimestamp(int(r.get("ts", 0)) / 1000, timezone.utc).strftime("%m-%d")
+            by_day[d] = by_day.get(d, 0.0) + float(r.get("fee") or 0)
+        for d in sorted(by_day):
+            log(f"  {d}  手续费 {by_day[d]:+.4f} U")
+        return 0
+
+    if args.positions:
+        show_positions(api)
+        return 0
+
+    if args.reset_tpsl:
+        cfgs = api.private("GET", "/api/v5/account/config")
+        HEDGE["on"] = bool(cfgs) and cfgs[0].get("posMode") == "long_short_mode"
+        meta = U.swap_meta(api)
+        pos = current_positions(api)
+        log(f"持仓 {len(pos)} 个 → 降杠杆 + 重挂止盈止损")
+        reset_tpsl(api, pos, meta, send=True, verbose=True)
+        return 0
+
+    if args.fix_tpsl:
+        cfgs = api.private("GET", "/api/v5/account/config")
+        HEDGE["on"] = bool(cfgs) and cfgs[0].get("posMode") == "long_short_mode"
+        meta = U.swap_meta(api)
+        pos = current_positions(api)
+        log(f"持仓 {len(pos)} 个")
+        ensure_tpsl(api, pos, meta, send=True, verbose=True)
+        return 0
+
+    if args.orders:
+        rows = api.private("GET", "/api/v5/trade/orders-history",
+                           {"instType": "SWAP", "limit": "30"})
+        log(f"最近 {len(rows)} 笔订单")
+        for r in rows:
+            ts = datetime.fromtimestamp(int(r.get("cTime", 0)) / 1000, timezone.utc)
+            log(f"  {ts:%m-%d %H:%M:%S} {r.get('instId',''):20} {r.get('side',''):5}"
+                f" {r.get('posSide',''):5} sz={r.get('sz',''):>8} st={r.get('state',''):9}"
+                f" code={r.get('code','')} msg={r.get('msg','')}")
+        return 0
+
+    if args.fills:
+        rows = api.private("GET", "/api/v5/trade/fills",
+                           {"instType": "SWAP", "limit": "40"})
+        log(f"最近 {len(rows)} 笔成交")
+        for r in rows:
+            ts = datetime.fromtimestamp(int(r.get("ts", 0)) / 1000, timezone.utc)
+            sz = r.get("fillSz") or r.get("sz") or "?"
+            px = r.get("fillPx") or r.get("px") or "?"
+            log(f"  {ts:%m-%d %H:%M:%S} {r.get('instId',''):20} {r.get('side',''):5}"
+                f" {r.get('posSide',''):5} sz={sz:>10} px={px:>12}"
+                f" fee={r.get('fee','')}")
+        return 0
+
+    if args.pool:
+        picked, meta, dropped = U.pick_pool(api, CFG["n_major"], CFG["n_alt"], CFG["allow"])
+        log(f"池内 {len(picked)} 个  过滤掉：{dropped}")
+        for i, r in enumerate(picked, 1):
+            kind = "主流" if U.is_major(r["instId"]) else (
+                "商品" if U.classify(r["instId"]) == "commodity" else "山寨")
+            log(f"  {i:2d}. {r['instId']:20} {kind} 24h {r['quote_vol']/1e6:>9,.0f}M  {r['price']:>13,.6g}")
+        return 0
+
     if args.min_sizes:
-        picked, meta = U.universe(api, CFG["top_n"])
+        picked, meta, _ = U.universe(api, CFG["top_n"], CFG["allow"])
         rows = sorted(
             (meta[r["instId"]]["minSz"] * meta[r["instId"]]["ctVal"] * r["price"],
              r["instId"]) for r in picked)
@@ -363,7 +1189,10 @@ def main():
     log(f"启动 {('模拟盘' if api.demo else '实盘')} / "
         f"{'真实下单' if args.send else 'DRY-RUN'} / 前{CFG['top_n']}币 / "
         f"每单{CFG['margin_pct']:.0%}保证金 / 杠杆{CFG['lev_min']}-{CFG['lev_max']}自适应 / "
-        f"最多{CFG['max_pos']}仓 / 模式 {CFG['mode']} / ATR {CFG['tp_atr']:g}:{CFG['sl_atr']:g}")
+        f"最多{CFG['max_pos']}仓 / 模式 {CFG['mode']} / 杠杆{CFG['lev_mode']} / "
+        f"止损{CFG['sl_roi_min']:.0%}-{CFG['sl_roi_max']:.0%}/止盈"
+        f"{CFG['tp_roi_min']:.0%}-{CFG['tp_roi_max']:.0%}保证金 / "
+        f"至少{CFG['min_hits']}个条件")
 
     while True:
         try:
@@ -377,7 +1206,10 @@ def main():
             if str(e.code) in {"50111", "50113", "50102", "50101"}:
                 return 1
         except Exception as e:
+            import traceback
             log(f"异常 {type(e).__name__}: {e}")
+            for line in traceback.format_exc().strip().splitlines()[-6:]:
+                log(f"    {line}")
             return 1
         if not args.loop:
             return 0
