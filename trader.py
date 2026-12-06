@@ -49,6 +49,7 @@ CFG = {
               "volume": 0.13, "rs": 0.15, "strend": 0.17, "smomo": 0.10},
     "max_pos": 10,          # 最多同时持仓
     "reentry_cool_min": 45, # 同一个币平仓后 45 分钟内不再进（防来回打）
+    "min_hold_min": 20,     # 信号反转也要先持有 20 分钟，否则 5 分钟内来回开平
     "margin_pct": 0.05,     # 每单保证金 = 当前权益 × 5%
     "lev_stop_frac": 0.40,  # 止损打满 = 保证金的 40%
     "lev_min": 50,
@@ -440,6 +441,13 @@ def plan_trade(row, equity, cfg, gross=0.0):
             "notional": notional, "margin": notional / lev}, ""
 
 
+def mark_closed(iid):
+    """平仓后立刻记冷却时间——必须在同一轮的开仓循环之前生效，否则会马上又开回去。"""
+    st = load_state()
+    st.setdefault("closed", {})[iid] = time.time()
+    save_state(st)
+
+
 def pending_algos(api):
     """当前挂着的条件单（止盈止损），按 instId 索引。"""
     rows = api.private("GET", "/api/v5/trade/orders-algo-pending",
@@ -787,6 +795,7 @@ def run_once(api, cfg, send, pretend=0.0):
             if send:
                 try:
                     api.close_position(iid, pos_side=p.get("side") if HEDGE["on"] else None)
+                    mark_closed(iid)
                     pos.pop(iid, None)
                 except OkxError as e:
                     log(f"    平仓失败: {e}")
@@ -807,20 +816,27 @@ def run_once(api, cfg, send, pretend=0.0):
     def kind_of(iid):
         return (load_state().get("pos", {}).get(iid, {}) or {}).get("kind", "trend")
 
-    # 1) 已有仓位：趋势反转平仓；反转分极端反向也平（反转出场）
+    # 1) 已有仓位：只有【4H 综合分明确反向】且持够最短时间才平。
+    #    用 conditions() 会有个致命问题：它含 15m 反转分，5 分钟就翻一次脸，
+    #    结果仓位刚开 5 分钟就被判「方向反转」平掉，然后立刻又开回去，来回亏手续费。
+    held = load_state().get("pos", {}) or {}
     for iid, p in list(pos.items()):
         row = next((r for r in rows if r["instId"] == iid), None)
         if row is None:
             continue
-        tsig, _k, _p, _ = conditions(row, cfg)
+        tsig = signal_of(row["score"], cfg)
+        held_min = (time.time() - float((held.get(iid) or {}).get("t") or 0)) / 60
         rev = float(row.get("rev", 0.0))
         if HEDGE["on"] and p.get("side") in ("long", "short"):
             cur = 1 if p["side"] == "long" else -1
         else:
             cur = 1 if p["pos"] > 0 else -1
         why = ""
-        if tsig == -cur:                       # 4H 趋势明确转向
-            why = f"趋势反转 {tsig:+d}"
+        if tsig == -cur and held_min >= cfg["min_hold_min"]:
+            why = f"4H 方向反转 {tsig:+d}（已持 {held_min:.0f} 分钟）"
+        elif tsig == -cur:
+            log(f"  {iid:20} 方向反了但只持了 {held_min:.0f} 分钟 < "
+                f"{cfg['min_hold_min']}，先不动")
         elif kind_of(iid) == "rev" and rev * cur <= -0.80:
             # 只对反转单做「极端反向就撤」，顺势单不因为超买超卖提前下车
             why = f"反转单走到极端 {rev:+.2f}"
@@ -828,6 +844,7 @@ def run_once(api, cfg, send, pretend=0.0):
             log(f"  {iid:20} {why} → 平掉 {cur:+d}")
             if send:
                 api.close_position(iid, pos_side=p.get("side") if HEDGE["on"] else None)
+                mark_closed(iid)
                 pos.pop(iid, None)
 
     # 2) 开新仓：顺势优先，趋势中性时才做反转单（仓位打折）
