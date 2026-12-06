@@ -99,12 +99,13 @@ def _zscore(vals):
     return (a - a.mean()) / sd
 
 
-def composite(rows, btc_ret30):
+def composite(rows, btc_ret30, weights=None):
     """给每行算综合分（z-score 加权和），原地写入 row['score'] 和因子明细。"""
     if not rows:
         return rows
-    # 按 WEIGHTS 的键来算，缺字段按 0 处理——避免权重表和循环列表不同步
-    for k in WEIGHTS:
+    W = weights or WEIGHTS
+    # 按权重表的键来算，缺字段按 0 处理——避免权重表和循环列表不同步
+    for k in W:
         if k == "rs":
             vals = [float(r.get("ret30", 0.0)) - btc_ret30 for r in rows]
         else:
@@ -114,7 +115,7 @@ def composite(rows, btc_ret30):
             r.setdefault("z", {})[k] = float(z)
 
     for r in rows:
-        r["score"] = float(sum(WEIGHTS[k] * r["z"].get(k, 0.0) for k in WEIGHTS))
+        r["score"] = float(sum(W[k] * r["z"].get(k, 0.0) for k in W))
     return rows
 
 
