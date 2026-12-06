@@ -539,6 +539,80 @@ class ProtectApi:
         return [{}]
 
 
+class ChaseApi:
+    """只服务于「挂单追单」测试：第 fill_on 次下单才成交。"""
+
+    def __init__(self, fill_on=2):
+        self.fill_on = fill_on
+        self.orders = []
+        self.cancels = 0
+        self.pos = {}
+        self.mkt = 0
+
+    def public(self, path, params=None):
+        return [{"bidPx": "99.9", "askPx": "100.1"}]
+
+    def set_leverage(self, inst_id, lev, mgn_mode="cross"):
+        return [{}]
+
+    def private(self, method, path, params=None, body=None):
+        b = body or {}
+        if path == "/api/v5/trade/order":
+            if b.get("ordType") == "market":
+                self.mkt += 1
+                return [{"ordId": "m1"}]
+            self.orders.append(dict(b))
+            if len(self.orders) == self.fill_on:
+                # current_positions 被替换成直接返回这个 dict，所以用解析后的数字
+                self.pos["AAA-USDT-SWAP"] = {
+                    "instId": "AAA-USDT-SWAP", "pos": 2.0, "avg_px": 100.0,
+                    "side": "long", "lever": 30.0, "mark": 100.0,
+                    "upl": 0.0, "liq": 10.0, "margin": 1.0}
+            return [{"ordId": f"o{len(self.orders)}"}]
+        if path == "/api/v5/trade/cancel-order":
+            self.cancels += 1
+            return [{}]
+        return []
+
+
+def test_chase():
+    """挂单追单：不成交就撤单重挂，全程 post_only，绝不转市价。"""
+    print("\n[12] 挂单追单（成本优化）")
+    tmp = tempfile.mkdtemp(prefix="okxgrid-chase-")
+    old_state, old_pos, old_leg = T.STATE_FILE, T.current_positions, T.place_leg
+    T.STATE_FILE = os.path.join(tmp, "state.json")
+    T.place_leg = lambda *a, **k: None          # 保护腿不在这里测
+    row = {"instId": "AAA-USDT-SWAP", "meta": {"tickSz": 0.0001, "lotSz": 1,
+                                               "minSz": 1, "ctVal": 0.1, "maxLev": 75}}
+    t = {"sig": 1, "sz": 2, "lev": 30, "sl_dist": 1.0, "tp_dist": 3.0,
+         "sl_roi": 0.3, "tp_roi": 0.9, "price": 100.0, "sl_pct": 0.01,
+         "tp_pct": 0.03, "kind": "m15"}
+    try:
+        # 第 2 次挂单成交：应追一次，成交后不再下单，也不发市价单
+        api = ChaseApi(fill_on=2)
+        T.current_positions = lambda a: dict(a.pos)
+        cfg = {"maker_only": True, "maker_chase": 3, "maker_wait_sec": 1}
+        ok("第 2 次挂单能成交", T.open_position(api, row, t, cfg) is True)
+        ok("追单发了 2 次、撤了 1 次", len(api.orders) == 2 and api.cancels == 1,
+           (len(api.orders), api.cancels))
+        ok("全程没发市价单", api.mkt == 0, api.mkt)
+        ok("两次都是 post_only", all(o.get("ordType") == "post_only" for o in api.orders))
+
+        # 一直不成交：追满 3 次后放弃，绝不转市价
+        api2 = ChaseApi(fill_on=99)
+        T.current_positions = lambda a: dict(a.pos)
+        st0 = T.load_state()
+        r = T.open_position(api2, row, t, cfg)
+        ok("追满就放弃（返回 False）", r is False)
+        ok("放弃时也没转市价", api2.mkt == 0, api2.mkt)
+        ok("追了 3 次", len(api2.orders) == 3, len(api2.orders))
+        st1 = T.load_state()
+        ok("记了一笔 maker_skip", int(st1.get("maker_skip") or 0) > int(st0.get("maker_skip") or 0))
+    finally:
+        T.STATE_FILE, T.current_positions, T.place_leg = old_state, old_pos, old_leg
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_protect_m15():
     """回归：开仓后必须确认止盈+止损真的挂上，缺就补，补不上就平仓。
 
@@ -600,6 +674,7 @@ def main():
     test_same_cycle_pos()
     test_full_slots_scan()
     test_protect_m15()
+    test_chase()
     print("\n" + "=" * 60)
     print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项，耗时 {time.time()-t0:.1f}s")
     if FAIL:
