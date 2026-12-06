@@ -84,9 +84,13 @@ class Radar(Plugin):
         if c.get("near_miss", True):
             for r in rows:
                 need = int(r.get("need") or 0)
+                valid = r.get("valid")
                 sc = abs(r.get("score") or 0)
-                # 只记「因为票数差一点被挡住」的；已经 ok 的不算近失
-                if need and sc and abs(need - sc) <= 1 and r["blocked"] == "票数不足":
+                # 近失 = 「有效票数只差 1 票」。用 valid 比用 score 更准：
+                # 指标引擎的 score 是加权分（-10~10），m15 是票数（-7~7），
+                # 只有 valid/need 两个口径是一致的。
+                if (need and valid is not None and 0 < need - int(valid) <= 1
+                        and r["blocked"] in ("票数不足", "有效票不足", "分数不足")):
                     near.append({
                         "inst": r["inst"], "side": _side_name(r["side"], r["score"]),
                         "dir": int(r["side"] or 1),
