@@ -116,7 +116,7 @@ def test_evaluate():
     print("\n[1] 信号评估 S.evaluate")
     api = FakeApi()
     up = api.make_df("AAA-USDT-SWAP", "15m", 300, final="up")
-    cfg = {**S.P, "hours": (0, 24), "htf4_align": False}
+    cfg = {**S.P, "hours": (0, 24), "hours_skip": (), "htf4_align": False}
     f = S.build(up, htf=1.0, htf4=1.0)
     ev = S.evaluate(f, cfg)
     ok("强势上涨能出信号", ev["ok"] and ev["side"] == 1,
@@ -125,16 +125,17 @@ def test_evaluate():
 
     # 4H 方向不符
     ev2 = S.evaluate(S.build(up, htf=1.0, htf4=-1.0),
-                     {**S.P, "hours": (0, 24), "htf4_align": True, "htf_mode": "4h"})
+                     {**S.P, "hours": (0, 24), "hours_skip": (),
+                      "htf4_align": True, "htf_mode": "4h"})
     ok("4H 反向被拦住并给出原因", (not ev2["ok"]) and ev2["blocked"] == "4H方向不符",
        ev2["blocked"])
     # 新的方向口径：1H 或 4H 有一个一致就放行
     ev2b = S.evaluate(S.build(up, htf=1.0, htf4=-1.0),
-                      {**S.P, "hours": (0, 24), "htf_mode": "either"})
+                      {**S.P, "hours": (0, 24), "hours_skip": (), "htf_mode": "either"})
     ok("1H 同向时 4H 反向也放行（either）", ev2b["ok"] and ev2b["side"] == 1,
        ev2b["blocked"])
     ev2c = S.evaluate(S.build(up, htf=-1.0, htf4=-1.0),
-                      {**S.P, "hours": (0, 24), "htf_mode": "either"})
+                      {**S.P, "hours": (0, 24), "hours_skip": (), "htf_mode": "either"})
     ok("1H 和 4H 都反向才拦", (not ev2c["ok"]) and ev2c["blocked"] == "1H/4H都不符",
        ev2c["blocked"])
 
@@ -143,7 +144,7 @@ def test_evaluate():
     shift = (outside.index[-1].hour - 3) % 24
     outside.index = outside.index - pd.Timedelta(hours=shift)
     ev3 = S.evaluate(S.build(outside, htf=1.0, htf4=1.0),
-                     {**S.P, "hours": (12, 22), "htf4_align": True})
+                     {**S.P, "hours": (12, 22), "hours_skip": (), "htf4_align": True})
     ok("时段外被拦住", (not ev3["ok"]) and ev3["blocked"] == "时段外", ev3["blocked"])
 
     # 震荡：票数不足
@@ -152,7 +153,8 @@ def test_evaluate():
     flat["close"] = 100 + rng.normal(0, 0.05, len(flat))
     for c in ("open", "high", "low"):
         flat[c] = flat["close"] * (1 + rng.normal(0, 0.0005, len(flat)))
-    ev4 = S.evaluate(S.build(flat, htf=0.0, htf4=0.0), {**S.P, "hours": (0, 24)})
+    ev4 = S.evaluate(S.build(flat, htf=0.0, htf4=0.0),
+                     {**S.P, "hours": (0, 24), "hours_skip": ()})
     ok("震荡票数不足", (not ev4["ok"]) and ev4["blocked"] == "票数不足", ev4["blocked"])
     ok("last_signal 兼容旧接口", S.last_signal(f, cfg) is not None)
 
