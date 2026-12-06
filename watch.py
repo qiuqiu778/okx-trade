@@ -280,6 +280,7 @@ def main():
                               "sum_pnl": round(sum(t.get("pnl") or 0 for t in trades), 4)},
                     "last_scan": stx.get("last_scan"),
                     "scan_top": stx.get("scan_top"),
+                    "flow": stx.get("flow"),
                     "maker_skip": stx.get("maker_skip"),
                     **extra,
                 })
