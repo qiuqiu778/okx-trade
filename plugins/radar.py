@@ -88,7 +88,7 @@ class Radar(Plugin):
                 # 只记「因为票数差一点被挡住」的；已经 ok 的不算近失
                 if need and sc and abs(need - sc) <= 1 and r["blocked"] == "票数不足":
                     near.append({
-                        "inst": r["inst"], "side": _side_name(r["side"]),
+                        "inst": r["inst"], "side": _side_name(r["side"], r["score"]),
                         "dir": int(r["side"] or 1),
                         "score": round(sc, 1), "need": need,
                         "blocked": r["blocked"],
@@ -103,7 +103,7 @@ class Radar(Plugin):
             "need": need,
             "funnel": funnel,
             # side 统一输出 "long"/"short"：手机端面板只认这个（内部计算仍用 ±1）
-            "top": [{"inst": r["inst"], "side": _side_name(r["side"]),
+            "top": [{"inst": r["inst"], "side": _side_name(r["side"], r["score"]),
                      "score": _r4(r["score"]), "valid": r["valid"],
                      "need": r["need"], "blocked": r["blocked"],
                      "adx": _r4(r["adx"]), "atr_pct": _r4(r["atr_pct"]),
@@ -283,9 +283,18 @@ class Radar(Plugin):
         return s
 
 
-def _side_name(side):
-    """内部 ±1 → 手机端认的 long/short。"""
+def _side_name(side, score=None):
+    """内部 ±1 → 手机端认的 long/short。
+
+    被「票数不足」挡住的候选 side 是 0，但 score 的正负说明它想往哪边走
+    （-3 分 = 偏空但只凑了 3 票）。面板上显示倾向比显示「—」有用。
+    """
     v = int(side or 0)
+    if v == 0 and score is not None:
+        try:
+            v = 1 if float(score) > 0 else (-1 if float(score) < 0 else 0)
+        except (TypeError, ValueError):
+            v = 0
     return "long" if v > 0 else ("short" if v < 0 else "")
 
 
