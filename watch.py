@@ -30,14 +30,12 @@ ALGO_EVERY = 60
 SIGNAL_EVERY = 180
 STATUS_EVERY = 300      # 每 5 分钟把状态推到仓库 status.json，方便外部实时查看
 FEE_EVERY = 1800        # 每 30 分钟统计一次成交成本（多一次接口调用，别太勤）
-ENTRY_EVERY = 180       # 保底：每 3 分钟扫一次信号并开仓
-BAR_SEC_15 = 900        # 15m bar 长度：收线后 75 秒内必须扫一次，保证信号不迟到
-
-
-def _entry_due(now, last_entry):
-    """15m 收线后 75 秒内跑一次开仓扫描（进得太晚会被 max_gap_min 判定过期）。"""
-    b = int(now // BAR_SEC_15) * BAR_SEC_15
-    return now - b <= 75 and float(last_entry) < b + 0.5
+# 实时捕捉信号：**每个 tick 都扫**（30 秒一次）。
+# 之所以敢这么勤：fast 插件把 15m/1H/4H 缓存到下一根收线，同一根 bar 内的重复扫描
+# 基本 0 次 API 请求，只花几十毫秒 CPU；换成每 3 分钟扫一次，反而可能把刚收线的
+# 信号拖到 max_gap_min（8 分钟）之外。
+ENTRY_EVERY = 25        # 距离上次扫描超过 25 秒就再扫一次
+BAR_SEC_15 = 900
 
 
 def push_status(payload):
@@ -433,8 +431,7 @@ def main():
                 push_status(payload)
 
             # 4) 每 5 分钟扫信号并开仓（实时跟随，不等整点）
-            if time.time() - last_entry >= ENTRY_EVERY \
-                    or _entry_due(time.time(), last_entry):
+            if time.time() - last_entry >= ENTRY_EVERY:
                 last_entry = time.time()
                 try:
                     T.run_once(api, cfg, send=enabled)
