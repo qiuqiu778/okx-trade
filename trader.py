@@ -63,6 +63,10 @@ CFG = {
     "tp_roi_max": 1.20,     # 止盈上限：赚 120%
     "min_hits": 3,          # 多信号组合：至少几个条件同时成立
     "liq_guard": 0.95,      # 止损价不得超过强平距离的 95%
+    # 实测 24 小时 100 笔成交里 maker 只占 4%：post_only 挂在买一卖一，
+    # 10 秒不成交就转市价，等于白等 10 秒还照付 taker 费。
+    # 开了这条就「要么挂成 maker，要么放弃这一笔」，不追价。
+    "maker_only": True,
     # 反转：回测（6 币 × 2.7 年 4H）显示逆势抄底/摸顶没有正边际，
     # 超买后做空 48H 平均亏 0.5%，所以反转开仓默认关闭，只留开关。
     "rev_entry": True,      # 允许逆势反转单（小仓位、小目标）
@@ -239,6 +243,7 @@ def current_positions(api):
                                 "lever": float(d.get("lever") or 0),
                                 "mark": float(d.get("markPx") or 0),
                                 "upl": float(d.get("upl") or 0),
+                                "liq": float(d.get("liqPx") or 0),
                                 "margin": float(d.get("margin") or 0)}
     return out
 
@@ -606,10 +611,10 @@ def show_positions(api):
         sl = next((a.get("slTriggerPx") for a in alist if a.get("slTriggerPx")), "")
         log(f"  {inst:20} {side:5} {abs(pos):>10g}张 {lev:g}x 均价 {entry:>12,.6g} "
             f"标记 {mark:>12,.6g} 强平 {liq:>12,.6g}")
-        # 止损落在强平外侧 = 先爆仓再谈止损，必须为负的才是安全
+        # 正 = 止损在强平内侧（先止损后爆仓，安全）；负 = 止损在强平外侧（会先爆仓）
         if sl and liq > 0 and entry > 0:
-            gap = abs(float(sl) - liq) / entry
-            s_msg = f"止损离强平 {gap:+.2%}"
+            gap = (float(sl) - liq) * (1 if pos > 0 else -1) / entry
+            s_msg = f"止损位距强平 {gap:+.2%}" + ("（安全）" if gap > 0 else "（危险：先爆仓）")
         elif sl:
             s_msg = "止损已挂（强平价拿不到）"
         else:
@@ -734,11 +739,18 @@ def open_position(api, row, t, cfg):
         log(f"    {iid} 做市挂单失败（转市价）: {type(e).__name__}")
 
     if not filled_by_maker:
-        body = {"instId": iid, "tdMode": "cross", "side": side,
-                "ordType": "market", "sz": fs(t["sz"])}
-        if pos_side:
-            body["posSide"] = pos_side
-        api.private("POST", "/api/v5/trade/order", body=body)
+        if cfg.get("maker_only"):
+            p_now = current_positions(api).get(iid)
+            if not p_now or abs(p_now["pos"]) <= 0:
+                log(f"    {iid} 做市单没成交 → 放弃这一笔（只做 maker，不追市价）")
+                return False
+            log(f"    {iid} 只成交 {abs(p_now['pos'])} 张，按实际仓位挂止盈止损")
+        else:
+            body = {"instId": iid, "tdMode": "cross", "side": side,
+                    "ordType": "market", "sz": fs(t["sz"])}
+            if pos_side:
+                body["posSide"] = pos_side
+            api.private("POST", "/api/v5/trade/order", body=body)
     else:
         log(f"    {iid} 做市成交（省手续费）")
 
@@ -766,9 +778,14 @@ def open_position(api, row, t, cfg):
         tp = min(tp, rnd_px(entry - pad, meta["tickSz"]))
 
     close_side = "sell" if t["sig"] > 0 else "buy"
+    # 用实际持仓张数挂止盈止损：市价和部分成交都可能和计划张数不一致
+    sz_actual = t["sz"]
+    p_act = current_positions(api).get(iid)
+    if p_act and abs(p_act["pos"]) > 0:
+        sz_actual = abs(p_act["pos"])
     try:
-        place_leg(api, iid, close_side, pos_side, t["sz"], tp, "tp")
-        place_leg(api, iid, close_side, pos_side, t["sz"], sl, "sl")
+        place_leg(api, iid, close_side, pos_side, sz_actual, tp, "tp")
+        place_leg(api, iid, close_side, pos_side, sz_actual, sl, "sl")
         log(f"    成交 {fs(entry)} → TP {fs(tp)} SL {fs(sl)}"
             f"（止损 {t.get('sl_roi', 0):.0%} 保证金 / 止盈 {t.get('tp_roi', 0):.0%}）")
         # 记住开仓时的止损距离和类型，供保本止损和反转出场用
