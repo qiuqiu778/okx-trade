@@ -93,6 +93,32 @@ def test_score():
     ok("side_array 有信号", int((side != 0).sum()) > 0, int((side != 0).sum()))
 
 
+def test_hours_skip():
+    print("\n[6] 小时黑名单（用户 2026-12-07：全时段但跳过 22/23/01/13）")
+    import m15_sig as S
+    df = make_df(600, drift=0.0008, noise=0.0008)
+    # 把整段平移到 22:xx，命中黑名单
+    shift = (22 - df.index[-1].hour) % 24
+    df22 = df.copy()
+    df22.index = df22.index + pd.Timedelta(hours=shift)
+    f = S.build(df22, htf=1.0, htf4=1.0)
+    base = {"need": 6, "min_valid": 6, "adx_vote": 25.0, "adx_min": 0,
+            "vol_min": 1.3, "htf4_align": False, "sl_mult": 2.5, "tp_r": 3.0,
+            "hold_bars": 96, "sl_lo": 0.004, "sl_hi": 0.012, "hours": (0, 24)}
+    ev_skip = S.evaluate(f, {**base, "hours_skip": (22, 23, 1, 13)})
+    ok("m15 引擎：黑名单小时被拦", (not ev_skip["ok"]) and ev_skip["blocked"] == "跳过时段",
+       ev_skip["blocked"])
+    ev_open = S.evaluate(f, {**base, "hours_skip": ()})
+    ok("清空黑名单后不再拦（0-24 全开）", ev_open["blocked"] != "跳过时段", ev_open["blocked"])
+
+    F = I.build(df22, htf=1.0, htf4=1.0)
+    cfg = {**I.DEFAULT_CFG, "hours": (0, 24), "adx_min": 0, "hours_skip": (22, 23, 1, 13)}
+    side = I.side_array(F, cfg)
+    hrs = F["c"].index.hour.values
+    ok("ind 引擎：黑名单小时不出信号", bool((side[np.isin(hrs, [22, 23, 1, 13])] == 0).all()))
+    ok("ind 引擎：其它小时照常", int((side[~np.isin(hrs, [22, 23, 1, 13])] != 0).sum()) > 0)
+
+
 def test_engines():
     print("\n[4] 两套信号引擎可以切换")
     df = make_df(400, drift=0.0008, noise=0.0008)
@@ -157,6 +183,7 @@ def main():
     test_score()
     test_engines()
     test_e2e_ind()
+    test_hours_skip()
     print("\n" + "=" * 60)
     print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项，耗时 {time.time()-t0:.1f}s")
     if FAIL:
