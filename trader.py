@@ -977,6 +977,7 @@ def main():
     ap.add_argument("--reset-tpsl", action="store_true",
                     help="把杠杆降到上限并按新规则重挂全部止盈止损")
     ap.add_argument("--positions", action="store_true", help="打印持仓明细和强平距离")
+    ap.add_argument("--fees", action="store_true", help="统计最近 3 天手续费")
     args = ap.parse_args()
 
     if args.mode:
@@ -1003,6 +1004,28 @@ def main():
             except OkxError as e:
                 log(f"  平仓失败 {iid}: {e}")
         log("完成")
+        return 0
+
+    if args.fees:
+        rows = []
+        for d in range(3):
+            try:
+                part = api.private("GET", "/api/v5/trade/fills-history",
+                                   {"instType": "SWAP", "limit": "100",
+                                    "begin": str(int((time.time() - (d + 1) * 86400) * 1000)),
+                                    "end": str(int((time.time() - d * 86400) * 1000))})
+                rows += part or []
+            except OkxError as e:
+                log(f"取成交失败: {e}")
+        tot = sum(float(r.get("fee") or 0) for r in rows)
+        gross = sum(abs(float(r.get("fillSz") or 0) * float(r.get("fillPx") or 0)) for r in rows)
+        log(f"近 3 天成交 {len(rows)} 笔，名义合计 {gross:,.1f}U，手续费 {tot:+,.4f}U")
+        by_day = {}
+        for r in rows:
+            d = datetime.fromtimestamp(int(r.get("ts", 0)) / 1000, timezone.utc).strftime("%m-%d")
+            by_day[d] = by_day.get(d, 0.0) + float(r.get("fee") or 0)
+        for d in sorted(by_day):
+            log(f"  {d}  手续费 {by_day[d]:+.4f} U")
         return 0
 
     if args.positions:
