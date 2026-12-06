@@ -5,6 +5,11 @@ on:
     # 4H K 线在 UTC 0/4/8/12/16/20 点收盘，延后 5 分钟执行
     - cron: "5 0,4,8,12,16,20 * * *"
   workflow_dispatch:
+    inputs:
+      pretend_equity:
+        description: "试算权益（0 = 用真实余额）"
+        required: false
+        default: "0"
 
 concurrency:
   group: okx-trade
@@ -42,12 +47,13 @@ jobs:
           OKX_PASSPHRASE: ${{ secrets.OKX_PASSPHRASE }}
           OKX_DEMO: ${{ vars.OKX_DEMO || '1' }}
           TRADE_ENABLED: ${{ vars.TRADE_ENABLED }}
+          PRETEND: ${{ github.event.inputs.pretend_equity || '0' }}
         run: |
           if [ "$TRADE_ENABLED" = "true" ]; then
             python trader.py --send --confirm-live
           else
             echo "TRADE_ENABLED 未开启：只扫描信号，不下单"
-            python trader.py --check
+            python trader.py --check --pretend-equity "${PRETEND:-0}"
           fi
 
       - name: 保存风控状态

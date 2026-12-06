@@ -38,7 +38,10 @@ CFG = {
     "atr_n": 14,
     "tp_atr": 4.0,          # 止盈 = 4 × ATR
     "sl_atr": 2.0,          # 止损 = 2 × ATR
-    "max_sl_pct": 0.10,     # 2ATR 超过 10% 就不开（5 倍杠杆下太危险）
+    "max_sl_pct": 0.20,     # 2ATR 超过 20% 直接放弃
+    "lev_stop_frac": 0.40,  # 止损打满时亏损 = 保证金的 40%
+    "lev_min": 2,
+    "lev_max": 10,
     "max_dd": 0.35,
 }
 
@@ -129,7 +132,13 @@ def plan_trade(row, equity, cfg):
     tp_dist = cfg["tp_atr"] * atr
     if sl_dist / price > cfg["max_sl_pct"]:
         return None, f"止损 {sl_dist/price:.1%} 超过上限"
-    notional = equity * cfg["margin_pct"] * cfg["leverage"]
+    # 杠杆按波动率反推：止损打满时亏损 = 保证金的 lev_stop_frac
+    sl_pct = sl_dist / price
+    lev = cfg["lev_stop_frac"] / sl_pct
+    lev = max(cfg["lev_min"], min(cfg["lev_max"], lev))
+    lev = int(round(lev))
+    margin = equity * cfg["margin_pct"]
+    notional = margin * lev
     ct = notional / (price * meta["ctVal"])
     sz = rnd_down(ct, meta["lotSz"])
     if sz < meta["minSz"]:
@@ -137,13 +146,15 @@ def plan_trade(row, equity, cfg):
     sig = signal_of(row["bias"], cfg)
     tp = rnd_px(price + sig * tp_dist, meta["tickSz"])
     sl = rnd_px(price - sig * sl_dist, meta["tickSz"])
-    return {"sz": sz, "sig": sig, "tp": tp, "sl": sl, "notional": sz * meta["ctVal"] * price}, ""
+    return {"sz": sz, "sig": sig, "tp": tp, "sl": sl, "lev": lev,
+            "notional": sz * meta["ctVal"] * price,
+            "margin": sz * meta["ctVal"] * price / lev}, ""
 
 
 def open_position(api, row, t, cfg):
     iid = row["instId"]
     try:
-        api.set_leverage(iid, cfg["leverage"], "cross")
+        api.set_leverage(iid, t["lev"], "cross")
     except OkxError as e:
         log(f"  {iid} 设置杠杆失败: {e}")
     side = "buy" if t["sig"] > 0 else "sell"
@@ -158,8 +169,8 @@ def open_position(api, row, t, cfg):
     api.private("POST", "/api/v5/trade/order", body=body)
 
 
-def run_once(api, cfg, send):
-    equity = api.balance_usdt()
+def run_once(api, cfg, send, pretend=0.0):
+    equity = api.balance_usdt() if not pretend else pretend
     pos = current_positions(api)
     st = load_state()
     st["hwm"] = max(float(st.get("hwm", 0)), equity)
@@ -220,7 +231,8 @@ def run_once(api, cfg, send):
             continue
         log(f"  {row['instId']:20} {row['price']:>12,.4f} bias {row['bias']:+6.2%} "
             f"→ {'多' if sig>0 else '空'} {t['sz']:g} 张 "
-            f"名义 {t['notional']:,.0f} TP {t['tp']:,.6g} SL {t['sl']:,.6g}")
+            f"{t['lev']}x 名义 {t['notional']:,.0f} 保证金 {t['margin']:,.0f} "
+            f"TP {t['tp']:,.6g} SL {t['sl']:,.6g}")
         if send:
             try:
                 open_position(api, row, t, cfg)
@@ -238,6 +250,8 @@ def main():
     ap.add_argument("--confirm-live", action="store_true", help="实盘二次确认")
     ap.add_argument("--demo", action="store_true", help="模拟盘")
     ap.add_argument("--loop", action="store_true")
+    ap.add_argument("--pretend-equity", type=float, default=0.0,
+                    help="dry-run 用虚拟权益试算，不影响真实账户")
     args = ap.parse_args()
 
     if args.check:
@@ -256,7 +270,8 @@ def main():
             if os.path.exists(STOP_FILE):
                 log(f"{STOP_FILE} 存在，停止")
                 return 0
-            run_once(api, CFG, args.send)
+            run_once(api, CFG, args.send,
+                     pretend=args.pretend_equity if not args.send else 0.0)
         except OkxError as e:
             log(f"OKX 报错: {e}")
             if str(e.code) in {"50111", "50113", "50102", "50101"}:
