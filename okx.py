@@ -174,9 +174,11 @@ class Okx:
             body["reduceOnly"] = "true"
         return self.private("POST", "/api/v5/trade/order", body=body)
 
-    def close_position(self, inst_id="BTC-USDT-SWAP", td_mode="cross"):
-        return self.private("POST", "/api/v5/trade/close-position",
-                            body={"instId": inst_id, "mgnMode": td_mode})
+    def close_position(self, inst_id="BTC-USDT-SWAP", td_mode="cross", pos_side=None):
+        body = {"instId": inst_id, "mgnMode": td_mode}
+        if pos_side:
+            body["posSide"] = pos_side      # 双向持仓模式必须指定方向
+        return self.private("POST", "/api/v5/trade/close-position", body=body)
 
     def instruments_ok(self):
         return self.public("/api/v5/public/instruments", {"instType": "SWAP"}) != []
