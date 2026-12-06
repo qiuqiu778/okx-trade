@@ -1112,6 +1112,7 @@ def main():
     ap.add_argument("--positions", action="store_true", help="打印持仓明细和强平距离")
     ap.add_argument("--fees", action="store_true", help="统计最近 3 天手续费")
     ap.add_argument("--close-shorts", action="store_true", help="平掉所有空单后退出")
+    ap.add_argument("--flow", action="store_true", help="探测订单流数据源（OI/多空比/主动买卖）")
     args = ap.parse_args()
 
     if args.mode:
@@ -1176,6 +1177,14 @@ def main():
             by_day[d] = by_day.get(d, 0.0) + float(r.get("fee") or 0)
         for d in sorted(by_day):
             log(f"  {d}  手续费 {by_day[d]:+.4f} U")
+        return 0
+
+    if args.flow:
+        import flow as F
+        log("订单流数据源探测：")
+        F.probe(api, log=log)
+        log("单合约快照 BTC：")
+        log(f"  {F.snapshot(api, 'BTC-USDT-SWAP')}")
         return 0
 
     if args.positions:
