@@ -911,6 +911,13 @@ def run_once(api, cfg, send, pretend=0.0):
         sig, kind, parts, _ = conditions(row, cfg)
         if sig == 0:
             continue
+        # 大盘状态过滤：普涨不追空、普跌不追多（逆着全市场方向做是今天亏钱的主因）
+        if regime == "普涨" and sig < 0:
+            skip_cnt["普涨不做空"] = skip_cnt.get("普涨不做空", 0) + 1
+            continue
+        if regime == "普跌" and sig > 0:
+            skip_cnt["普跌不做多"] = skip_cnt.get("普跌不做多", 0) + 1
+            continue
         # 1H 动量反向时只降级不加否决——它已经是条件之一，数够 3 个就能开
         if cfg["require_1h_confirm"] and sig * row.get("smomo", 0.0) <= 0:
             log(f"  {row['instId']:20} 15m 动量 {row.get('smomo',0):+.2%} 反向，按 7 折处理")
