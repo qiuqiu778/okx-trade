@@ -1,0 +1,75 @@
+name: watch
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/15 * * * *"      # 兜底：万一 GitHub 定时器活了，用来检查监控是否还活着
+
+concurrency:
+  group: watch
+  cancel-in-progress: false
+
+permissions:
+  actions: write     # 接力时要用它触发下一次 watch
+  contents: read
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355          # 5.5h 监控 + 安装余量，低于 6h 硬上限
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 已有监控在跑就跳过
+        id: alive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          N=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/watch.yml/runs?status=in_progress" \
+                --jq '[.workflow_runs[] | select(.id != '"$GITHUB_RUN_ID"')] | length')
+          echo "running=$N"
+          if [ "$N" -gt 0 ]; then echo "skip=1" >> "$GITHUB_OUTPUT"; else echo "skip=0" >> "$GITHUB_OUTPUT"; fi
+
+      - uses: actions/setup-python@v5
+        if: steps.alive.outputs.skip != '1'
+        with:
+          python-version: "3.12"
+
+      - name: 安装依赖
+        if: steps.alive.outputs.skip != '1'
+        run: pip install -q -r requirements.txt
+
+      - name: 恢复风控状态
+        if: steps.alive.outputs.skip != '1'
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: state.json
+          key: state-watch-${{ github.run_id }}
+          restore-keys: state-
+
+      - name: 常驻监控
+        if: steps.alive.outputs.skip != '1'
+        env:
+          OKX_API_KEY: ${{ secrets.OKX_API_KEY }}
+          OKX_SECRET_KEY: ${{ secrets.OKX_SECRET_KEY }}
+          OKX_PASSPHRASE: ${{ secrets.OKX_PASSPHRASE }}
+          OKX_DEMO: "0"
+          TRADE_ENABLED: ${{ vars.TRADE_ENABLED }}
+        run: python watch.py --max-minutes 330
+
+      - name: 保存风控状态
+        if: always() && steps.alive.outputs.skip != '1'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: state.json
+          key: state-watch-${{ github.run_id }}
+
+      - name: 接力：触发下一段监控
+        if: always() && hashFiles('chain_ok') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "上一段正常运行完，接力下一段"
+          gh workflow run watch.yml -R "$GITHUB_REPOSITORY"
