@@ -31,6 +31,14 @@ STATE_FILE = "state.json"
 
 CFG = {
     "top_n": 50,
+    "n_major": 4,           # 主流几个
+    "n_alt": 6,             # 山寨几个
+    "max_daily_loss": 0.40, # 当日亏损超过 40% 禁止开新单
+    # 主流：重趋势和相对强弱；山寨：重动量和量能
+    "w_major": {"trend": 0.28, "momentum": 0.12, "structure": 0.18,
+                "volume": 0.05, "rs": 0.20, "strend": 0.12, "smomo": 0.05},
+    "w_alt": {"trend": 0.15, "momentum": 0.20, "structure": 0.10,
+              "volume": 0.13, "rs": 0.15, "strend": 0.17, "smomo": 0.10},
     "max_pos": 10,          # 最多同时持仓
     "margin_pct": 0.05,     # 每单保证金 = 当前权益 × 5%
     "lev_stop_frac": 0.40,  # 止损打满 = 保证金的 40%
@@ -148,7 +156,7 @@ def current_positions(api):
 
 
 def scan(api, cfg):
-    picked, meta, dropped = U.universe(api, cfg["top_n"], cfg["allow"])
+    picked, meta, dropped = U.pick_pool(api, cfg["n_major"], cfg["n_alt"], cfg["allow"])
     if dropped:
         log(f"按类型过滤：{dropped}")
     rows = []
@@ -179,7 +187,12 @@ def scan(api, cfg):
     if cfg["mode"] == "multi" and rows:
         btc = api.candles("BTC-USDT-SWAP", BAR, 220)
         btc_ret30 = factors.compute(btc, cfg["atr_n"])["ret30"]
-        factors.composite(rows, btc_ret30)
+        majors = [r for r in rows if U.is_major(r["instId"])]
+        alts = [r for r in rows if not U.is_major(r["instId"])]
+        if majors:
+            factors.composite(majors, btc_ret30, cfg["w_major"])
+        if alts:
+            factors.composite(alts, btc_ret30, cfg["w_alt"])
         log(f"市场宽度 {factors.breadth(rows):.0%}（趋势向上的币占比）")
     return rows
 
@@ -277,10 +290,9 @@ def sync_exits(api, rows, pos, send):
                         (p.get("side") == "short" and row.get("strend", 0) > 0)
 
         new_sl = None
-        if gain_r >= CFG["breakeven_r"] and not short_against:
+        # 只在盈利 1R 后把止损移到开仓价；不因短期反向提前收紧
+        if gain_r >= CFG["breakeven_r"]:
             new_sl = entry
-        elif short_against and gain_r >= CFG["tighten_r"]:
-            new_sl = entry + cur * r_dist * CFG["tighten_r"]
 
         if new_sl is None:
             continue
@@ -323,7 +335,11 @@ def run_once(api, cfg, send, pretend=0.0):
     if pretend:
         st, dd = load_state(), 0.0
     else:
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         st = load_state()
+        if st.get("day") != today:
+            st["day"] = today
+            st["day_start"] = equity
         st["hwm"] = max(float(st.get("hwm", 0)), equity)
         save_state(st)
         dd = 1 - equity / st["hwm"] if st["hwm"] > 0 else 0.0
@@ -348,6 +364,11 @@ def run_once(api, cfg, send, pretend=0.0):
                 f"{' (双向持仓)' if HEDGE['on'] else ' (单向持仓)'}")
     except OkxError as e:
         log(f"读取账户配置失败: {e}")
+
+    day_loss = 1 - equity / float(st.get("day_start") or equity) if st.get("day_start") else 0.0
+    if day_loss >= cfg["max_daily_loss"]:
+        log(f"当日亏损 {day_loss:.1%} ≥ {cfg['max_daily_loss']:.0%} → 今天不开新单")
+        return
 
     rows = scan(api, cfg)
     log(f"扫描 {len(rows)} 个币")
