@@ -563,6 +563,7 @@ def main():
     ap.add_argument("--pool", action="store_true", help="打印当前币种池后退出")
     ap.add_argument("--fills", action="store_true", help="打印最近成交后退出")
     ap.add_argument("--orders", action="store_true", help="打印最近订单后退出")
+    ap.add_argument("--fix-tpsl", action="store_true", help="检查并补挂止盈止损")
     args = ap.parse_args()
 
     if args.mode:
@@ -589,6 +590,40 @@ def main():
             except OkxError as e:
                 log(f"  平仓失败 {iid}: {e}")
         log("完成")
+        return 0
+
+    if args.fix_tpsl:
+        cfgs = api.private("GET", "/api/v5/account/config")
+        HEDGE["on"] = bool(cfgs) and cfgs[0].get("posMode") == "long_short_mode"
+        meta = U.swap_meta(api)
+        pos = current_positions(api)
+        algos = pending_algos(api)
+        log(f"持仓 {len(pos)} 个，挂着的条件单覆盖 {len(algos)} 个")
+        for iid, p in pos.items():
+            has = len(algos.get(iid, []))
+            log(f"  {iid:20} 方向={p.get('side',''):5} 杠杆={p.get('lever',0):g}x "
+                f"均价={p.get('avg_px',0):.6g} 条件单={has}")
+            if has or iid not in meta:
+                continue
+            entry = p["avg_px"]
+            lev = p.get("lever") or 20
+            sl_pct = min(0.6 / lev, 0.10)
+            sl = entry * (1 - sl_pct) if p.get("side") == "long" else entry * (1 + sl_pct)
+            tp = entry * (1 + sl_pct * 3) if p.get("side") == "long" else entry * (1 - sl_pct * 3)
+            m = meta[iid]
+            sl = rnd_px(sl, m["tickSz"]); tp = rnd_px(tp, m["tickSz"])
+            algo = {"instId": iid, "tdMode": "cross",
+                    "side": "sell" if p.get("side") == "long" else "buy",
+                    "ordType": "conditional", "sz": fs(abs(p["pos"]) / m["ctVal"]),
+                    "tpTriggerPx": fs(tp), "tpOrdPx": "-1",
+                    "slTriggerPx": fs(sl), "slOrdPx": "-1", "reduceOnly": "true"}
+            if HEDGE["on"]:
+                algo["posSide"] = p.get("side")
+            try:
+                api.private("POST", "/api/v5/trade/order-algo", body=algo)
+                log(f"    → 已补挂 TP {fs(tp)} SL {fs(sl)}")
+            except OkxError as e:
+                log(f"    → 补挂失败: {e}")
         return 0
 
     if args.orders:
