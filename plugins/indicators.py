@@ -470,7 +470,10 @@ def side_array(F, cfg):
           & (nvalid >= min_votes))
     if cfg.get("adx_min"):
         ok &= np.isfinite(adx) & (adx > float(cfg["adx_min"]))
-    if cfg.get("htf4_align", True):
+    if cfg.get("htf_mode") == "either":
+        h1 = F["htf"].values
+        ok &= ((h1 > 0) | (h4 > 0) | ((h1 < 0) & (h4 < 0)))
+    elif cfg.get("htf4_align", True):
         ok &= (h4 != 0)
     side[ok & (sc >= thr) & (h4 > 0)] = 1
     side[ok & (sc <= -thr) & (h4 < 0)] = -1
@@ -519,7 +522,13 @@ def evaluate(F, cfg):
     if cfg.get("adx_min") and not (np.isfinite(ev["adx"]) and ev["adx"] > float(cfg["adx_min"])):
         ev["blocked"] = "ADX<25"
         return ev
-    if cfg.get("htf4_align", True):
+    if cfg.get("htf_mode") == "either":
+        h1, h4 = float(F["htf"].iloc[i]), float(F["htf4"].iloc[i])
+        if (side > 0 and not (h1 > 0 or h4 > 0)) or \
+                (side < 0 and not (h1 < 0 or h4 < 0)):
+            ev["blocked"] = "1H/4H都不符"
+            return ev
+    elif cfg.get("htf4_align", True):
         h4 = float(F["htf4"].iloc[i])
         if (side > 0 and h4 <= 0) or (side < 0 and h4 >= 0):
             ev["blocked"] = "4H方向不符"
