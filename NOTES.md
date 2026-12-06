@@ -95,3 +95,24 @@ already-open 仓位不动，靠止盈止损和 4H 方向反转出场。
 3. 进场先做市挂单（0.02%），10 秒不成交转市价
 4. 当日亏 10% 停手，回撤 30% 熔断
 5. 每 2 小时自动体检：看权益、胜率、跳过原因，有证据才改一个参数
+
+## 2026-12-07 00:46 手机端加了三个插件（只读，不影响交易）
+
+**背景**：手机连不上 OKX（www.okx.com 被污染，aws.okx.com 无解析），
+但 api.github.com 通（0.4s）。所以「交易类面板」只能走仓库里的 status.json。
+
+**装了两个现成的原生插件**
+- `dsh-go-files` 工作区：手机里直接翻文件、看 NOTES/日志
+- `dshgo-context-panel` 上下文：长会话的上下文用量和估算花费
+
+**自建了一个 `local-trade-desk`（交易看板）**
+- 位置：`~/.dsh/dsh-go/plugins/local-trade-desk/`，输入框上方状态条 + 面板
+- 数据：`api.github.com/repos/qiuqiu778/okx-trade/contents/status.json`（公开仓库，不用令牌）
+- 缓存 4 分钟：GitHub 匿名接口 60 次/小时，别刷爆
+- 显示：权益、浮盈亏、持仓表、近期胜率、大盘状态、被拦原因、最近成交
+- 停更超过 15 分钟直接标红（等于监控死掉的报警）
+- 只用 view 组件，不写任何交易状态；用 `kit/bin/check.mjs --load` 校验通过
+
+**没装的东西**：市面上 dsh 的交易插件（dsh-btc-dashboard、dsh-finance-desk、
+@zhangxij/dsh-positions、@dshtrading/crypto）全是 Cordis/Web 插件，没有 dshGo 清单，
+装到手机上不显示；而且它们都要连交易所，手机网络也拿不到数据。
