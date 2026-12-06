@@ -1358,6 +1358,10 @@ def main():
         print(f"中位数 {rows[len(rows)//2][0]:.2f}  最大 {rows[-1][0]:.2f} USDT")
         return 0
 
+    if CFG.get("entry_mode") == "ema_trend":
+        log(f"信号源 = EMA{CFG.get('ema_lev')}x 趋势（4H EMA48/144 交叉，持 "
+            f"{CFG.get('ema_hold_h')}h），每仓名义 = 权益 × "
+            f"{CFG.get('ema_notional_pct'):.2f}")
     log(f"启动 {('模拟盘' if api.demo else '实盘')} / "
         f"{'真实下单' if args.send else 'DRY-RUN'} / 前{CFG['top_n']}币 / "
         f"每单{CFG['margin_pct']:.0%}保证金 / 杠杆{CFG['lev_min']}-{CFG['lev_max']}自适应 / "
