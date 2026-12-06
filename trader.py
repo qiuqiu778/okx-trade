@@ -37,6 +37,10 @@ CFG = {
     "lev_min": 3,
     "lev_max": 100,
     "lev_boost": 0.30,      # 信号越强，杠杆最多加 30%
+    "lev_mode": "atr",      # atr=按波动率反推 | max=拉满到上限
+    "maxlev_sl_frac": 0.60, # max 模式下，止损设在强平距离的 60%
+    "tp_rr": 2.0,           # max 模式下止盈 = 止损 × 2
+    "max_gross_hi": 10.0,   # max 模式下的总敞口上限（权益倍数）
     "tp_atr": 4.0,
     "sl_atr": 2.0,
     "max_sl_pct": 0.20,
@@ -151,6 +155,10 @@ def scan(api, cfg):
                 continue
             if cfg["mode"] == "multi":
                 f = factors.compute(df, cfg["atr_n"])
+                try:
+                    f.update(factors.short_term(api.candles(iid, "1H", 200)))
+                except Exception:
+                    f.update({"strend": 0.0, "smomo": 0.0})
                 if f["price"] <= 0 or f["atr"] <= 0:
                     continue
                 rows.append({"instId": iid, **f, "meta": meta[iid]})
@@ -172,18 +180,25 @@ def scan(api, cfg):
 
 def plan_trade(row, equity, cfg):
     price, atr, meta = row["price"], row["atr"], row["meta"]
-    sl_dist = cfg["sl_atr"] * atr
-    tp_dist = cfg["tp_atr"] * atr
-    sl_pct = sl_dist / price
-    if sl_pct > cfg["max_sl_pct"]:
-        return None, f"止损 {sl_pct:.1%} 超过上限 {cfg['max_sl_pct']:.0%}"
+    inst_max = float(meta.get("maxLev") or cfg["lev_max"])
 
-    # 杠杆：波动率反推 + 信号强度加成，clamp 到 [3, 100]
-    base = cfg["lev_stop_frac"] / sl_pct
-    thr = cfg["min_score"][cfg["mode"]]
-    strength = min(1.0, abs(row["score"]) / (thr * 4))
-    lev = base * (1 + cfg["lev_boost"] * strength)
-    lev = int(round(max(cfg["lev_min"], min(cfg["lev_max"], lev))))
+    if cfg["lev_mode"] == "max":
+        # 拉满：杠杆取上限，止损按强平距离的固定比例摆，保证先止损后爆仓
+        lev = int(min(cfg["lev_max"], inst_max))
+        sl_pct = cfg["maxlev_sl_frac"] / lev
+        sl_dist = price * sl_pct
+        tp_dist = sl_dist * cfg["tp_rr"]
+    else:
+        sl_dist = cfg["sl_atr"] * atr
+        tp_dist = cfg["tp_atr"] * atr
+        sl_pct = sl_dist / price
+        if sl_pct > cfg["max_sl_pct"]:
+            return None, f"止损 {sl_pct:.1%} 超过上限 {cfg['max_sl_pct']:.0%}"
+        base = cfg["lev_stop_frac"] / sl_pct
+        thr = cfg["min_score"][cfg["mode"]]
+        strength = min(1.0, abs(row["score"]) / (thr * 4))
+        lev = base * (1 + cfg["lev_boost"] * strength)
+        lev = int(round(max(cfg["lev_min"], min(cfg["lev_max"], lev))))
 
     # 仓位：每次重新按当前权益算 5% 保证金
     margin = equity * cfg["margin_pct"]
@@ -306,7 +321,8 @@ def run_once(api, cfg, send, pretend=0.0):
         row = next((r for r in rows if r["instId"] == iid), None)
         if row:
             gross += abs(p["pos"]) * row["meta"]["ctVal"] * row["price"]
-    gross_cap = equity * cfg["max_gross"]
+    cap_mult = cfg["max_gross_hi"] if cfg["lev_mode"] == "max" else cfg["max_gross"]
+    gross_cap = equity * cap_mult
     log(f"已有名义敞口 {gross:,.2f} / 上限 {gross_cap:,.2f} U")
 
     slots = cfg["max_pos"] - len(pos)
@@ -347,12 +363,16 @@ def main():
     ap.add_argument("--loop", action="store_true")
     ap.add_argument("--mode", choices=["multi", "trend", "breakout", "meanrev"],
                     help="信号模式，默认用配置里的")
+    ap.add_argument("--lev-mode", choices=["atr", "max"],
+                    help="atr=按波动率 | max=拉满上限")
     ap.add_argument("--pretend-equity", type=float, default=0.0)
     ap.add_argument("--min-sizes", action="store_true")
     args = ap.parse_args()
 
     if args.mode:
         CFG["mode"] = args.mode
+    if args.lev_mode:
+        CFG["lev_mode"] = args.lev_mode
     if args.check:
         args.send = False
     if args.send and not args.demo and not args.confirm_live:
@@ -374,7 +394,8 @@ def main():
     log(f"启动 {('模拟盘' if api.demo else '实盘')} / "
         f"{'真实下单' if args.send else 'DRY-RUN'} / 前{CFG['top_n']}币 / "
         f"每单{CFG['margin_pct']:.0%}保证金 / 杠杆{CFG['lev_min']}-{CFG['lev_max']}自适应 / "
-        f"最多{CFG['max_pos']}仓 / 模式 {CFG['mode']} / ATR {CFG['tp_atr']:g}:{CFG['sl_atr']:g}")
+        f"最多{CFG['max_pos']}仓 / 模式 {CFG['mode']} / 杠杆{CFG['lev_mode']} / "
+        f"ATR {CFG['tp_atr']:g}:{CFG['sl_atr']:g}")
 
     while True:
         try:
