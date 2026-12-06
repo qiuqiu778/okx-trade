@@ -5,6 +5,34 @@
 import json
 
 
+# 大宗商品：保留（黄金、白银、铂、钯、原油、天然气、铜）
+COMMODITY = {
+    "XAU", "XAG", "XPT", "XPD",                      # 贵金属
+    "OIL", "USOIL", "UKOIL", "CL", "BRENT",          # 原油
+    "NG", "NATGAS", "GAS",                           # 天然气
+    "COPPER", "HG", "ALU", "ALUMINUM", "ZINC",       # 工业金属
+}
+
+# 股票 / ETF 代币：剔除
+STOCK = {
+    "MSTR", "NVDA", "AAPL", "TSLA", "MSFT", "AMZN", "GOOGL", "GOOG", "META",
+    "AMD", "INTC", "NFLX", "BABA", "TSM", "PLTR", "COIN", "HOOD", "SPY", "QQQ",
+    "SNDK", "SKHYNIX", "CRCL", "SOXS", "SOXL", "TQQQ", "SQQQ",
+    "IBIT", "BITO", "FBTC", "GBTC",                  # 加密 ETF 也是股票
+    "ANTHROPIC", "OPENAI", "SPACEX", "STRIPE",
+}
+
+
+def classify(inst_id):
+    """按代码前缀分类：crypto / commodity / stock"""
+    base = inst_id.split("-")[0].upper()
+    if base in COMMODITY:
+        return "commodity"
+    if base in STOCK:
+        return "stock"
+    return "crypto"
+
+
 def swap_meta(api):
     """instId -> 合约参数（ctVal 每张面值、lotSz 步长、minSz 最小张数、tickSz 报价精度）"""
     rows = api.public("/api/v5/public/instruments", {"instType": "SWAP"})
@@ -51,11 +79,17 @@ def rank_by_volume(api, meta):
     return rows
 
 
-def universe(api, n=50):
+def universe(api, n=50, allow=("crypto", "commodity")):
     meta = swap_meta(api)
     ranked = rank_by_volume(api, meta)
-    picked = ranked[:n]
-    return picked, meta
+    seen, dropped = [], {}
+    for r in ranked:
+        c = classify(r["instId"])
+        if c in allow:
+            seen.append(r)
+        else:
+            dropped[c] = dropped.get(c, 0) + 1
+    return seen[:n], meta, dropped
 
 
 if __name__ == "__main__":
