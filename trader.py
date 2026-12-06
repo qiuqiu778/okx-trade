@@ -122,6 +122,9 @@ def signal_of(score, cfg):
     return 0
 
 
+HEDGE = {"on": False}     # 双向持仓模式标记
+
+
 def current_positions(api):
     rows = api.private("GET", "/api/v5/account/positions", {"instType": "SWAP"})
     out = {}
@@ -131,7 +134,8 @@ def current_positions(api):
         except ValueError:
             continue
         if abs(pos) > 0:
-            out[d["instId"]] = {"pos": pos, "avg_px": float(d.get("avgPx") or 0)}
+            out[d["instId"]] = {"pos": pos, "avg_px": float(d.get("avgPx") or 0),
+                                "side": d.get("posSide", "net")}
     return out
 
 
@@ -223,6 +227,8 @@ def open_position(api, row, t, cfg):
             "slTriggerPx": f"{t['sl']:g}", "slOrdPx": "-1",
         }],
     }
+    if HEDGE["on"]:
+        body["posSide"] = "long" if t["sig"] > 0 else "short"
     api.private("POST", "/api/v5/trade/order", body=body)
 
 
@@ -251,7 +257,9 @@ def run_once(api, cfg, send, pretend=0.0):
     try:
         cfgs = api.private("GET", "/api/v5/account/config")
         if cfgs:
-            log(f"账户模式 posMode={cfgs[0].get('posMode')} acctLv={cfgs[0].get('acctLv')}")
+            HEDGE["on"] = cfgs[0].get("posMode") == "long_short_mode"
+            log(f"账户模式 posMode={cfgs[0].get('posMode')} acctLv={cfgs[0].get('acctLv')}"
+                f"{' (双向持仓)' if HEDGE['on'] else ' (单向持仓)'}")
     except OkxError as e:
         log(f"读取账户配置失败: {e}")
 
@@ -272,11 +280,14 @@ def run_once(api, cfg, send, pretend=0.0):
         if row is None:
             continue
         sig = signal_of(row["score"], cfg)
-        cur = 1 if p["pos"] > 0 else -1
+        if HEDGE["on"] and p.get("side") in ("long", "short"):
+            cur = 1 if p["side"] == "long" else -1
+        else:
+            cur = 1 if p["pos"] > 0 else -1
         if sig == -cur:   # 只在明确反向时平仓；信号转中性就持有，交给止盈止损
             log(f"  {iid:20} 信号反转 {sig:+d} → 平掉 {cur:+d}")
             if send:
-                api.close_position(iid)
+                api.close_position(iid, pos_side=p.get("side") if HEDGE["on"] else None)
                 pos.pop(iid, None)
 
     # 2) 开新仓：按信号强度排序填满名额
