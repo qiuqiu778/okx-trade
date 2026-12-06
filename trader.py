@@ -860,6 +860,21 @@ def run_once(api, cfg, send, pretend=0.0):
     pool_ids, _dropped = get_pool(api, cfg, st)
     rows = scan(api, cfg, pool_ids, held_ids=pos.keys())
     log(f"扫描 {len(rows)} 个币")
+
+    # 订单流：全市场持仓量变化 + 主力币的多空比 / 主动买卖
+    try:
+        import flow as F
+        cur_oi = F.oi_map(api)
+        chg = F.oi_change(st, cur_oi)
+        for r in rows:
+            r["oi_chg"] = chg.get(r["instId"])
+        st["oi"] = {"t": int(time.time()), "map": cur_oi}
+        st["flow"] = {"t": int(time.time()), "majors": F.market(api)}
+        save_state(st)
+        got = sum(1 for r in rows if r.get("oi_chg") is not None)
+        log(f"订单流：持仓量覆盖 {len(cur_oi)} 个合约，{got} 个能算出变化率")
+    except Exception as e:
+        log(f"  订单流取数失败: {type(e).__name__}: {e}")
     ranked = []
     for r in rows:
         sig, kind, parts, _ = conditions(r, cfg)
@@ -1072,6 +1087,8 @@ def run_once(api, cfg, send, pretend=0.0):
                 "atr": round(float(row["atr"]) / row["price"], 4) if row["price"] else None,
                 "adx": round(float(row.get("adx", 0.0)) or 0.0, 0),
                 "ret24": round(float(row.get("ret24") or 0.0), 4),
+                "oi1h": round(float(row["oi_chg"]), 4)
+                        if row.get("oi_chg") is not None else None,
                 "why": why})
         diag.sort(key=lambda x: (-x["hits"], -abs(x["score"])))
     except Exception as e:
