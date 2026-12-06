@@ -33,7 +33,9 @@ CFG = {
     "top_n": 50,
     "n_major": 4,           # 主流几个
     "n_alt": 6,             # 山寨几个
-    "max_daily_loss": 0.40, # 当日亏损超过 40% 禁止开新单
+    "max_daily_loss": 0.40,
+    "require_1h_confirm": True,  # 1H 动量必须和 4H 方向一致才开仓
+    "max_atr_pct": 0.08,         # ATR 超过 8% 不开（0.6% 止损必被扫） # 当日亏损超过 40% 禁止开新单
     # 主流：重趋势和相对强弱；山寨：重动量和量能
     "w_major": {"trend": 0.28, "momentum": 0.12, "structure": 0.18,
                 "volume": 0.05, "rs": 0.20, "strend": 0.12, "smomo": 0.05},
@@ -491,8 +493,18 @@ def run_once(api, cfg, send, pretend=0.0):
         if row["instId"] in pos:
             continue
         sig = signal_of(row["score"], cfg)
-        if sig != 0:
-            cands.append((abs(row["score"]), row, sig))
+        if sig == 0:
+            continue
+        # 1H 动量必须同向：4H 看结构，1H 看是不是正在动
+        if cfg["require_1h_confirm"] and sig * row.get("smomo", 0.0) <= 0:
+            log(f"  {row['instId']:20} 跳过：1H 动量 {row.get('smomo',0):+.2%} 与方向不一致")
+            continue
+        # 波动太大时 0.6% 止损必然被扫
+        atr_pct = row["atr"] / row["price"]
+        if atr_pct > cfg["max_atr_pct"]:
+            log(f"  {row['instId']:20} 跳过：ATR {atr_pct:.1%} 超过 {cfg['max_atr_pct']:.0%}")
+            continue
+        cands.append((abs(row["score"]), row, sig))
     cands.sort(key=lambda x: x[0], reverse=True)
 
     # 已有持仓的名义敞口
