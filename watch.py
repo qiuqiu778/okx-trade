@@ -148,21 +148,9 @@ def main():
                     try:
                         st = T.load_state()
                         rows = T.scan(api, cfg, st.get("pool") or [], held_ids=pos.keys())
+                        # 出场统一交给 run_once（它带最短持有时间 + 冷却），
+                        # 这里只做保本止损，避免两套出场逻辑打架
                         T.sync_exits(api, rows, pos, send=enabled)
-                        by = {r["instId"]: r for r in rows}
-                        for iid, p in list(pos.items()):
-                            row = by.get(iid)
-                            if not row:
-                                continue
-                            cur = 1 if p["pos"] > 0 else -1
-                            tsig, _k, _p, _ = T.conditions(row, cfg)
-                            if tsig == -cur:
-                                hb(f"  {iid} 4H 趋势转向 {tsig:+d} → 平仓")
-                                if not enabled:
-                                    continue
-                                api.close_position(
-                                    iid, pos_side=p.get("side") if T.HEDGE["on"] else None)
-                                pos.pop(iid, None)
                     except Exception as e:
                         hb(f"信号巡检异常 {type(e).__name__}: {e}")
 
