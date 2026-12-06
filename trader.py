@@ -743,6 +743,12 @@ def open_position(api, row, t, cfg):
             p_now = current_positions(api).get(iid)
             if not p_now or abs(p_now["pos"]) <= 0:
                 log(f"    {iid} 做市单没成交 → 放弃这一笔（只做 maker，不追市价）")
+                try:
+                    stx2 = load_state()
+                    stx2["maker_skip"] = int(stx2.get("maker_skip", 0)) + 1
+                    save_state(stx2)
+                except Exception:
+                    pass
                 return False
             log(f"    {iid} 只成交 {abs(p_now['pos'])} 张，按实际仓位挂止盈止损")
         else:
@@ -1040,10 +1046,44 @@ def run_once(api, cfg, send, pretend=0.0):
                 continue
         gross += t["notional"]
         slots -= 1
+    # 信号诊断：每个币算出来几个条件、卡在哪一环，写进 state 给外部看。
+    # 以前这些只打在 Actions 日志里，而日志要等这段监控跑完才出得来。
+    diag = []
+    try:
+        for row in rows:
+            sig, kind, parts, _ = conditions(row, cfg)
+            hits = len(parts)
+            if row["instId"] in pos:
+                why = "已持仓"
+            elif sig == 0:
+                why = f"条件不足 {hits}/{cfg['min_hits']}"
+            elif regime == "普涨" and sig < 0:
+                why = "普涨不做空"
+            elif regime == "普跌" and sig > 0:
+                why = "普跌不做多"
+            else:
+                why = "候选中"
+            diag.append({
+                "inst": row["instId"],
+                "score": round(float(row.get("score", 0.0)), 3),
+                "hits": hits, "need": cfg["min_hits"],
+                "dir": "多" if sig > 0 else ("空" if sig < 0 else "无"),
+                "kind": kind, "parts": parts,
+                "atr": round(float(row["atr"]) / row["price"], 4) if row["price"] else None,
+                "adx": round(float(row.get("adx", 0.0)) or 0.0, 0),
+                "ret24": round(float(row.get("ret24") or 0.0), 4),
+                "why": why})
+        diag.sort(key=lambda x: (-x["hits"], -abs(x["score"])))
+    except Exception as e:
+        log(f"  信号诊断生成失败: {type(e).__name__}")
+
+    st = load_state()          # 重新读：期间 open_position 可能写了 pos/maker_skip
     st["last_scan"] = {"t": int(time.time()), "coins": len(rows),
                        "regime": regime, "avg24": round(avg24, 4),
                        "cands": len(cands), "skips": skip_cnt,
-                       "slots": max(0, slots)}
+                       "slots": max(0, slots), "mode": cfg["mode"],
+                       "min_hits": cfg["min_hits"]}
+    st["scan_top"] = diag[:8]
     save_state(st)
     if not send:
         log("DRY-RUN：以上是计划，没有下单")
