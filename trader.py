@@ -63,6 +63,10 @@ CFG = {
     "tp_roi_max": 1.20,     # 止盈上限：赚 120%
     "min_hits": 3,          # 多信号组合：至少几个条件同时成立
     "liq_guard": 0.95,      # 止损价不得超过强平距离的 95%
+    # 实测 24 小时 100 笔成交里 maker 只占 4%：post_only 挂在买一卖一，
+    # 10 秒不成交就转市价，等于白等 10 秒还照付 taker 费。
+    # 开了这条就「要么挂成 maker，要么放弃这一笔」，不追价。
+    "maker_only": True,
     # 反转：回测（6 币 × 2.7 年 4H）显示逆势抄底/摸顶没有正边际，
     # 超买后做空 48H 平均亏 0.5%，所以反转开仓默认关闭，只留开关。
     "rev_entry": True,      # 允许逆势反转单（小仓位、小目标）
@@ -735,11 +739,18 @@ def open_position(api, row, t, cfg):
         log(f"    {iid} 做市挂单失败（转市价）: {type(e).__name__}")
 
     if not filled_by_maker:
-        body = {"instId": iid, "tdMode": "cross", "side": side,
-                "ordType": "market", "sz": fs(t["sz"])}
-        if pos_side:
-            body["posSide"] = pos_side
-        api.private("POST", "/api/v5/trade/order", body=body)
+        if cfg.get("maker_only"):
+            p_now = current_positions(api).get(iid)
+            if not p_now or abs(p_now["pos"]) <= 0:
+                log(f"    {iid} 做市单没成交 → 放弃这一笔（只做 maker，不追市价）")
+                return False
+            log(f"    {iid} 只成交 {abs(p_now['pos'])} 张，按实际仓位挂止盈止损")
+        else:
+            body = {"instId": iid, "tdMode": "cross", "side": side,
+                    "ordType": "market", "sz": fs(t["sz"])}
+            if pos_side:
+                body["posSide"] = pos_side
+            api.private("POST", "/api/v5/trade/order", body=body)
     else:
         log(f"    {iid} 做市成交（省手续费）")
 
@@ -767,9 +778,14 @@ def open_position(api, row, t, cfg):
         tp = min(tp, rnd_px(entry - pad, meta["tickSz"]))
 
     close_side = "sell" if t["sig"] > 0 else "buy"
+    # 用实际持仓张数挂止盈止损：市价和部分成交都可能和计划张数不一致
+    sz_actual = t["sz"]
+    p_act = current_positions(api).get(iid)
+    if p_act and abs(p_act["pos"]) > 0:
+        sz_actual = abs(p_act["pos"])
     try:
-        place_leg(api, iid, close_side, pos_side, t["sz"], tp, "tp")
-        place_leg(api, iid, close_side, pos_side, t["sz"], sl, "sl")
+        place_leg(api, iid, close_side, pos_side, sz_actual, tp, "tp")
+        place_leg(api, iid, close_side, pos_side, sz_actual, sl, "sl")
         log(f"    成交 {fs(entry)} → TP {fs(tp)} SL {fs(sl)}"
             f"（止损 {t.get('sl_roi', 0):.0%} 保证金 / 止盈 {t.get('tp_roi', 0):.0%}）")
         # 记住开仓时的止损距离和类型，供保本止损和反转出场用
