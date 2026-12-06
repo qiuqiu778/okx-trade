@@ -37,7 +37,7 @@ CFG = {
     "lev_min": 20,
     "lev_max": 100,
     "lev_boost": 0.30,      # 信号越强，杠杆最多加 30%
-    "lev_mode": "atr",      # atr=按波动率反推 | max=拉满到上限
+    "lev_mode": "max",      # atr=按波动率反推 | max=尽量用满（取币种上限）
     "maxlev_sl_frac": 0.60, # max 模式下，止损设在强平距离的 60%
     "tp_rr": 3.0,           # 止盈 = 止损 × 3（两种模式统一）
     "max_gross_hi": 10.0,   # max 模式下的总敞口上限（权益倍数）
