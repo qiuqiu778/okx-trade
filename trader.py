@@ -827,7 +827,8 @@ def open_position(api, row, t, cfg):
             "hits": int(row.get("hits") or 0),
             "parts": list(row.get("parts") or []),
             "score": round(float(row.get("score") or 0.0), 3),
-            "atr_pct": round(float(row["atr"]) / row["price"], 4) if row.get("price") else None,
+            "atr_pct": (round(float(row["atr"]) / row["price"], 4)
+                        if row.get("atr") and row.get("price") else None),
             "oi1h": round(float(row["oi_chg"]), 4) if row.get("oi_chg") is not None else None,
             "maker": bool(filled_by_maker),
             "flow": flow_snap}
