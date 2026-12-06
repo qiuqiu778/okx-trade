@@ -142,7 +142,8 @@ def plan_trade(row, equity, cfg):
     ct = notional / (price * meta["ctVal"])
     sz = rnd_down(ct, meta["lotSz"])
     if sz < meta["minSz"]:
-        return None, f"张数 {sz:g} < 最小 {meta['minSz']:g}"
+        need = meta["minSz"] * meta["ctVal"] * price
+        return None, f"名义 {sz*meta['ctVal']*price:.2f} < 最小 {need:.2f} USDT"
     sig = signal_of(row["bias"], cfg)
     tp = rnd_px(price + sig * tp_dist, meta["tickSz"])
     sl = rnd_px(price - sig * sl_dist, meta["tickSz"])
@@ -228,6 +229,7 @@ def run_once(api, cfg, send, pretend=0.0):
             break
         t, why = plan_trade(row, equity, cfg)
         if t is None:
+            log(f"  {row['instId']:20} 跳过：{why}")
             continue
         log(f"  {row['instId']:20} {row['price']:>12,.4f} bias {row['bias']:+6.2%} "
             f"→ {'多' if sig>0 else '空'} {t['sz']:g} 张 "
