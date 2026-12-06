@@ -35,8 +35,11 @@ P = dict(
     lev_min=30, lev_max=75,
     risk_pct=0.006,     # 每笔最多亏权益的 0.6%
     max_gap_min=8.0,    # 信号 bar 收盘超过 8 分钟就不追（半根 bar 的容忍）
-    hours=(0, 24),      # 全时段可开（用户 2026-12-07 要求）。历史上 12-22 的边际更好，
-                        # 改回 (12, 22) 只需改这一个值（NOTES 里有对比数据）
+    hours=(0, 24),      # 全时段可开（用户 2026-12-07 要求）
+    # 小时黑名单：这几个 UTC 整点的历史边际显著为负，用户 2026-12-07 选择「只砍最差的 4 个」
+    # 22:00 -31.7bp(t=-2.95)、01:00 -20.7、23:00 -17.1、13:00 -16.0（6 币 2 年，扣 9bp）
+    # 想恢复全时段：把 hours_skip 设成 () 即可
+    hours_skip=(22, 23, 1, 13),
     max_trades_day=6,   # 每天最多开 6 笔，控制手续费总支出
 )
 
@@ -166,8 +169,11 @@ def evaluate(f, cfg=None):
         if (side > 0 and h4 <= 0) or (side < 0 and h4 >= 0):
             ev["blocked"] = "4H方向不符"
             return ev
+    hr = f.index[i].hour
+    if cfg.get("hours_skip") and hr in cfg["hours_skip"]:
+        ev["blocked"] = "跳过时段"
+        return ev
     if cfg.get("hours"):
-        hr = f.index[i].hour
         if not (cfg["hours"][0] <= hr < cfg["hours"][1]):
             ev["blocked"] = "时段外"
             return ev
