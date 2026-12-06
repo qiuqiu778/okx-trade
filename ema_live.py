@@ -20,7 +20,7 @@ import numpy as np
 import trader as T
 
 
-def _plan(row, equity, cfg):
+def _plan(row, equity, cfg, sig):
     """算这一笔的仓位和止盈止损。返回 t 字典或 (None, 原因)。"""
     meta = row["meta"]
     price = float(row["price"])
@@ -41,7 +41,8 @@ def _plan(row, equity, cfg):
     return {"sz": q, "lev": lev, "notional": notional, "margin": notional / lev,
             "sl_dist": price * sl_pct, "tp_dist": price * tp_pct,
             "sl_roi": sl_pct * lev, "tp_roi": tp_pct * lev,
-            "kind": "ema", "price": price}, ""
+            # sig 是 open_position 判定多空的唯一依据，漏了会直接 KeyError
+            "sig": int(sig), "kind": "ema", "price": price}, ""
 
 
 def trade(api, rows, cfg, send, log=None):
@@ -110,7 +111,7 @@ def trade(api, rows, cfg, send, log=None):
         if slots <= 0:
             break
         iid = r["instId"]
-        t, why = _plan(r, equity, cfg)
+        t, why = _plan(r, equity, cfg, cross)
         if t is None:
             log(f"  {iid:20} 跳过：{why}")
             continue
@@ -124,6 +125,17 @@ def trade(api, rows, cfg, send, log=None):
             ok = T.open_position(api, r, t, cfg)
         except Exception as e:
             log(f"    下单异常: {type(e).__name__}: {e}")
+            # 兜底：异常可能发生在「已成交、但止盈止损还没挂上」之间。
+            # 这种情况绝对不能留着裸仓，发现就立刻平掉。
+            try:
+                p_now = T.current_positions(api).get(iid)
+                if p_now:
+                    log(f"    {iid} 有仓位但保护没挂上 → 立即平仓")
+                    ps = p_now.get("side") if p_now.get("side") in ("long", "short") else None
+                    api.close_position(iid, pos_side=ps if T.HEDGE["on"] else None)
+                    T.mark_closed(iid)
+            except Exception as e2:
+                log(f"    兜底平仓也失败: {type(e2).__name__}: {e2}")
             continue
         if ok:
             st = T.load_state()
