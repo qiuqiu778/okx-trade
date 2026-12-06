@@ -275,7 +275,10 @@ def simulate(P, actions, cost_pct):
             c = 0.5 * rate * abs(a[3] * E)
             cost_total += c
             E2 = E - c
-            cash = E2
+            # 只扣手续费，不能把 cash 重置成总权益：
+            # 原有仓位的 q/p0 没动，cash 再记一次总权益 = 把它们的浮盈重复计算，
+            # 每开一次仓权益就乘一次（实测 582 次开仓把 +23% 放大成 +294%）。
+            cash = cash - c
             q[s] = (a[3] * E2) / px[s] if px[s] > 0 else 0.0
             p0[s] = px[s]
             traded += abs(a[3] * E2)
