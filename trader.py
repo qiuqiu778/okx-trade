@@ -1,13 +1,15 @@
-"""多币种执行器：扫成交额前 50 的 USDT 永续，按 4H 双均线开单，ATR 止盈止损。
+"""多币种执行器 v2 —— 按硬性要求实现：
 
-仓位模型（用户设定）：
-  每单保证金 = 权益 × 5%，杠杆 5 倍 → 名义价值 = 权益 × 25%
-  最多同时持有 5 个仓位 → 满仓名义 125%，保证金占用 25%
+  1. 每次开单重新计算余额，仓位 = 当前权益 × 5%（全仓 cross）
+  2. 每单必须挂止盈 + 止损（attachAlgoOrds，交易所侧执行）
+  3. 出场条件：到达止盈，或信号反转（bot 每次运行检查）
+  4. 多种信号模式：trend / breakout / meanrev
+  5. 最多 10 个仓位
+  6. 杠杆按波动率+信号强度动态算，夹在 3-100 倍
 
-安全：
-  * 默认 dry-run，--send 才下单；实盘还要 --confirm-live
-  * 2×ATR 止损超过价格的 max_sl_pct 时跳过（5 倍杠杆下波动太大受不了）
-  * STOP_TRADING 文件、回撤熔断同单币种版本
+杠杆公式：lev = (0.40 / (2ATR/price)) × 信号强度加成，再 clamp(3, 100)
+  含义：止损打满时亏掉保证金的约 40%，永远先止损、后爆仓。
+  100 倍是上限，只有当 ATR < 0.4% 这种极端低波动才会触发。
 """
 import argparse
 import json
@@ -28,20 +30,21 @@ STATE_FILE = "state.json"
 
 CFG = {
     "top_n": 50,
-    "margin_pct": 0.05,     # 每单保证金占权益比例
-
-    "max_pos": 5,           # 同时持仓上限
-    "fast": 48,
-    "slow": 144,
-    "band": 0.0,
-    "min_bias": 0.005,      # |bias| 小于 0.5% 视为噪音，不参与开仓
+    "max_pos": 10,          # 最多同时持仓
+    "margin_pct": 0.05,     # 每单保证金 = 当前权益 × 5%
+    "lev_stop_frac": 0.40,  # 止损打满 = 保证金的 40%
+    "lev_min": 3,
+    "lev_max": 100,
+    "lev_boost": 0.30,      # 信号越强，杠杆最多加 30%
+    "tp_atr": 4.0,
+    "sl_atr": 2.0,
+    "max_sl_pct": 0.20,
+    "mode": "trend",        # trend | breakout | meanrev
+    "fast": 48, "slow": 144,
+    "brk_n": 55,
+    "bb_n": 48,
     "atr_n": 14,
-    "tp_atr": 4.0,          # 止盈 = 4 × ATR
-    "sl_atr": 2.0,          # 止损 = 2 × ATR
-    "max_sl_pct": 0.20,     # 2ATR 超过 20% 直接放弃
-    "lev_stop_frac": 0.40,  # 止损打满时亏损 = 保证金的 40%
-    "lev_min": 2,
-    "lev_max": 10,
+    "min_score": {"trend": 0.005, "breakout": 0.5, "meanrev": 1.0},
     "max_dd": 0.35,
 }
 
@@ -58,18 +61,6 @@ def rnd_px(x, tick):
     return float(round(x / tick) * tick)
 
 
-def indicators(df, cfg):
-    c = df["close"]
-    ef = c.ewm(span=cfg["fast"], adjust=False).mean()
-    es = c.ewm(span=cfg["slow"], adjust=False).mean()
-    bias = float(ef.iloc[-1] / es.iloc[-1] - 1.0)
-    tr = pd.concat([df["high"] - df["low"],
-                    (df["high"] - c.shift()).abs(),
-                    (df["low"] - c.shift()).abs()], axis=1).max(axis=1)
-    atr = float(tr.rolling(cfg["atr_n"]).mean().iloc[-1])
-    return bias, atr, float(c.iloc[-1]), df.index[-1]
-
-
 def load_state():
     try:
         return json.load(open(STATE_FILE))
@@ -81,6 +72,52 @@ def save_state(st):
     tmp = STATE_FILE + ".tmp"
     json.dump(st, open(tmp, "w"))
     os.replace(tmp, STATE_FILE)
+
+
+def compute(df, cfg):
+    """返回 (score, atr, price, last_bar)。
+
+    score 是统一的方向分：正=做多，负=做空，绝对值用于排序。
+    三种模式的分数量纲不同，所以门槛用 min_score 分模式设定。
+    """
+    c, h, l = df["close"], df["high"], df["low"]
+    tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()],
+                   axis=1).max(axis=1)
+    atr = float(tr.rolling(cfg["atr_n"]).mean().iloc[-1])
+    price = float(c.iloc[-1])
+    mode = cfg["mode"]
+
+    if mode == "trend":
+        ef = c.ewm(span=cfg["fast"], adjust=False).mean()
+        es = c.ewm(span=cfg["slow"], adjust=False).mean()
+        score = float(ef.iloc[-1] / es.iloc[-1] - 1.0)
+    elif mode == "breakout":
+        n = cfg["brk_n"]
+        hh = float(h.rolling(n).max().shift(1).iloc[-1])
+        ll = float(l.rolling(n).min().shift(1).iloc[-1])
+        if price > hh:
+            score = (price - hh) / atr
+        elif price < ll:
+            score = (price - ll) / atr
+        else:
+            score = 0.0
+    elif mode == "meanrev":
+        n = cfg["bb_n"]
+        mid = float(c.rolling(n).mean().iloc[-1])
+        sd = float(c.rolling(n).std().iloc[-1])
+        score = -(price - mid) / (2 * sd) if sd > 0 else 0.0
+    else:
+        raise ValueError(f"未知模式 {mode}")
+    return score, atr, price, df.index[-1]
+
+
+def signal_of(score, cfg):
+    thr = cfg["min_score"][cfg["mode"]]
+    if score > thr:
+        return 1
+    if score < -thr:
+        return -1
+    return 0
 
 
 def current_positions(api):
@@ -102,41 +139,36 @@ def scan(api, cfg):
     for r in picked:
         iid = r["instId"]
         try:
-            df = api.candles(iid, BAR, 200)
-            if len(df) < cfg["slow"] + 5:
+            df = api.candles(iid, BAR, 220)
+            need = max(cfg["slow"], cfg["brk_n"], cfg["bb_n"]) + 5
+            if len(df) < need:
                 continue
-            bias, atr, price, last_t = indicators(df, cfg)
-            rows.append({"instId": iid, "price": price, "bias": bias, "atr": atr,
-                         "bar": last_t, "quote_vol": r["quote_vol"],
-                         "meta": meta[iid]})
+            score, atr, price, last_t = compute(df, cfg)
+            if price <= 0 or atr <= 0:
+                continue
+            rows.append({"instId": iid, "price": price, "score": score, "atr": atr,
+                         "bar": last_t, "meta": meta[iid]})
         except Exception as e:
             log(f"  {iid} 取数失败: {type(e).__name__}")
     return rows
 
 
-def signal_of(bias, cfg):
-    """开仓方向。|bias| 太小时返回 0，避免在噪音里反复进出。"""
-    if bias > cfg["min_bias"]:
-        return 1
-    if bias < -cfg["min_bias"]:
-        return -1
-    return 0
-
-
 def plan_trade(row, equity, cfg):
-    """算下单参数。返回 dict 或 None（不开仓原因）。"""
     price, atr, meta = row["price"], row["atr"], row["meta"]
-    if atr <= 0 or price <= 0:
-        return None, "ATR 异常"
     sl_dist = cfg["sl_atr"] * atr
     tp_dist = cfg["tp_atr"] * atr
-    if sl_dist / price > cfg["max_sl_pct"]:
-        return None, f"止损 {sl_dist/price:.1%} 超过上限"
-    # 杠杆按波动率反推：止损打满时亏损 = 保证金的 lev_stop_frac
     sl_pct = sl_dist / price
-    lev = cfg["lev_stop_frac"] / sl_pct
-    lev = max(cfg["lev_min"], min(cfg["lev_max"], lev))
-    lev = int(round(lev))
+    if sl_pct > cfg["max_sl_pct"]:
+        return None, f"止损 {sl_pct:.1%} 超过上限 {cfg['max_sl_pct']:.0%}"
+
+    # 杠杆：波动率反推 + 信号强度加成，clamp 到 [3, 100]
+    base = cfg["lev_stop_frac"] / sl_pct
+    thr = cfg["min_score"][cfg["mode"]]
+    strength = min(1.0, abs(row["score"]) / (thr * 4))
+    lev = base * (1 + cfg["lev_boost"] * strength)
+    lev = int(round(max(cfg["lev_min"], min(cfg["lev_max"], lev))))
+
+    # 仓位：每次重新按当前权益算 5%
     margin = equity * cfg["margin_pct"]
     notional = margin * lev
     ct = notional / (price * meta["ctVal"])
@@ -144,7 +176,8 @@ def plan_trade(row, equity, cfg):
     if sz < meta["minSz"]:
         need = meta["minSz"] * meta["ctVal"] * price
         return None, f"名义 {sz*meta['ctVal']*price:.2f} < 最小 {need:.2f} USDT"
-    sig = signal_of(row["bias"], cfg)
+
+    sig = signal_of(row["score"], cfg)
     tp = rnd_px(price + sig * tp_dist, meta["tickSz"])
     sl = rnd_px(price - sig * sl_dist, meta["tickSz"])
     return {"sz": sz, "sig": sig, "tp": tp, "sl": sl, "lev": lev,
@@ -159,6 +192,7 @@ def open_position(api, row, t, cfg):
     except OkxError as e:
         log(f"  {iid} 设置杠杆失败: {e}")
     side = "buy" if t["sig"] > 0 else "sell"
+    # 每单必带止盈止损
     body = {
         "instId": iid, "tdMode": "cross", "side": side,
         "ordType": "market", "sz": f"{t['sz']:g}",
@@ -172,9 +206,7 @@ def open_position(api, row, t, cfg):
 
 def run_once(api, cfg, send, pretend=0.0):
     equity = api.balance_usdt() if not pretend else pretend
-    pos = current_positions(api)
     if pretend:
-        # 试算用虚拟权益，绝不能污染真实的风控高水位
         st, dd = load_state(), 0.0
     else:
         st = load_state()
@@ -182,51 +214,52 @@ def run_once(api, cfg, send, pretend=0.0):
         save_state(st)
         dd = 1 - equity / st["hwm"] if st["hwm"] > 0 else 0.0
 
-    log(f"权益 {equity:,.2f} USDT  回撤 {dd:.1%}  当前持仓 {len(pos)} 个")
+    pos = current_positions(api)
+    log(f"权益 {equity:,.2f} USDT  回撤 {dd:.1%}  持仓 {len(pos)}/{cfg['max_pos']}  "
+        f"模式 {cfg['mode']}")
     if dd > cfg["max_dd"]:
         open(STOP_FILE, "w").write(f"回撤 {dd:.1%} 熔断\n")
         log(f"熔断：回撤超过 {cfg['max_dd']:.0%}")
         return
 
-    rows = scan(api, cfg)
-    log(f"扫描 {len(rows)} 个币")
-    if rows:
-        top = sorted(rows, key=lambda r: abs(r["bias"]), reverse=True)[:8]
-        log("信号强度前 8：")
-        for r in top:
-            sig = signal_of(r["bias"], cfg)
-            a = r["atr"] / r["price"] if r["price"] else 0
-            log(f"  {r['instId']:20} {r['price']:>13,.4f} bias {r['bias']:+7.2%} "
-                f"ATR {a:5.2%} {'→ 多' if sig>0 else ('→ 空' if sig<0 else '→ 观望')}")
     if equity <= 0:
         log("权益为 0，无法开仓（先入金）")
+        return
 
-    # 1) 管理已有仓位：信号反转就平
+    rows = scan(api, cfg)
+    log(f"扫描 {len(rows)} 个币")
+    top = sorted(rows, key=lambda r: abs(r["score"]), reverse=True)[:6]
+    log("信号强度前 6：")
+    for r in top:
+        sig = signal_of(r["score"], cfg)
+        log(f"  {r['instId']:20} {r['price']:>13,.4f} score {r['score']:+7.2%} "
+            f"ATR {r['atr']/r['price']:5.2%} {'→ 多' if sig>0 else ('→ 空' if sig<0 else '→ 观望')}")
+
+    # 1) 已有仓位：信号反转就平
     for iid, p in list(pos.items()):
         row = next((r for r in rows if r["instId"] == iid), None)
         if row is None:
             continue
-        sig = signal_of(row["bias"], cfg)
+        sig = signal_of(row["score"], cfg)
         cur = 1 if p["pos"] > 0 else -1
-        if sig != cur:
-            log(f"  {iid:20} 信号转 {sig:+d} → 平掉当前 {cur:+d}")
+        if sig == -cur:   # 只在明确反向时平仓；信号转中性就持有，交给止盈止损
+            log(f"  {iid:20} 信号反转 {sig:+d} → 平掉 {cur:+d}")
             if send:
                 api.close_position(iid)
                 pos.pop(iid, None)
 
-    # 2) 开新仓：按 |bias| 从大到小，填满 max_pos
+    # 2) 开新仓：按信号强度排序填满名额
     cands = []
     for row in rows:
         if row["instId"] in pos:
             continue
-        sig = signal_of(row["bias"], cfg)
-        if sig == 0:
-            continue
-        cands.append((abs(row["bias"]), row, sig))
+        sig = signal_of(row["score"], cfg)
+        if sig != 0:
+            cands.append((abs(row["score"]), row, sig))
     cands.sort(key=lambda x: x[0], reverse=True)
 
     slots = cfg["max_pos"] - len(pos)
-    log(f"信号候选 {len(cands)} 个，可用仓位 {max(0, slots)} 个")
+    log(f"候选 {len(cands)} 个，可用名额 {max(0, slots)} 个")
 
     for _, row, sig in cands:
         if slots <= 0:
@@ -235,17 +268,16 @@ def run_once(api, cfg, send, pretend=0.0):
         if t is None:
             log(f"  {row['instId']:20} 跳过：{why}")
             continue
-        log(f"  {row['instId']:20} {row['price']:>12,.4f} bias {row['bias']:+6.2%} "
-            f"→ {'多' if sig>0 else '空'} {t['sz']:g} 张 "
-            f"{t['lev']}x 名义 {t['notional']:,.2f} 保证金 {t['margin']:,.2f} "
-            f"TP {t['tp']:,.6g} SL {t['sl']:,.6g}")
+        log(f"  {row['instId']:20} {row['price']:>13,.4f} {'多' if sig>0 else '空'} "
+            f"{t['sz']:g} 张 {t['lev']}x 名义 {t['notional']:,.2f} "
+            f"保证金 {t['margin']:,.2f} TP {t['tp']:,.6g} SL {t['sl']:,.6g}")
         if send:
             try:
                 open_position(api, row, t, cfg)
             except OkxError as e:
                 log(f"    下单失败: {e}")
                 continue
-        slots -= 1   # dry-run 也要扣名额，否则会把所有候选都列出来
+        slots -= 1
     if not send:
         log("DRY-RUN：以上是计划，没有下单")
 
@@ -257,12 +289,14 @@ def main():
     ap.add_argument("--confirm-live", action="store_true", help="实盘二次确认")
     ap.add_argument("--demo", action="store_true", help="模拟盘")
     ap.add_argument("--loop", action="store_true")
-    ap.add_argument("--min-sizes", action="store_true",
-                    help="打印各币种最小下单额后退出")
-    ap.add_argument("--pretend-equity", type=float, default=0.0,
-                    help="dry-run 用虚拟权益试算，不影响真实账户")
+    ap.add_argument("--mode", choices=["trend", "breakout", "meanrev"],
+                    help="信号模式，默认用配置里的")
+    ap.add_argument("--pretend-equity", type=float, default=0.0)
+    ap.add_argument("--min-sizes", action="store_true")
     args = ap.parse_args()
 
+    if args.mode:
+        CFG["mode"] = args.mode
     if args.check:
         args.send = False
     if args.send and not args.demo and not args.confirm_live:
@@ -270,24 +304,21 @@ def main():
         return 2
 
     api = Okx(demo=args.demo)
+
     if args.min_sizes:
         picked, meta = U.universe(api, CFG["top_n"])
-        print(f"{'instId':22}{'price':>13}{'ctVal':>12}{'minSz':>8}{'minNotional':>13}")
-        rows = []
-        for r in picked:
-            m = meta[r["instId"]]
-            mn = m["minSz"] * m["ctVal"] * r["price"]
-            rows.append((mn, r["instId"], r["price"], m["ctVal"], m["minSz"]))
-        rows.sort()
-        for mn, iid, px, ct, msz in rows[:15]:
-            print(f"{iid:22}{px:>13,.4f}{ct:>12,.6g}{msz:>8,.4g}{mn:>13,.2f} USDT")
-        print(f"... 最小下单额中位数 {sorted(x[0] for x in rows)[len(rows)//2]:.2f} USDT")
-        print(f"    最大值 {rows[-1][0]:.2f} USDT")
+        rows = sorted(
+            (meta[r["instId"]]["minSz"] * meta[r["instId"]]["ctVal"] * r["price"],
+             r["instId"]) for r in picked)
+        for mn, iid in rows[:12]:
+            print(f"{iid:22}{mn:>10,.2f} USDT")
+        print(f"中位数 {rows[len(rows)//2][0]:.2f}  最大 {rows[-1][0]:.2f} USDT")
         return 0
+
     log(f"启动 {('模拟盘' if api.demo else '实盘')} / "
         f"{'真实下单' if args.send else 'DRY-RUN'} / 前{CFG['top_n']}币 / "
-        f"每单{CFG['margin_pct']:.0%}保证金 / 杠杆{CFG['lev_min']}-{CFG['lev_max']}倍自适应 / "
-        f"最多{CFG['max_pos']}仓 / ATR {CFG['tp_atr']:g}:{CFG['sl_atr']:g}")
+        f"每单{CFG['margin_pct']:.0%}保证金 / 杠杆{CFG['lev_min']}-{CFG['lev_max']}自适应 / "
+        f"最多{CFG['max_pos']}仓 / 模式 {CFG['mode']} / ATR {CFG['tp_atr']:g}:{CFG['sl_atr']:g}")
 
     while True:
         try:
