@@ -11,7 +11,7 @@ concurrency:
 
 permissions:
   actions: write     # 接力时要用它触发下一次 watch
-  contents: read
+  contents: write    # 推送 status.json，运行中也能看到最新状态
 
 jobs:
   watch:
@@ -56,6 +56,7 @@ jobs:
           OKX_PASSPHRASE: ${{ secrets.OKX_PASSPHRASE }}
           OKX_DEMO: "0"
           TRADE_ENABLED: ${{ vars.TRADE_ENABLED }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: python watch.py --max-minutes 330
 
       - name: 保存风控状态
