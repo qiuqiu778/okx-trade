@@ -25,6 +25,7 @@ import numpy as np
 import pandas as pd
 
 import factors
+import plugins as P
 import universe as U
 from okx import Okx, OkxError
 import shadow as SH
@@ -125,6 +126,16 @@ CFG = {
     "allow": ("crypto", "commodity"),   # 保留加密 + 大宗商品，剔除股票代币
     "max_gross": 18.0,      # 总名义上限 = 权益 × 18
     "max_dd": 0.30,              # 回撤 30% 熔断
+    # ===== 插件（见 plugins/ 目录，默认参数在 plugins.DEFAULT_CFG）=====
+    # 四类能力：fast=更快处理 / think=更好决策 / radar=信号监控 / analysis=分析
+    # 关掉任何一个，调用方都会退回不依赖插件的原路径，不会导致不能交易。
+    "plugins": {
+        "enabled": ["fast", "think", "radar", "analysis"],
+        "fast": {"workers": 8, "skip_legacy_scan": True},
+        "think": {"max_same_side": 4, "chop_need": 7,
+                  "edge_min_n": 12, "edge_halt_r": -0.20},
+        "radar": {"near_miss": True, "followup_bars": [16, 96]},
+    },
 }
 
 
@@ -862,6 +873,16 @@ def open_position(api, row, t, cfg):
     return True
 
 
+def _m15_fast_path(cfg):
+    """m15 模式 + fast 插件打开时，走「不做老的 4H 全池扫描」的快速路径。"""
+    if cfg.get("entry_mode") != "m15":
+        return False
+    pc = cfg.get("plugins") or {}
+    if "fast" not in (pc.get("enabled") or []):
+        return False
+    return bool((pc.get("fast") or {}).get("skip_legacy_scan", True))
+
+
 def run_once(api, cfg, send, pretend=0.0):
     equity = api.balance_usdt() if not pretend else pretend
     if pretend:
@@ -906,6 +927,30 @@ def run_once(api, cfg, send, pretend=0.0):
     day_loss = 1 - equity / float(st.get("day_start") or equity) if st.get("day_start") else 0.0
     if day_loss >= cfg["max_daily_loss"]:
         log(f"当日亏损 {day_loss:.1%} ≥ {cfg['max_daily_loss']:.0%} → 今天不开新单")
+        return
+
+    # 插件总线：进程内只加载一次，之后是幂等的
+    P.load(cfg, api, log)
+    P.attach_state(st)
+    P.emit("tick", pos=pos, equity=equity, rounds=0, ok=True)
+
+    # ===== m15 + fast 插件：跳过老的 4H 全池扫描 =====
+    # 老路径对 30 个币各拉 1H+4H 两根 K 线只为算「大盘状态」和日志，
+    # 而现在 m15 自己会并行抓 15m/1H/4H，大盘状态用 1 次 tickers 就能算。
+    # 省掉 ~60 次请求 / 15 秒，信号一到就能立即进（不再等慢扫描跑完）。
+    if _m15_fast_path(cfg):
+        import m15_live
+        res = m15_live.trade(api, cfg, send, log=log)
+        b = res.get("breadth") or {}
+        st2 = load_state()
+        st2["last_scan"] = {"t": int(time.time()), "coins": int(b.get("n") or 0),
+                            "regime": b.get("regime") or "中性",
+                            "avg24": round(float(b.get("avg24") or 0.0), 4),
+                            "cands": int(res.get("opened") or 0), "skips": {},
+                            "slots": int(res.get("slots") or 0), "mode": "m15",
+                            "min_hits": int(res.get("need") or 6),
+                            "halt_entries": False, "fast": True}
+        save_state(st2)
         return
 
     pool_ids, _dropped = get_pool(api, cfg, st)
@@ -1253,6 +1298,7 @@ def main():
     ap.add_argument("--fees", action="store_true", help="统计最近 3 天手续费")
     ap.add_argument("--close-shorts", action="store_true", help="平掉所有空单后退出")
     ap.add_argument("--flow", action="store_true", help="探测订单流数据源（OI/多空比/主动买卖）")
+    ap.add_argument("--plugins", action="store_true", help="列出已启用的插件和各自参数")
     args = ap.parse_args()
 
     if args.mode:
@@ -1266,6 +1312,16 @@ def main():
         return 2
 
     api = Okx(demo=args.demo)
+    b = P.load(CFG, api, log)
+
+    if args.plugins:
+        import json as _json
+        log(f"已启用插件 {len(b.plugins)} 个：")
+        for pl in b.plugins:
+            log(f"  {pl.name:<9} v{pl.version:<4} order {pl.order:<3} {pl.desc}")
+            log(f"    参数 {_json.dumps(pl.cfg, ensure_ascii=False)}")
+        log(f"总线配置 {_json.dumps({k: b.cfg[k] for k in ('enabled',)}, ensure_ascii=False)}")
+        return 0
 
     if args.close_all:
         cfgs = api.private("GET", "/api/v5/account/config")
@@ -1430,9 +1486,14 @@ def main():
                 log(f"    {line}")
             return 1
         if not args.loop:
+            P.emit("exit", reason="done")
             return 0
         now = time.time()
-        nxt = (now // BAR_SEC + 1) * BAR_SEC
+        if CFG.get("entry_mode") == "m15":
+            step = 900.0                       # 15m 模式必须对齐 15 分钟
+        else:
+            step = BAR_SEC
+        nxt = (now // step + 1) * step
         time.sleep(max(5, nxt - now + 8))
 
 
