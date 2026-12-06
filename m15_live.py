@@ -521,8 +521,11 @@ def trade(api, cfg, send, log=None, now=None):
             # 只做 maker：post_only 挂 8 秒，不成交就放弃这一笔，绝不追市价。
             # 来回成本从 9bp（maker 开 + 市价平）降到 4.5bp（maker 开 + maker 止盈），
             # 在当前期望只有几个 bp 的情况下，这半笔成本就是盈亏的分界。
+            # 只做 maker + 追单：每次挂 4 秒，不成交就刷新盘口再挂，最多 3 次。
+            # 全程 post_only，成本 0.02%；追不到才放弃（绝不转市价）。
             ok = T.open_position(api, row, t, {**cfg, "maker_only": True,
-                                               "maker_wait_sec": 8})
+                                               "maker_chase": 3,
+                                               "maker_wait_sec": 4})
         except Exception as e:
             _log(log, f"    下单异常 {type(e).__name__}: {e}")
             try:
