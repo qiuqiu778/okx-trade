@@ -81,8 +81,8 @@ CFG = {
     # ===== 15m 多指标共振（用户 2026-12-07 四条红线：15m / 多指标 / 30-75x / 必有止盈止损）=====
     # 参数含义和回测见 m15_sig.py、m15_final.py、m15_opt.py（12 币 × 2 年）
     "m15": {
-        "need": 6,              # 用户 2026-12-07：回到 6/7 票才开
-        "min_valid": 6,
+        "need": 7,              # 用户 2026-12-07：7 个指标必须全部同向（7/7）
+        "min_valid": 7,
         # 方向过滤：1H 或 4H 有一个一致就放行（旧口径是必须 4H 一致）
         "htf_mode": "either",
         # ADX 拆开：投票仍要求 >25 才算「趋势明确」，但入场过滤降到 12。
@@ -780,36 +780,49 @@ def open_position(api, row, t, cfg):
     pos_side = ("long" if t["sig"] > 0 else "short") if HEDGE["on"] else None
 
     # 先试「做市挂单」：post_only 限价挂在买一/卖一，手续费 0.02% 而不是 0.05%。
-    # 挂 10 秒没成交（或交易所拒单）就撤掉转市价，绝不干等。
+    # 支持**追单**：挂 maker_wait_sec 秒不成交就撤单、刷新盘口、用新价再挂，
+    # 最多试 maker_chase 次。全程都是 post_only（不吃单、只付 maker 费），
+    # 比「等不到就转市价」省一半成本，又比「挂一次就放弃」成交率高得多。
     filled_by_maker = False
-    try:
-        tk = api.public("/api/v5/market/ticker", {"instId": iid})
-        if tk:
+    chase_n = max(1, int(cfg.get("maker_chase", 1) or 1))
+    wait_sec = max(1, int(cfg.get("maker_wait_sec", 10) or 10))
+    for attempt in range(1, chase_n + 1):
+        try:
+            tk = api.public("/api/v5/market/ticker", {"instId": iid})
+            if not tk:
+                break
             bid, ask = float(tk[0].get("bidPx") or 0), float(tk[0].get("askPx") or 0)
             px = bid if t["sig"] > 0 else ask
-            if px > 0:
-                body = {"instId": iid, "tdMode": "cross", "side": side,
-                        "ordType": "post_only", "sz": fs(t["sz"]), "px": fs(px)}
-                if pos_side:
-                    body["posSide"] = pos_side
-                r = api.private("POST", "/api/v5/trade/order", body=body)
-                oid = (r[0] or {}).get("ordId") if r else None
-                if oid:
-                    for _ in range(int(cfg.get("maker_wait_sec", 10))):
-                        time.sleep(1)
-                        p = current_positions(api).get(iid)
-                        if p and abs(p["pos"]) >= t["sz"] * 0.99:
-                            filled_by_maker = True
-                            break
-                    if not filled_by_maker:
-                        log(f"    {iid} 做市挂单 {int(cfg.get('maker_wait_sec', 10))} 秒未成交 → 撤单转市价")
-                        try:
-                            api.private("POST", "/api/v5/trade/cancel-order",
-                                        body={"instId": iid, "ordId": oid})
-                        except OkxError:
-                            pass
-    except Exception as e:
-        log(f"    {iid} 做市挂单失败（转市价）: {type(e).__name__}")
+            if px <= 0:
+                break
+            body = {"instId": iid, "tdMode": "cross", "side": side,
+                    "ordType": "post_only", "sz": fs(t["sz"]), "px": fs(px)}
+            if pos_side:
+                body["posSide"] = pos_side
+            r = api.private("POST", "/api/v5/trade/order", body=body)
+            oid = (r[0] or {}).get("ordId") if r else None
+            if not oid:
+                break
+            for _ in range(wait_sec):
+                time.sleep(1)
+                p = current_positions(api).get(iid)
+                if p and abs(p["pos"]) >= t["sz"] * 0.99:
+                    filled_by_maker = True
+                    break
+            if filled_by_maker:
+                log(f"    {iid} 挂单成交（第 {attempt} 次，{fs(px)}）→ maker 0.02%")
+                break
+            # 没成交：撤单，下一轮用新盘口价追
+            try:
+                api.private("POST", "/api/v5/trade/cancel-order",
+                            body={"instId": iid, "ordId": oid})
+            except OkxError:
+                pass
+            if attempt < chase_n:
+                log(f"    {iid} 第 {attempt} 次挂单 {wait_sec} 秒未成交 → 追单（刷新盘口重挂）")
+        except Exception as e:
+            log(f"    {iid} 第 {attempt} 次挂单失败: {type(e).__name__}")
+            break
 
     if not filled_by_maker:
         if cfg.get("maker_only"):
