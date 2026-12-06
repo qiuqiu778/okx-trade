@@ -485,6 +485,105 @@ def test_full_slots_scan():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+class ProtectApi:
+    """只服务于 _protect_m15 的假 API：能模拟「有/没有止盈止损」和「挂单失败」。"""
+
+    def __init__(self):
+        self.pos = {"AAA-USDT-SWAP": {"instId": "AAA-USDT-SWAP", "pos": "2",
+                                      "avgPx": "100", "posSide": "long", "lever": "30",
+                                      "markPx": "100", "upl": "0", "liqPx": "10",
+                                      "margin": "1"}}
+        self.algos = []
+        self.orders = []
+        self.fail = False
+        self.closed = 0
+
+    def private(self, method, path, params=None, body=None):
+        b = body or {}
+        if path == "/api/v5/account/positions":
+            return list(self.pos.values())
+        if path == "/api/v5/trade/orders-algo-pending":
+            return list(self.algos)
+        if path == "/api/v5/trade/orders-pending":
+            return list(self.orders)
+        if path == "/api/v5/trade/order":
+            if self.fail:
+                raise RuntimeError("模拟下单被拒")
+            if str(b.get("reduceOnly", "")).lower() == "true" and float(b.get("px") or 0) > 0:
+                self.orders.append({"instId": b["instId"], "px": b["px"],
+                                    "reduceOnly": "true"})
+            return [{"ordId": f"o{len(self.orders)}"}]
+        if path == "/api/v5/trade/order-algo":
+            if self.fail:
+                raise RuntimeError("模拟挂条件单被拒")
+            self.algos.append({"instId": b["instId"], "algoId": f"a{len(self.algos)}",
+                               "sz": b.get("sz", "2"),
+                               "slTriggerPx": b.get("slTriggerPx", ""),
+                               "tpTriggerPx": b.get("tpTriggerPx", "")})
+            return [{"algoId": "a"}]
+        if path == "/api/v5/trade/cancel-algos":
+            for item in (body or []):
+                for a in list(self.algos):
+                    if a.get("algoId") == item.get("algoId"):
+                        self.algos.remove(a)
+            return [{}]
+        if path == "/api/v5/trade/close-position":
+            self.closed += 1
+            self.pos.clear()
+            return [{}]
+        return []
+
+    def close_position(self, inst_id, td_mode="cross", pos_side=None):
+        self.closed += 1
+        self.pos.pop(inst_id, None)
+        return [{}]
+
+
+def test_protect_m15():
+    """回归：开仓后必须确认止盈+止损真的挂上，缺就补，补不上就平仓。
+
+    用户 2026-12-07 明确要求「注意挂好止盈止损」。
+    """
+    print("\n[11] 开仓后的止盈止损确认（回归）")
+    import m15_live as ML
+    tmp = tempfile.mkdtemp(prefix="okxgrid-prot-")
+    old_state = T.STATE_FILE
+    T.STATE_FILE = os.path.join(tmp, "state.json")
+    meta = {"tickSz": 0.0001, "lotSz": 1, "minSz": 1, "ctVal": 0.1, "maxLev": 75}
+    t = {"sl_pct": 0.01, "tp_pct": 0.03, "sz": 2, "price": 100.0}
+    try:
+        # 1) 止损条件单 + 减仓挂单止盈都在 → 什么都不用做
+        api = ProtectApi()
+        api.algos = [{"instId": "AAA-USDT-SWAP", "algoId": "a1", "sz": "2",
+                      "slTriggerPx": "99"}]
+        api.orders = [{"instId": "AAA-USDT-SWAP", "px": "103", "reduceOnly": "true"}]
+        ok("两条都在时直接通过", ML._protect_m15(api, "AAA-USDT-SWAP", t, meta, print))
+        ok("不改动已有挂单", len(api.algos) == 1 and len(api.orders) == 1,
+           (api.algos, api.orders))
+
+        # 2) 只有条件止盈 → 补挂 maker 止盈，再撤条件止盈
+        api = ProtectApi()
+        api.algos = [{"instId": "AAA-USDT-SWAP", "algoId": "a1", "sz": "2",
+                      "slTriggerPx": "99", "tpTriggerPx": "103"}]
+        ok("补出挂单止盈", ML._protect_m15(api, "AAA-USDT-SWAP", t, meta, print)
+           and len(api.orders) == 1, api.orders)
+        ok("条件止盈被撤（改由挂单承担）", not any(a.get("tpTriggerPx") for a in api.algos))
+
+        # 3) 没有止损 → 补
+        api = ProtectApi()
+        ok("补出止损", ML._protect_m15(api, "AAA-USDT-SWAP", t, meta, print)
+           and any(a.get("slTriggerPx") for a in api.algos), api.algos)
+
+        # 4) 什么都挂不上 → 必须平仓
+        api = ProtectApi()
+        api.fail = True
+        r = ML._protect_m15(api, "AAA-USDT-SWAP", t, meta, print)
+        ok("挂不上就平仓保命", (not r) and api.closed == 1 and not api.pos, api.closed)
+    finally:
+        T.STATE_FILE = old_state
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     t0 = time.time()
     print("=" * 60)
@@ -500,6 +599,7 @@ def main():
     test_status_extra()
     test_same_cycle_pos()
     test_full_slots_scan()
+    test_protect_m15()
     print("\n" + "=" * 60)
     print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项，耗时 {time.time()-t0:.1f}s")
     if FAIL:
