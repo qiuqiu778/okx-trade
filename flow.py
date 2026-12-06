@@ -143,3 +143,40 @@ def probe(api, log=print):
         except Exception as e:
             code = getattr(e, "code", "")
             log(f"  [--] {name:22} 失败 code={code} {type(e).__name__}: {str(e)[:80]}")
+
+
+def oi_map(api):
+    """全市场持仓量：一次请求覆盖所有 USDT 永续，按 instId 索引。"""
+    rows = _cached(("oi_all",), lambda: api.public(
+        "/api/v5/public/open-interest", {"instType": "SWAP"}))
+    out = {}
+    for r in rows or []:
+        try:
+            iid = r["instId"]
+            if iid.endswith("-USDT-SWAP"):
+                out[iid] = float(r["oi"])
+        except (TypeError, ValueError, KeyError):
+            continue
+    return out
+
+
+def oi_change(st, cur):
+    """和上次快照对比，算每个币的持仓量变化率。st 里的 oi 快照会被更新。"""
+    prev = ((st.get("oi") or {}).get("map") or {})
+    out = {}
+    for iid, v in cur.items():
+        p = prev.get(iid)
+        if p and p > 0:
+            out[iid] = (v - p) / p
+    return out
+
+
+def market(api, ccy_list=("BTC", "ETH", "SOL")):
+    """市场级资金流：散户多空比 vs 头部持仓多空比 + 主动买卖净额。"""
+    out = {}
+    for ccy in ccy_list:
+        iid = f"{ccy}-USDT-SWAP"
+        out[ccy] = {"ls_acct": long_short(api, ccy),
+                    "top_pos": top_position_ratio(api, ccy, iid),
+                    "taker": taker(api, iid)}
+    return out
