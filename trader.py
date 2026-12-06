@@ -41,8 +41,10 @@ CFG = {
     "maxlev_sl_frac": 0.60, # max 模式下，止损设在强平距离的 60%
     "tp_rr": 2.0,           # max 模式下止盈 = 止损 × 2
     "max_gross_hi": 10.0,   # max 模式下的总敞口上限（权益倍数）
-    "tp_atr": 4.0,
-    "sl_atr": 2.0,
+    "breakeven_r": 1.0,     # 盈利达 1R 后把止损移到开仓价
+    "tighten_r": 0.5,       # 短期反向时把止损收紧到 0.5R
+    "tp_atr": 4.5,          # 3R：止盈 = 止损 × 3
+    "sl_atr": 1.5,          # 止损 = 1.5 × ATR
     "max_sl_pct": 0.20,
     "mode": "multi",        # multi | trend | breakout | meanrev
     "fast": 48, "slow": 144,
@@ -226,6 +228,63 @@ def plan_trade(row, equity, cfg):
             "notional": notional, "margin": notional / lev}, ""
 
 
+def pending_algos(api):
+    """当前挂着的条件单（止盈止损），按 instId 索引。"""
+    rows = api.private("GET", "/api/v5/trade/orders-algo-pending",
+                       {"instType": "SWAP", "ordType": "conditional"})
+    out = {}
+    for r in rows:
+        if abs(float(r.get("sz") or 0)) > 0:
+            out.setdefault(r["instId"], []).append(r)
+    return out
+
+
+def sync_exits(api, rows, pos, send):
+    """按短期信号和浮盈，动态调整止损。
+
+    * 盈利 ≥ breakeven_r 倍初始风险 → 止损移到开仓价（保本）
+    * 4H 仍同向但 1H 反向 → 止损收紧到 tighten_r 倍止损距离
+    """
+    if not pos:
+        return
+    algos = pending_algos(api) if send else {}
+    by_inst = {r["instId"]: r for r in rows}
+    for iid, p in pos.items():
+        row = by_inst.get(iid)
+        if not row:
+            continue
+        entry = p["avg_px"]
+        if entry <= 0:
+            continue
+        cur = 1 if (p.get("side") == "long" or p["pos"] > 0) else -1
+        move = (row["price"] - entry) * cur      # 每张的正向收益
+        r_dist = max(entry * 0.005, 1.5 * row["atr"])
+        gain_r = move / r_dist
+
+        short_against = (p.get("side") == "long" and row.get("strend", 0) < 0) or \
+                        (p.get("side") == "short" and row.get("strend", 0) > 0)
+
+        new_sl = None
+        if gain_r >= CFG["breakeven_r"] and not short_against:
+            new_sl = entry
+        elif short_against and gain_r >= CFG["tighten_r"]:
+            new_sl = entry + cur * r_dist * CFG["tighten_r"]
+
+        if new_sl is None:
+            continue
+        log(f"  {iid:20} 浮盈 {gain_r:.2f}R"
+            f"{' 短期反向' if short_against else ''} → 止损移至 {new_sl:,.6g}")
+        if not send:
+            continue
+        for a in algos.get(iid, []):
+            try:
+                api.private("POST", "/api/v5/trade/amend-algos", body={
+                    "instId": iid, "algoId": a["algoId"],
+                    "newSlTriggerPx": f"{new_sl:g}", "newSlOrdPx": "-1"})
+            except OkxError as e:
+                log(f"    调整止损失败: {e}")
+
+
 def open_position(api, row, t, cfg):
     iid = row["instId"]
     try:
@@ -288,6 +347,12 @@ def run_once(api, cfg, send, pretend=0.0):
               else f"{r['score']:+7.2%}")
         log(f"  {r['instId']:20} {r['price']:>13,.4f} score {sc} "
             f"ATR {r['atr']/r['price']:5.2%} {'→ 多' if sig>0 else ('→ 空' if sig<0 else '→ 观望')}")
+
+    # 0) 仓位管理：保本止损 + 短期反向收紧
+    try:
+        sync_exits(api, rows, pos, send)
+    except Exception as e:
+        log(f"止盈止损同步失败: {type(e).__name__}: {e}")
 
     # 1) 已有仓位：信号反转就平
     for iid, p in list(pos.items()):
