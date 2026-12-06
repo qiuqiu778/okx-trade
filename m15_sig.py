@@ -16,8 +16,11 @@ import pandas as pd
 
 # 部署参数（和 m15_final.py 验证过的那组保持一致）
 P = dict(
-    need=6,             # 同向票数下限（7 个指标里）→ 6/7 才开，5/7 实测净期望已为负
-    min_valid=6,        # 至少 6 个指标给出明确方向（不是弃权）
+    # 2026-12-07 用户要求「满足 5 票就开」：need=5、min_valid=5。
+    # 注意：6 币 2 年回测里 need=5 的均值是 +2.64bp（need=6 是 +5.62bp），
+    # 也就是放宽票数会多交易但每笔更差——这是用户的明确选择，先按此执行。
+    need=5,
+    min_valid=5,
     # ADX 拆成两个：投票时要求 >25 才算「趋势明确」，但**入场过滤降到 15**
     # 依据 2026-12-07 ind_backtest：6 币 2 年，adx>25 均值 +0.86bp/笔（t=0.24），
     # adx>15 均值 +5.62bp（t=1.74，前后半段同号，5/6 币为正）。
@@ -25,7 +28,10 @@ P = dict(
     adx_min=12.0,       # 入场过滤：趋势强度下限
     adx_vote=25.0,      # 投票：ADX 低于这个值时「ADX方向」这一票弃权
     vol_min=1.3,        # 量能下限（相对 20 根均量）
-    htf4_align=True,    # 4H 方向必须一致
+    htf4_align=True,    # 4H 方向必须一致（htf_mode="4h" 时）
+    # "4h"     = 只要求 4H 方向一致（旧口径）
+    # "either" = 1H 或 4H 有一个方向一致就放行（用户 2026-12-07 要求）
+    htf_mode="either",
     sl_mult=2.5,        # 止损 = 2.5 × ATR(14)
     tp_r=3.0,           # 止盈 = 3R
     hold_bars=96,       # 持满 24 小时（96 根 15m）无条件平仓
@@ -164,7 +170,15 @@ def evaluate(f, cfg=None):
     if ev["adx"] <= cfg["adx_min"]:
         ev["blocked"] = "ADX<25"
         return ev
-    if cfg["htf4_align"]:
+    if cfg.get("htf_mode") == "either":
+        h1, h4 = float(f["htf"].iloc[i]), float(f["htf4"].iloc[i])
+        if side > 0 and not (h1 > 0 or h4 > 0):
+            ev["blocked"] = "1H/4H都不符"
+            return ev
+        if side < 0 and not (h1 < 0 or h4 < 0):
+            ev["blocked"] = "1H/4H都不符"
+            return ev
+    elif cfg["htf4_align"]:
         h4 = float(f["htf4"].iloc[i])
         if (side > 0 and h4 <= 0) or (side < 0 and h4 >= 0):
             ev["blocked"] = "4H方向不符"
