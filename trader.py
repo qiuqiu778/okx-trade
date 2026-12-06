@@ -606,10 +606,10 @@ def show_positions(api):
         sl = next((a.get("slTriggerPx") for a in alist if a.get("slTriggerPx")), "")
         log(f"  {inst:20} {side:5} {abs(pos):>10g}张 {lev:g}x 均价 {entry:>12,.6g} "
             f"标记 {mark:>12,.6g} 强平 {liq:>12,.6g}")
-        # 止损落在强平外侧 = 先爆仓再谈止损，必须为负的才是安全
+        # 正 = 止损在强平内侧（先止损后爆仓，安全）；负 = 止损在强平外侧（会先爆仓）
         if sl and liq > 0 and entry > 0:
-            gap = abs(float(sl) - liq) / entry
-            s_msg = f"止损离强平 {gap:+.2%}"
+            gap = (float(sl) - liq) * (1 if pos > 0 else -1) / entry
+            s_msg = f"止损位距强平 {gap:+.2%}" + ("（安全）" if gap > 0 else "（危险：先爆仓）")
         elif sl:
             s_msg = "止损已挂（强平价拿不到）"
         else:
