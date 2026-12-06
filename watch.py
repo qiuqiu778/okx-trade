@@ -117,6 +117,37 @@ def status_extra(api, stx, eq, pos):
     return out
 
 
+def realized(api, inst_id, since_ts):
+    """从成交记录里取这笔仓位的真实盈亏：价格盈亏 + 手续费分开算。
+
+    原来用「仓位消失前最后一次轮询的浮盈亏」估算，会系统性偏乐观
+    （止损单常常在两轮轮询之间就成交了）。这里改成直接读交易所的成交。
+    """
+    try:
+        rows = api.private("GET", "/api/v5/trade/fills-history",
+                           {"instType": "SWAP", "instId": inst_id, "limit": "30"})
+    except Exception:
+        return None, None
+    gross = fee = 0.0
+    n = 0
+    for r in rows or []:
+        try:
+            ts = int(r.get("ts") or 0) / 1000.0
+        except (TypeError, ValueError):
+            continue
+        if since_ts and ts < float(since_ts) - 120:
+            continue
+        try:
+            gross += float(r.get("fillPnl") or 0)
+            fee += float(r.get("fee") or 0)
+            n += 1
+        except (TypeError, ValueError):
+            continue
+    if n == 0:
+        return None, None
+    return round(gross, 4), round(fee, 4)
+
+
 def attribution(trades):
     """按类型 / maker / 条件数分组的实盘战绩。样本小就明说，不吹。"""
     def agg(key_fn):
@@ -221,9 +252,14 @@ def main():
                 last = prev_snap.get(gone, {})
                 pnl = float(last.get("upl") or 0)
                 margin = float(last.get("margin") or 0)
+                g_real, fee_real = realized(api, gone, info.get("t"))
+                if g_real is not None:
+                    pnl = g_real + fee_real
                 tr = {"inst": gone, "side": last.get("side"),
                       "kind": info.get("kind", "trend"), "entry": info.get("entry"),
                       "pnl": round(pnl, 4),
+                      "pnl_gross": g_real if g_real is not None else round(pnl, 4),
+                      "fee": fee_real if fee_real is not None else None,
                       "roi": round(pnl / margin, 4) if margin > 0 else None,
                       "held_min": round((time.time() - float(info.get("t") or time.time())) / 60, 1),
                       "t": int(time.time())}
@@ -287,8 +323,12 @@ def main():
                     last_fee = time.time()
                     try:
                         extra["fees"] = fee_block(api)
+                        stx["fees_last"] = extra["fees"]
+                        T.save_state(stx)
                     except Exception as e:
                         hb(f"  手续费统计失败 {type(e).__name__}")
+                if "fees" not in extra and stx.get("fees_last"):
+                    extra["fees"] = stx["fees_last"]
                 push_status({
                     "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     "equity": round(eq, 4),
