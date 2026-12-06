@@ -135,9 +135,20 @@ def test_evaluate():
     ok("1H 同向时 4H 反向也放行（either）", ev2b["ok"] and ev2b["side"] == 1,
        ev2b["blocked"])
     ev2c = S.evaluate(S.build(up, htf=-1.0, htf4=-1.0),
-                      {**S.P, "hours": (0, 24), "hours_skip": (), "htf_mode": "either"})
+                      {**S.P, "need": 5, "min_valid": 5,
+                       "hours": (0, 24), "hours_skip": (), "htf_mode": "either"})
     ok("1H 和 4H 都反向才拦", (not ev2c["ok"]) and ev2c["blocked"] == "1H/4H都不符",
        ev2c["blocked"])
+
+    # 回归：cfg 里的 vol_min / adx_vote 必须真的生效。
+    # 2026-12-07 之前 evaluate() 只读 P 的模块级默认值，cfg["m15"]["vol_min"] 改了对实盘没影响。
+    ev_lo = S.evaluate(S.build(up, htf=1.0, htf4=1.0),
+                       {**S.P, "hours": (0, 24), "hours_skip": (), "vol_min": 0.0})
+    ev_hi = S.evaluate(S.build(up, htf=1.0, htf4=1.0),
+                       {**S.P, "hours": (0, 24), "hours_skip": (), "vol_min": 99.0})
+    ok("cfg 的 vol_min 真的进了投票",
+       ev_lo["detail"]["量能"] != 0 and ev_hi["detail"]["量能"] == 0,
+       f"lo={ev_lo['detail'].get('量能')} hi={ev_hi['detail'].get('量能')}")
 
     # 时段外：把整段的时区整体平移，让最后一根 bar 落在 UTC 03:00（hours=(12,22) 之外）
     outside = up.copy()
@@ -660,6 +671,18 @@ def test_protect_m15():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+# ---------------- 12) 名额不足时的择优 ----------------
+def test_rank():
+    print("\n[12] 名额不足时的择优顺序")
+    low = {"score": 6, "adx": 18, "atr_pct": 0.010}
+    high = {"score": 6, "adx": 35, "atr_pct": 0.008}
+    best = {"score": 7, "adx": 10, "atr_pct": 0.002}
+    order = sorted([low, high, best], key=m15_live._rank, reverse=True)
+    ok("先比票数：7 票排第一", order[0] is best)
+    ok("同票再比 ADX：趋势强的先上", order[1] is high and order[2] is low,
+       str([m15_live._rank(x) for x in order]))
+
+
 def main():
     t0 = time.time()
     print("=" * 60)
@@ -677,6 +700,7 @@ def main():
     test_full_slots_scan()
     test_protect_m15()
     test_chase()
+    test_rank()
     print("\n" + "=" * 60)
     print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项，耗时 {time.time()-t0:.1f}s")
     if FAIL:

@@ -352,6 +352,17 @@ def _protect_m15(api, iid, t, meta, log, send=True):
 
 
 # ---------------- 主循环 ----------------
+def _rank(ev):
+    """名额不够时怎么挑：票数优势 > 趋势强度(ADX) > 波动(ATR%)。
+
+    为什么不是只看分数：need=6 之后大部分候选都是 6 分，同分时按 ADX 看趋势是真强
+    还是勉强过线，最后按 ATR 看同样的止损距离能换到多大的 R（波动越大，成本占比越低）。
+    """
+    return (abs(float(ev.get("score") or 0)),
+            float(ev.get("adx") or 0),
+            float(ev.get("atr_pct") or 0))
+
+
 def trade(api, cfg, send, log=None, now=None):
     """一轮：时间止损 → 保护巡检 → 残留清理 → 扫 15m 信号开仓。
 
@@ -465,26 +476,38 @@ def trade(api, cfg, send, log=None, now=None):
         if seen.get(iid) == bar_ts:
             continue                       # 这根 bar 已经处理过
         lag = now - (bar_ts + 900)         # 信号 bar 收盘到现在过了多久
-        st.setdefault("m15_seen", {})[iid] = bar_ts
-        T.save_state(st)
         if lag > float(mc["max_gap_min"]) * 60:
+            st.setdefault("m15_seen", {})[iid] = bar_ts   # 过期就不再追，免得每轮重复算
             _log(log, f"    {iid:20} 信号已过期 {lag/60:.0f} 分钟 → 不追")
             continue
-        cands.append((abs(ev["score"]), iid, ev, df))
+        cands.append((_rank(ev), iid, ev, df))
 
     # 一轮结束：把漏斗/近失交给雷达插件（它负责写 state["radar"]）
     P.emit("cycle_end", need=need, frames=frames, state=st, now=now)
     T.save_state(st)
 
-    cands.sort(key=lambda x: -x[0])
+    # 名额有限时先挑质量最高的：票数 > ADX > 波动（见 _rank）
+    cands.sort(key=lambda x: x[0], reverse=True)
     if not cands:
         _log(log, "  本轮没有满足条件的 15m 共振信号")
     if not can_open:
         return {"opened": 0, "closed": closed, "slots": max(0, slots),
                 "need": int(need), "breadth": breadth}
-    for _sc, iid, ev, df in cands:
+    take = max(0, min(slots, left_today))
+    if take and len(cands) > take:
+        tail = cands[take:]
+        _log(log, f"  本轮 {len(cands)} 个候选 > 剩余名额 {take}"
+                  f" → 按 票数>ADX>波动 择优，先上 "
+                  f"{'、'.join(x[1].split('-')[0] for x in cands[:take])}")
+        if len(tail) <= 4:
+            _log(log, "    排队（名额空出来下一轮还能上）："
+                      + "、".join(f"{x[1].split('-')[0]}({int(x[2]['valid'])}票"
+                                  f"/ADX{float(x[2].get('adx') or 0):.0f})" for x in tail))
+    for rk, iid, ev, df in cands:
         if slots <= 0 or left_today <= 0:
-            break
+            break                          # 名额不够：不标记 seen，下一轮名额空出来还能上
+        st.setdefault("m15_seen", {})[iid] = ev["bar_ts"]
+        T.save_state(st)
         side = int(ev["side"])
         price = float(df["close"].iloc[-1])
 

@@ -16,18 +16,18 @@ import pandas as pd
 
 # 部署参数（和 m15_final.py 验证过的那组保持一致）
 P = dict(
-    # 2026-12-07 用户要求「满足 5 票就开」：need=5、min_valid=5。
-    # 注意：6 币 2 年回测里 need=5 的均值是 +2.64bp（need=6 是 +5.62bp），
-    # 也就是放宽票数会多交易但每笔更差——这是用户的明确选择，先按此执行。
-    need=5,
-    min_valid=5,
+    # 2026-12-07 06:45 用户要求「更多开单频率」：7/7 → 6/7，量能 1.3 → 1.2。
+    # 12 币 2 年回测：6/7 笔数 12224（×2.01）、每笔 +3.31bp；7/7 是 6075 笔 / +1.54bp。
+    # 5/7 笔数涨到 15520 但每笔掉回 +1.59bp——多出来的量不赚钱，所以停在这。
+    need=6,
+    min_valid=6,
     # ADX 拆成两个：投票时要求 >25 才算「趋势明确」，但**入场过滤降到 15**
     # 依据 2026-12-07 ind_backtest：6 币 2 年，adx>25 均值 +0.86bp/笔（t=0.24），
     # adx>15 均值 +5.62bp（t=1.74，前后半段同号，5/6 币为正）。
     # 也就是说 adx>25 这个门槛把好单也筛掉了。
     adx_min=12.0,       # 入场过滤：趋势强度下限
     adx_vote=25.0,      # 投票：ADX 低于这个值时「ADX方向」这一票弃权
-    vol_min=1.3,        # 量能下限（相对 20 根均量）
+    vol_min=1.2,        # 量能下限（相对 20 根均量）
     htf4_align=True,    # 4H 方向必须一致（htf_mode="4h" 时）
     # "4h"     = 只要求 4H 方向一致（旧口径）
     # "either" = 1H 或 4H 有一个方向一致就放行（用户 2026-12-07 要求）
@@ -114,17 +114,24 @@ def dir_from(df_htf, fast, slow):
     return float(np.sign(ema(c, fast).iloc[-1] - ema(c, slow).iloc[-1]))
 
 
-def vote_matrix(f):
-    """7 个指标各自的方向票：+1 / -1 / 0（弃权）。"""
+def vote_matrix(f, vol_min=None, adx_vote=None):
+    """7 个指标各自的方向票：+1 / -1 / 0（弃权）。
+
+    vol_min / adx_vote 必须能由调用方传进来：2026-12-07 之前 evaluate() 只拿
+    P 里的模块级默认值，导致 cfg["m15"]["vol_min"]（以及 adx_vote）改了实盘也不生效，
+    回测和实盘会静默地对不上。现在由 evaluate() 把 cfg 里的值传进来，缺省才回落到 P。
+    """
+    vm = P["vol_min"] if vol_min is None else float(vol_min)
+    av = P.get("adx_vote", 25.0) if adx_vote is None else float(adx_vote)
     M = np.vstack([
         np.sign((f["ema12"] - f["ema48"]).values),
-        np.sign(f["hist"].values),
+        np.sign((f["hist"].values)),
         np.where(f["rsi"].values > 52, 1.0, np.where(f["rsi"].values < 48, -1.0, 0.0)),
-        np.where(f["adx"].values > P.get("adx_vote", 25.0),
+        np.where(f["adx"].values > av,
                  np.sign((f["pdi"] - f["mdi"]).values), 0.0),
         np.sign(f["bb_pos"].values - 0.5),
         f["htf"].values,
-        np.where(f["vol_r"].values > P["vol_min"], np.sign(f["ret1"].values), 0.0),
+        np.where(f["vol_r"].values > vm, np.sign(f["ret1"].values), 0.0),
     ])
     return np.nan_to_num(M, nan=0.0)
 
@@ -147,7 +154,7 @@ def evaluate(f, cfg=None):
     if f is None or len(f) < 250:
         ev["blocked"] = "数据不足"
         return ev
-    M = vote_matrix(f)
+    M = vote_matrix(f, vol_min=cfg.get("vol_min"), adx_vote=cfg.get("adx_vote"))
     i = -1
     score = float(M[:, i].sum())
     valid = int((M[:, i] != 0).sum())
