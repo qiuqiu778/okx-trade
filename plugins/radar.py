@@ -94,6 +94,9 @@ class Radar(Plugin):
                     near.append({
                         "inst": r["inst"], "side": _side_name(r["side"], r["score"]),
                         "dir": int(r["side"] or 1),
+                        # valid = 有效票数；面板算「差几票」必须用它，
+                        # 不能用 score（净票，可能被反向票抵掉）。2026-12-07 面板就因此显示过错数。
+                        "valid": int(r.get("valid") or 0),
                         "score": round(sc, 1), "need": need,
                         "blocked": r["blocked"],
                         "missing": [k for k, v in (r.get("detail") or {}).items() if v == 0],
