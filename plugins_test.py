@@ -358,6 +358,52 @@ def test_e2e():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_status_extra():
+    """回归：m15 的止盈是减仓挂单，不能因为条件单里没有 tpTriggerPx 就判成裸仓。
+
+    2026-12-07 实盘误报过：XPL 空单有止损条件单 + 止盈挂单，status.json 却把
+    它列进 naked，手机面板直接显示红色「裸仓」告警。
+    """
+    print("\n[8] status.json 的裸仓判定（回归）")
+    import watch as W
+    tmp = tempfile.mkdtemp(prefix="okxgrid-naked-")
+    old_state = T.STATE_FILE
+    T.STATE_FILE = os.path.join(tmp, "state.json")
+    try:
+        class Api2(FakeApi):
+            def public(self, path, params=None):
+                return []
+
+            def private(self, method, path, params=None, body=None):
+                if path == "/api/v5/trade/orders-algo-pending":
+                    return [{"instId": "XPL-USDT-SWAP", "algoId": "a1",
+                             "sz": "17", "slTriggerPx": "0.0249"}]
+                if path == "/api/v5/trade/orders-pending":
+                    return [{"instId": "XPL-USDT-SWAP", "ordId": "o1", "px": "0.0271",
+                             "reduceOnly": "true"}]
+                return []
+
+        st = {"eq_hist": []}
+        pos = {"XPL-USDT-SWAP": {"side": "short", "pos": -17, "avg_px": 0.0246,
+                                 "lever": 30, "upl": 0.0}}
+        out = W.status_extra(Api2(), st, 13.0, pos)
+        ok("止盈挂单算作止盈（不误报裸仓）", out.get("naked") == [], out.get("naked"))
+        ok("exit 里能看到挂单止盈价", out["exits"]["XPL-USDT-SWAP"]["tp"] == "0.0271",
+           out["exits"])
+        ok("标记了止盈来源", out["exits"]["XPL-USDT-SWAP"]["tp_kind"] == "limit",
+           out["exits"])
+        # 真的什么都没挂 → 仍然要报警
+        class Api3(Api2):
+            def private(self, method, path, params=None, body=None):
+                return []
+        out2 = W.status_extra(Api3(), {"eq_hist": []}, 13.0,
+                              {"XPL-USDT-SWAP": {"side": "short", "pos": -17}})
+        ok("真裸仓照样报警", out2.get("naked") == ["XPL-USDT-SWAP"], out2.get("naked"))
+    finally:
+        T.STATE_FILE = old_state
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     t0 = time.time()
     print("=" * 60)
@@ -370,6 +416,7 @@ def main():
     test_analysis()
     test_isolation()
     test_e2e()
+    test_status_extra()
     print("\n" + "=" * 60)
     print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项，耗时 {time.time()-t0:.1f}s")
     if FAIL:
