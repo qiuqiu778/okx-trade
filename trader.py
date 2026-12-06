@@ -1149,7 +1149,8 @@ def run_once(api, cfg, send, pretend=0.0):
                        "regime": regime, "avg24": round(avg24, 4),
                        "cands": len(cands), "skips": skip_cnt,
                        "slots": max(0, slots), "mode": cfg["mode"],
-                       "min_hits": cfg["min_hits"]}
+                       "min_hits": cfg["min_hits"],
+                       "halt_entries": bool(cfg.get("halt_entries"))}
     st["scan_top"] = diag[:8]
     save_state(st)
     if not send:
