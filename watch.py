@@ -279,6 +279,8 @@ def main():
                               "win_rate": round(len(wins) / len(trades), 3) if trades else None,
                               "sum_pnl": round(sum(t.get("pnl") or 0 for t in trades), 4)},
                     "last_scan": stx.get("last_scan"),
+                    "scan_top": stx.get("scan_top"),
+                    "maker_skip": stx.get("maker_skip"),
                     **extra,
                 })
 
