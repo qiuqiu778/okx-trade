@@ -83,7 +83,11 @@ CFG = {
     "m15": {
         "need": 6,              # 7 个指标里至少 6 个同向（5 个实测已是负期望）
         "min_valid": 6,
-        "adx_min": 25.0,
+        # ADX 拆开：投票仍要求 >25 才算「趋势明确」，但入场过滤降到 12。
+        # 依据 ind_backtest（6 币 2 年、扣 9bp 成本）：adx>25 均值 +0.86bp/笔 t=0.24，
+        # adx>12 均值 +6.07bp/笔 t=1.92，前后半段同号、6/6 币为正——是高原不是孤点。
+        "adx_min": 12.0,
+        "adx_vote": 25.0,
         "vol_min": 1.3,
         "htf4_align": True,
         "sl_mult": 2.5,         # 止损 = 2.5 × ATR(14)
@@ -96,6 +100,20 @@ CFG = {
         "hours": (12, 22),      # 只在 UTC 12-22 交易
         "max_trades_day": 6,    # 每天最多 6 笔
         "max_gap_min": 8.0,     # 信号 bar 收盘超过 8 分钟不追
+        # 信号引擎："m15" = 老 7 因子（有回测证据）；"ind" = 指标插件投票。
+        # 换引擎只改这一个字段，开仓/止损/雷达/日志全部复用。
+        "signal_set": "m15",
+        # 指标插件（plugins/indicators.py）的参数：哪些指标投票、门槛、权重
+        "ind": {
+            "enabled": ["ema_cross", "st", "donchian", "sar", "vwap", "slope",
+                        "macd", "pmo", "tsi", "rci", "qqe", "obv", "mfi"],
+            "score_thr": 0.5,     # 加权得分门槛（-1~1）
+            "min_votes": 5,       # 至少几个指标给方向
+            "adx_min": 12.0,
+            "htf4_align": True,
+            "hours": (12, 22),
+            "max_atr_pct": 0.03,
+        },
     },
     # 开仓总闸。2026-12-07 用 edge_check.py 在 6 币 180 天上跑了 2060 笔可执行信号：
     # 毛期望只有 +1.62% 保证金/笔，来回成本 5.60%（0.14% 名义 × 40 倍），
