@@ -478,6 +478,9 @@ def side_array(F, cfg):
     if cfg.get("hours"):
         hr = F["c"].index.hour.values
         side = side * np.where((hr >= cfg["hours"][0]) & (hr < cfg["hours"][1]), 1.0, 0.0)
+    if cfg.get("hours_skip"):
+        hr = F["c"].index.hour.values
+        side = side * np.where(np.isin(hr, list(cfg["hours_skip"])), 0.0, 1.0)
     side[:250] = 0.0        # 预热期指标还没稳定，不出信号
     return side
 
@@ -521,8 +524,11 @@ def evaluate(F, cfg):
         if (side > 0 and h4 <= 0) or (side < 0 and h4 >= 0):
             ev["blocked"] = "4H方向不符"
             return ev
+    hr = F["c"].index[i].hour
+    if cfg.get("hours_skip") and hr in cfg["hours_skip"]:
+        ev["blocked"] = "跳过时段"
+        return ev
     if cfg.get("hours"):
-        hr = F["c"].index[i].hour
         if not (cfg["hours"][0] <= hr < cfg["hours"][1]):
             ev["blocked"] = "时段外"
             return ev
