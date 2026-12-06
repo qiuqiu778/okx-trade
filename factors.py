@@ -150,6 +150,8 @@ def composite(rows, btc_ret30, weights=None):
     for k in W:
         if k == "rs":
             vals = [float(r.get("ret30", 0.0)) - btc_ret30 for r in rows]
+            for r, v in zip(rows, vals):
+                r["rs_raw"] = float(v)   # 原始相对强度，条件打分要用符号
         else:
             vals = [float(r.get(k, 0.0)) for r in rows]
         zs = _zscore(vals)
