@@ -27,6 +27,12 @@
 | `SETUP.md` | 对接 OKX 的完整操作手册 |
 | `deploy/` | VPS 一键部署：`setup.sh` + systemd + `ctl.sh` |
 | `netcheck.py` | 网络诊断：区分 DNS 污染 / TLS 阻断 / 已连通 |
+| `m15_sig.py` | 15m 多指标共振信号（**回测和实盘共用同一份**：指标/投票/止损/杠杆） |
+| `m15_live.py` | 15m 实盘执行：时间止损 → 保护巡检 → 扫信号开仓 |
+| `watch.py` | 常驻监控：轮询持仓、补止盈止损、推 status.json、15m 收线准点开仓 |
+| `plugins/` | **插件层**：`fast` 加速 / `think` 决策 / `radar` 监控 / `analysis` 分析（见 `plugins/README.md`） |
+| `plugins_test.py` | 插件离线自测（假 API，52 项，不联网不下单） |
+| `bench_fast.py` | 串行 vs 并行取数加速对比（实测 7.4×） |
 
 运行：`python3 data.py && python3 run.py`
 
