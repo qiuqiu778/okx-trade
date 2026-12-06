@@ -1,1 +1,1 @@
-{"updated": "2026-12-06T11:20:30+00:00", "equity": 12.1054, "positions": [{"inst": "ETH-USDT-SWAP", "side": "long", "lev": 50.0, "sz": 0.19, "avg": 1387.38}, {"inst": "SOL-USDT-SWAP", "side": "long", "lev": 50.0, "sz": 0.47, "avg": 59.05}], "max_pos": 10, "rounds": 162, "uptime_min": 81.0}
+{"updated": "2026-12-06T11:25:30+00:00", "equity": 12.1058, "positions": [{"inst": "ETH-USDT-SWAP", "side": "long", "lev": 50.0, "sz": 0.19, "avg": 1387.38}, {"inst": "SOL-USDT-SWAP", "side": "long", "lev": 50.0, "sz": 0.47, "avg": 59.05}], "max_pos": 10, "rounds": 172, "uptime_min": 86.0}
