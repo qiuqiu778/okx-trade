@@ -117,6 +117,28 @@ def status_extra(api, stx, eq, pos):
     return out
 
 
+def attribution(trades):
+    """按类型 / maker / 条件数分组的实盘战绩。样本小就明说，不吹。"""
+    def agg(key_fn):
+        d = {}
+        for t in trades:
+            k = key_fn(t)
+            if k is None:
+                continue
+            a = d.setdefault(str(k), {"n": 0, "w": 0, "pnl": 0.0})
+            a["n"] += 1
+            if (t.get("pnl") or 0) > 0:
+                a["w"] += 1
+            a["pnl"] += float(t.get("pnl") or 0)
+        return {k: {"n": v["n"],
+                    "win": round(v["w"] / v["n"], 3) if v["n"] else None,
+                    "pnl": round(v["pnl"], 4)} for k, v in d.items()}
+    return {"n": len(trades),
+            "by_kind": agg(lambda t: t.get("kind")),
+            "by_fill": agg(lambda t: "maker" if t.get("maker") else "taker"),
+            "by_hits": agg(lambda t: t.get("hits"))}
+
+
 def fee_block(api):
     """最近 24 小时的成交成本：笔数、名义、手续费、maker 占比。
 
@@ -205,6 +227,10 @@ def main():
                       "roi": round(pnl / margin, 4) if margin > 0 else None,
                       "held_min": round((time.time() - float(info.get("t") or time.time())) / 60, 1),
                       "t": int(time.time())}
+                # 把开仓时的证据一起带进成交记录，归因靠它
+                for k in ("hits", "parts", "score", "atr_pct", "oi1h", "maker", "flow"):
+                    if info.get(k) is not None:
+                        tr[k] = info[k]
                 st0.setdefault("trades", []).append(tr)
                 st0["trades"] = st0["trades"][-80:]
                 T.save_state(st0)
@@ -281,6 +307,7 @@ def main():
                     "last_scan": stx.get("last_scan"),
                     "scan_top": stx.get("scan_top"),
                     "flow": stx.get("flow"),
+                    "attr": attribution(stx.get("trades") or []),
                     "maker_skip": stx.get("maker_skip"),
                     **extra,
                 })
