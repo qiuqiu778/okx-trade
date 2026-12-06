@@ -32,7 +32,7 @@
 | `watch.py` | 常驻监控：轮询持仓、补止盈止损、推 status.json、15m 收线准点开仓 |
 | `plugins/` | **插件层**：`fast` 加速 / `think` 决策 / `radar` 监控 / `analysis` 分析（见 `plugins/README.md`） |
 | `plugins_test.py` | 插件离线自测（假 API，52 项，不联网不下单） |
-| `bench_fast.py` | 串行 vs 并行取数加速对比（实测 7.4×） |
+| `bench_fast.py` | 串行 vs 并行取数加速对比（30 币实测 36.2s → 7.8s，4.6×） |
 
 运行：`python3 data.py && python3 run.py`
 
