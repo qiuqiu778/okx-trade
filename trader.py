@@ -29,7 +29,7 @@ STATE_FILE = "state.json"
 CFG = {
     "top_n": 50,
     "margin_pct": 0.05,     # 每单保证金占权益比例
-    "leverage": 5,
+
     "max_pos": 5,           # 同时持仓上限
     "fast": 48,
     "slow": 144,
@@ -264,7 +264,8 @@ def main():
     api = Okx(demo=args.demo)
     log(f"启动 {('模拟盘' if api.demo else '实盘')} / "
         f"{'真实下单' if args.send else 'DRY-RUN'} / 前{CFG['top_n']}币 / "
-        f"每单{CFG['margin_pct']:.0%}保证金×{CFG['leverage']}倍 / 最多{CFG['max_pos']}仓")
+        f"每单{CFG['margin_pct']:.0%}保证金 / 杠杆{CFG['lev_min']}-{CFG['lev_max']}倍自适应 / "
+        f"最多{CFG['max_pos']}仓 / ATR {CFG['tp_atr']:g}:{CFG['sl_atr']:g}")
 
     while True:
         try:
