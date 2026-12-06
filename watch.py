@@ -25,10 +25,10 @@ import universe as U
 from okx import Okx, OkxError
 
 POLL = 30
-ALGO_EVERY = 90
-SIGNAL_EVERY = 300
+ALGO_EVERY = 60
+SIGNAL_EVERY = 180
 STATUS_EVERY = 300      # 每 5 分钟把状态推到仓库 status.json，方便外部实时查看
-ENTRY_EVERY = 300       # 每 5 分钟扫一次信号并开仓（原来是整点才扫）
+ENTRY_EVERY = 180       # 每 3 分钟扫一次信号并开仓（30 个币，再快会拖慢轮询）
 
 
 def push_status(payload):
