@@ -96,15 +96,33 @@ def status_extra(api, stx, eq, pos):
     except Exception as e:
         T.log(f"  风控块组装失败: {type(e).__name__}")
 
-    # 每张仓位实际挂着的止盈止损价：缺一条就是裸仓，止损落在强平外侧等于没挂
+    # 每张仓位实际挂着的止盈止损价：缺一条就是裸仓，止损落在强平外侧等于没挂。
+    # 注意 m15 的止盈是**减仓挂单**（maker 0.02%），不是条件单；只看条件单会把
+    # 有止盈的仓位误报成裸仓（2026-12-07 实盘就误报过 XPL）。所以两处都要查。
     try:
         algos = T.pending_algos(api)
+        try:
+            pend = api.private("GET", "/api/v5/trade/orders-pending",
+                               {"instType": "SWAP"}) or []
+        except Exception:
+            pend = []
+        resting = {}
+        for o in pend:
+            if str(o.get("reduceOnly", "")).lower() == "true":
+                resting.setdefault(o.get("instId"), []).append(o)
         exits, naked = {}, []
         for iid in pos:
             alist = algos.get(iid, [])
+            tp_kind = ""
             tp = next((a.get("tpTriggerPx") for a in alist if a.get("tpTriggerPx")), "")
+            if tp:
+                tp_kind = "algo"
+            else:
+                rs = [o for o in (resting.get(iid) or []) if float(o.get("px") or 0) > 0]
+                if rs:
+                    tp, tp_kind = rs[0].get("px"), "limit"
             sl = next((a.get("slTriggerPx") for a in alist if a.get("slTriggerPx")), "")
-            exits[iid] = {"tp": tp, "sl": sl}
+            exits[iid] = {"tp": tp, "sl": sl, "tp_kind": tp_kind or None}
             if not tp or not sl:
                 naked.append(iid)
         out["exits"] = exits
