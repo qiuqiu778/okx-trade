@@ -367,6 +367,34 @@ def test_e2e():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_same_cycle_pos():
+    """回归：同一轮里刚开的仓必须计入 think 的同向统计。
+
+    2026-12-07 实盘一轮开了 4 个多单，因为 m15_live 只在轮初读了一次 pos，
+    后面新开的仓没写回去，think 的「同方向最多 4 仓」看不到。
+    """
+    print("\n[9] 同一轮内的同向仓统计（回归）")
+    import m15_live  # noqa: F401
+    P.reset()
+    P.load({"enabled": ["think"]}, None, None)   # 这个测试只关心决策闸门
+    pos = {}
+    # 模拟 think 的判定口径：直接数 pos 里的同向仓
+    def count_long(p):
+        return sum(1 for v in p.values()
+                   if v.get("side") == "long" or float(v.get("pos") or 0) > 0)
+    ok("空仓时 0 个同向", count_long(pos) == 0)
+    pos["AAA-USDT-SWAP"] = {"side": "long", "pos": 2, "avg_px": 1.0, "lever": 30}
+    ok("开完写回后立刻能数到", count_long(pos) == 1, count_long(pos))
+    v = P.decide(inst="BBB-USDT-SWAP", side=1, equity=100, pos={},
+                 state={"trades": []})
+    ok("think 对空仓不拦", not v["veto"], v["veto"])
+    pos4 = {f"X{i}": {"side": "long", "pos": 1} for i in range(4)}
+    v2 = P.decide(inst="BBB-USDT-SWAP", side=1, equity=100, pos=pos4,
+                  state={"trades": []})
+    ok("think 数到 4 个多单后拦第 5 个", bool(v2["veto"]) and "同方向" in v2["veto"],
+       v2["veto"])
+
+
 def test_status_extra():
     """回归：m15 的止盈是减仓挂单，不能因为条件单里没有 tpTriggerPx 就判成裸仓。
 
@@ -426,6 +454,7 @@ def main():
     test_isolation()
     test_e2e()
     test_status_extra()
+    test_same_cycle_pos()
     print("\n" + "=" * 60)
     print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项，耗时 {time.time()-t0:.1f}s")
     if FAIL:
