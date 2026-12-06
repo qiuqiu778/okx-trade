@@ -76,8 +76,19 @@ def compute(df, atr_n=14):
             "bar": df.index[-1]}
 
 
-WEIGHTS = {"trend": 0.30, "momentum": 0.22, "structure": 0.16,
-           "volume": 0.10, "rs": 0.22}
+# 4H 看结构，1H 看时机；权重合计 1.0
+WEIGHTS = {"trend": 0.22, "momentum": 0.15, "structure": 0.11,
+           "volume": 0.08, "rs": 0.18, "strend": 0.15, "smomo": 0.11}
+
+
+def short_term(df1h):
+    """短期（1 小时）指标：均线位置 + 近期动量。用于判断进场时机。"""
+    c = df1h["close"]
+    ef = c.ewm(span=12, adjust=False).mean()
+    es = c.ewm(span=48, adjust=False).mean()
+    strend = float(ef.iloc[-1] / es.iloc[-1] - 1.0)
+    smomo = float(c.iloc[-1] / c.iloc[-13] - 1.0) if len(c) > 13 else 0.0
+    return {"strend": strend, "smomo": smomo}
 
 
 def _zscore(vals):
