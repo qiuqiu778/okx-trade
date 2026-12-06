@@ -239,6 +239,7 @@ def current_positions(api):
                                 "lever": float(d.get("lever") or 0),
                                 "mark": float(d.get("markPx") or 0),
                                 "upl": float(d.get("upl") or 0),
+                                "liq": float(d.get("liqPx") or 0),
                                 "margin": float(d.get("margin") or 0)}
     return out
 
