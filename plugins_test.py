@@ -441,6 +441,50 @@ def test_status_extra():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_full_slots_scan():
+    """回归：仓位满/日限额满时也要继续扫描。
+
+    2026-12-07 实盘 6 仓满，m15_live 直接 return，导致 status.json 的
+    last_scan.coins=0、雷达停更（会误报「数据停更」告警）。
+    """
+    print("\n[10] 满仓时仍继续扫描（回归）")
+    tmp = tempfile.mkdtemp(prefix="okxgrid-full-")
+    old_state, old_stop = T.STATE_FILE, T.STOP_FILE
+    T.STATE_FILE, T.STOP_FILE = os.path.join(tmp, "state.json"), os.path.join(tmp, "STOP")
+    try:
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        pool_ids = ["AAA-USDT-SWAP", "BBB-USDT-SWAP", "CCC-USDT-SWAP"]
+        held_ids = [f"HOLD{i}-USDT-SWAP" for i in range(6)]
+        all_ids = pool_ids + held_ids
+
+        class FullApi(FakeApi):
+            def private(self, method, path, params=None, body=None):
+                if path == "/api/v5/account/positions":
+                    return [{"instId": iid, "pos": "2", "avgPx": "100",
+                             "posSide": "long", "lever": "30", "markPx": "100",
+                             "upl": "0", "liqPx": "10", "margin": "1"}
+                            for iid in held_ids]
+                return super().private(method, path, params, body)
+
+        full = FullApi(ids=all_ids, latency=0.0)
+        T.save_state({"pool_day": today, "pool": pool_ids, "pool_sig": "8+22", "pos": {},
+                      "m15_day": today, "m15_n": 0, "hwm": 100.0, "day_start": 100.0})
+        cfg = {**T.CFG, "entry_mode": "m15", "max_pos": 6}
+        cfg["m15"] = {**T.CFG["m15"], "hours": (0, 24), "max_gap_min": 999.0}
+        P.reset()
+        P.load(cfg, full, print)
+        res = m15_live.trade(full, cfg, send=False)
+        st = T.load_state()
+        ok("满仓时不报错、照常返回", isinstance(res, dict) and "need" in res, res)
+        ok("返回的 slots 为 0", res.get("slots") == 0, res.get("slots"))
+        funnel = ((st.get("radar") or {}).get("funnel") or {})
+        ok("漏斗仍然扫描了池子里的币", funnel.get("scanned") == len(pool_ids), funnel)
+        ok("没有开新仓", st.get("m15_n") == 0, st.get("m15_n"))
+    finally:
+        T.STATE_FILE, T.STOP_FILE = old_state, old_stop
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     t0 = time.time()
     print("=" * 60)
@@ -455,6 +499,7 @@ def main():
     test_e2e()
     test_status_extra()
     test_same_cycle_pos()
+    test_full_slots_scan()
     print("\n" + "=" * 60)
     print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项，耗时 {time.time()-t0:.1f}s")
     if FAIL:
