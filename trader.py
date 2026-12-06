@@ -474,7 +474,10 @@ def main():
             if str(e.code) in {"50111", "50113", "50102", "50101"}:
                 return 1
         except Exception as e:
+            import traceback
             log(f"异常 {type(e).__name__}: {e}")
+            for line in traceback.format_exc().strip().splitlines()[-6:]:
+                log(f"    {line}")
             return 1
         if not args.loop:
             return 0
