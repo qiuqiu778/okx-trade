@@ -287,6 +287,43 @@ def pending_algos(api):
     return out
 
 
+def ensure_tpsl(api, pos, meta, send):
+    """每次运行都检查：有仓位却没有条件单，就按均价补挂。"""
+    if not pos or not send:
+        return
+    try:
+        algos = pending_algos(api)
+    except OkxError as e:
+        log(f"  查询条件单失败: {e}")
+        return
+    for iid, p in pos.items():
+        if len(algos.get(iid, [])) or iid not in meta:
+            continue
+        entry = p.get("avg_px") or 0
+        if entry <= 0:
+            continue
+        lev = p.get("lever") or 20
+        sl_pct = min(0.6 / lev, 0.10)
+        long_ = p.get("side") == "long"
+        sl = entry * (1 - sl_pct) if long_ else entry * (1 + sl_pct)
+        tp = entry * (1 + sl_pct * 3) if long_ else entry * (1 - sl_pct * 3)
+        m = meta[iid]
+        sl = rnd_px(sl, m["tickSz"]); tp = rnd_px(tp, m["tickSz"])
+        body = {"instId": iid, "tdMode": "cross",
+                "side": "sell" if long_ else "buy",
+                "ordType": "conditional",
+                "sz": fs(rnd_down(abs(p["pos"]), m["lotSz"])),
+                "tpTriggerPx": fs(tp), "tpOrdPx": "-1",
+                "slTriggerPx": fs(sl), "slOrdPx": "-1", "reduceOnly": "true"}
+        if HEDGE["on"]:
+            body["posSide"] = p.get("side")
+        try:
+            api.private("POST", "/api/v5/trade/order-algo", body=body)
+            log(f"  {iid:20} 裸仓！已补挂 TP {fs(tp)} SL {fs(sl)}")
+        except OkxError as e:
+            log(f"  {iid:20} 裸仓补挂失败: {e}")
+
+
 def sync_exits(api, rows, pos, send):
     """按短期信号和浮盈，动态调整止损。
 
@@ -465,7 +502,12 @@ def run_once(api, cfg, send, pretend=0.0):
 
     # 0b) 池子变化不再强制平仓：老仓位只按信号/止盈止损出场
 
-    # 0) 仓位管理：保本止损 + 短期反向收紧
+    try:
+        ensure_tpsl(api, pos, {r["instId"]: r["meta"] for r in rows}, send)
+    except Exception as e:
+        log(f"止盈止损巡检异常: {type(e).__name__}: {e}")
+
+    # 0) 仓位管理：保本止损
     try:
         sync_exits(api, rows, pos, send)
     except Exception as e:
