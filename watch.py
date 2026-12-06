@@ -28,6 +28,7 @@ POLL = 30
 ALGO_EVERY = 60
 SIGNAL_EVERY = 180
 STATUS_EVERY = 300      # 每 5 分钟把状态推到仓库 status.json，方便外部实时查看
+FEE_EVERY = 1800        # 每 30 分钟统计一次成交成本（多一次接口调用，别太勤）
 ENTRY_EVERY = 180       # 每 3 分钟扫一次信号并开仓（30 个币，再快会拖慢轮询）
 
 
@@ -64,6 +65,79 @@ def push_status(payload):
         T.log(f"  状态推送失败: {type(e).__name__}")
 
 
+def status_extra(api, stx, eq, pos):
+    """状态推送的附加块：风控 / 止盈止损 / 净值曲线。
+
+    每块单独 try——任何一块挂了都不影响老字段，推出去的老数据照样能看。
+    全部只读，不碰仓位。
+    """
+    out = {}
+
+    # 风控：熔断 flag、当日亏损、回撤。以前这些只在 state.json 里，
+     # 手机上完全看不见，规则写了不等于在跑。
+    try:
+        day_start = float(stx.get("day_start") or 0)
+        hwm = float(stx.get("hwm") or 0)
+        out["risk"] = {
+            "halted": stx.get("halted") or "",
+            "day_start": round(day_start, 4) if day_start > 0 else None,
+            "day_loss": round(1 - eq / day_start, 4) if day_start > 0 else None,
+            "hwm": round(hwm, 4) if hwm > 0 else None,
+            "drawdown": round(1 - eq / hwm, 4) if hwm > 0 else None,
+        }
+    except Exception as e:
+        T.log(f"  风控块组装失败: {type(e).__name__}")
+
+    # 每张仓位实际挂着的止盈止损价：缺一条就是裸仓，止损落在强平外侧等于没挂
+    try:
+        algos = T.pending_algos(api)
+        exits, naked = {}, []
+        for iid in pos:
+            alist = algos.get(iid, [])
+            tp = next((a.get("tpTriggerPx") for a in alist if a.get("tpTriggerPx")), "")
+            sl = next((a.get("slTriggerPx") for a in alist if a.get("slTriggerPx")), "")
+            exits[iid] = {"tp": tp, "sl": sl}
+            if not tp or not sl:
+                naked.append(iid)
+        out["exits"] = exits
+        out["naked"] = naked
+    except Exception as e:
+        T.log(f"  止盈止损读取失败: {type(e).__name__}")
+
+    # 净值曲线：每次推送追加一个点，保留最近 288 个（5 分钟一个 = 24 小时）
+    try:
+        hist = list(stx.get("eq_hist") or [])
+        hist.append([int(time.time()), round(eq, 4)])
+        stx["eq_hist"] = hist[-288:]
+        T.save_state(stx)
+        out["equity_hist"] = stx["eq_hist"]
+    except Exception as e:
+        T.log(f"  净值曲线保存失败: {type(e).__name__}")
+
+    return out
+
+
+def fee_block(api):
+    """最近 24 小时的成交成本：笔数、名义、手续费、maker 占比。
+
+    maker 占比是做市挂单有没有真成交的直接证据；fee_bps 是每笔名义的费率。
+    """
+    now = int(time.time())
+    rows = api.private("GET", "/api/v5/trade/fills-history",
+                       {"instType": "SWAP", "limit": "100",
+                        "begin": str((now - 86400) * 1000),
+                        "end": str(now * 1000)})
+    n = len(rows)
+    fee = sum(float(r.get("fee") or 0) for r in rows)
+    gross = sum(abs(float(r.get("fillSz") or 0) * float(r.get("fillPx") or 0)) for r in rows)
+    maker = sum(1 for r in rows if (r.get("execType") or "") == "M")
+    return {"n": n, "capped": n >= 100, "window_min": 1440,
+            "fee": round(fee, 4), "gross": round(gross, 1),
+            "maker": maker, "taker": n - maker,
+            "maker_ratio": round(maker / n, 3) if n else None,
+            "fee_bps": round(-fee / gross * 1e4, 3) if gross > 0 else None}
+
+
 def hb(msg):
     T.log(msg)
 
@@ -89,7 +163,7 @@ def main():
        f"{'真实下单' if enabled else '只监控不下单'}")
     t_start = time.time()
     deadline = t_start + args.max_minutes * 60
-    last_algo = last_signal = last_status = last_entry = 0.0
+    last_algo = last_signal = last_status = last_entry = last_fee = 0.0
     prev_ids = set()
     prev_snap = {}
     rounds = 0
@@ -170,6 +244,13 @@ def main():
                         trades.append(tr)
                 trades = trades[-12:]
                 wins = [t for t in trades if (t.get("pnl") or 0) > 0]
+                extra = status_extra(api, stx, eq, pos)
+                if time.time() - last_fee >= FEE_EVERY:
+                    last_fee = time.time()
+                    try:
+                        extra["fees"] = fee_block(api)
+                    except Exception as e:
+                        hb(f"  手续费统计失败 {type(e).__name__}")
                 push_status({
                     "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     "equity": round(eq, 4),
@@ -185,6 +266,7 @@ def main():
                               "win_rate": round(len(wins) / len(trades), 3) if trades else None,
                               "sum_pnl": round(sum(t.get("pnl") or 0 for t in trades), 4)},
                     "last_scan": stx.get("last_scan"),
+                    **extra,
                 })
 
             # 4) 每 5 分钟扫信号并开仓（实时跟随，不等整点）
