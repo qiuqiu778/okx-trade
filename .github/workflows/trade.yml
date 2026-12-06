@@ -13,7 +13,7 @@ on:
       lev_mode:
         description: "杠杆模式 atr | max"
         required: false
-        default: "atr"
+        default: "max"
 
 concurrency:
   group: okx-trade
@@ -55,10 +55,10 @@ jobs:
           LEVMODE: ${{ github.event.inputs.lev_mode || 'atr' }}
         run: |
           if [ "$TRADE_ENABLED" = "true" ]; then
-            python trader.py --send --confirm-live --lev-mode "${LEVMODE:-atr}"
+            python trader.py --send --confirm-live --lev-mode "${LEVMODE:-max}"
           else
             echo "TRADE_ENABLED 未开启：只扫描信号，不下单"
-            python trader.py --check --pretend-equity "${PRETEND:-0}" --lev-mode "${LEVMODE:-atr}"
+            python trader.py --check --pretend-equity "${PRETEND:-0}" --lev-mode "${LEVMODE:-max}"
           fi
 
       - name: 保存风控状态
