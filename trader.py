@@ -68,6 +68,15 @@ CFG = {
     # 10 秒不成交就转市价，等于白等 10 秒还照付 taker 费。
     # 开了这条就「要么挂成 maker，要么放弃这一笔」，不追价。
     "maker_only": True,
+    # ===== 开仓信号来源 =====
+    # "multi" = 老的 7 因子条件数；"ema_trend" = 4H EMA48/144 交叉（edge_check 之后
+    # 唯一在组合口径下样本内外同号的候选，见 NOTES 2026-12-07 02:45）
+    "entry_mode": "ema_trend",
+    "ema_lev": 5,               # 固定低杠杆：每仓名义 = 权益/6，5 倍下保证金约 3.3%
+    "ema_notional_pct": 1.0 / 6,
+    "ema_sl_pct": 0.08,         # 价格止损 8%（≈ 40% 保证金）
+    "ema_tp_pct": 0.12,         # 价格止盈 12%（≈ 60% 保证金）
+    "ema_hold_h": 24,           # 持满 24 小时无条件平仓（和回测一致）
     # 开仓总闸。2026-12-07 用 edge_check.py 在 6 币 180 天上跑了 2060 笔可执行信号：
     # 毛期望只有 +1.62% 保证金/笔，来回成本 5.60%（0.14% 名义 × 40 倍），
     # 净 -3.98% 保证金/笔，打平需要 58.2% 胜率而实际只有 48.5%。
@@ -1019,6 +1028,19 @@ def run_once(api, cfg, send, pretend=0.0):
             crowded.append(f"{ccy}(多{float(ls):.2f}/主力{float(tp):.2f}/净卖{float(net):.0%})")
     if crowded:
         log(f"  拥挤度警报：{' '.join(crowded)} → 本轮不开新多单")
+
+    # ===== EMA 趋势模式：走独立的一套开平仓逻辑 =====
+    if cfg.get("entry_mode") == "ema_trend":
+        import ema_live
+        res = ema_live.trade(api, rows, cfg, send, log=log)
+        st2 = load_state()
+        st2["last_scan"] = {"t": int(time.time()), "coins": len(rows),
+                            "regime": regime, "avg24": round(avg24, 4),
+                            "cands": res.get("opened", 0), "skips": {},
+                            "slots": res.get("slots", 0), "mode": "ema_trend",
+                            "min_hits": 0, "halt_entries": False}
+        save_state(st2)
+        return
 
     # 2) 开新仓：顺势优先，趋势中性时才做反转单（仓位打折）
     cands = []
