@@ -468,6 +468,7 @@ def main():
                     help="atr=按波动率 | max=拉满上限")
     ap.add_argument("--pretend-equity", type=float, default=0.0)
     ap.add_argument("--min-sizes", action="store_true")
+    ap.add_argument("--close-all", action="store_true", help="平掉全部仓位后退出")
     args = ap.parse_args()
 
     if args.mode:
@@ -481,6 +482,20 @@ def main():
         return 2
 
     api = Okx(demo=args.demo)
+
+    if args.close_all:
+        cfgs = api.private("GET", "/api/v5/account/config")
+        HEDGE["on"] = bool(cfgs) and cfgs[0].get("posMode") == "long_short_mode"
+        pos = current_positions(api)
+        log(f"待平仓 {len(pos)} 个")
+        for iid, p in pos.items():
+            try:
+                api.close_position(iid, pos_side=p.get("side") if HEDGE["on"] else None)
+                log(f"  已平 {iid} {p.get('side','')}")
+            except OkxError as e:
+                log(f"  平仓失败 {iid}: {e}")
+        log("完成")
+        return 0
 
     if args.min_sizes:
         picked, meta, _ = U.universe(api, CFG["top_n"], CFG["allow"])
