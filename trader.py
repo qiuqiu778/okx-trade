@@ -1014,6 +1014,7 @@ def main():
                     help="把杠杆降到上限并按新规则重挂全部止盈止损")
     ap.add_argument("--positions", action="store_true", help="打印持仓明细和强平距离")
     ap.add_argument("--fees", action="store_true", help="统计最近 3 天手续费")
+    ap.add_argument("--close-shorts", action="store_true", help="平掉所有空单后退出")
     args = ap.parse_args()
 
     if args.mode:
@@ -1040,6 +1041,21 @@ def main():
             except OkxError as e:
                 log(f"  平仓失败 {iid}: {e}")
         log("完成")
+        return 0
+
+    if args.close_shorts:
+        pos = current_positions(api)
+        n = 0
+        for iid, p in list(pos.items()):
+            if p["side"] == "short" or p["pos"] < 0:
+                log(f"  平空 {iid} 浮盈 {p.get('upl', 0):+.3f}")
+                try:
+                    api.close_position(iid, pos_side="short" if HEDGE["on"] else None)
+                    mark_closed(iid)
+                    n += 1
+                except OkxError as e:
+                    log(f"    失败: {e}")
+        log(f"已平 {n} 个空单")
         return 0
 
     if args.fees:
