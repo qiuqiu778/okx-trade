@@ -136,11 +136,18 @@ def prep_state(**kw):
 NOW = int(time.time() // 900) * 900 + 60      # 固定「刚收线 1 分钟」的当前时刻
 
 
-def canned_signal(side=1, score=6.0, lag_min=1.0, bar_ts=None):
+def canned_signal(side=1, score=6.0, lag_min=1.0, bar_ts=None,
+                  blocked="", ok=True, need=6):
+    """伪造 S.evaluate 的返回值（m15_live 现在按 evaluate 的 ok/blocked 判定）。
+
+    N2 之后信号判定统一走 S.evaluate：它既给出信号，也给出「被哪道闸挡住」，
+    雷达插件靠这个做归因。所以冒烟测试伪造的也是 evaluate 的形状。
+    """
     # 信号 bar 开始时间；lag_min = 这根 bar 收盘后过了多少分钟
     bar_ts = bar_ts or (NOW - int(lag_min * 60) - 900)
-    return {"side": side, "score": side * score, "valid": 6, "atr": PRICE * 0.008,
-            "atr_pct": 0.008, "bar_ts": bar_ts,
+    return {"ok": ok, "blocked": blocked, "side": side, "score": side * score,
+            "valid": 6, "need": need, "atr": PRICE * 0.008, "atr_pct": 0.008,
+            "bar_ts": bar_ts,
             "bar_close_utc": time.strftime("%Y-%m-%d %H:%M", time.gmtime(bar_ts)),
             "price": PRICE, "adx": 30.0, "vol_r": 1.5,
             "detail": {"EMA12/48": 1, "MACD": 1, "RSI": 1, "ADX方向": 1,
@@ -159,8 +166,8 @@ def main():
     cfg = dict(trader.CFG)
     cfg["m15"] = {**S.P, "risk_pct": 0.004}
 
-    orig = S.last_signal
-    real_sig = orig
+    orig_eval = S.evaluate
+    real_sig = S.last_signal
 
     print("=" * 70)
     print("0) 指标代码能跑通（真实 m15_sig，不 mock）")
@@ -173,7 +180,7 @@ def main():
 
     print("\n1) 信号 → 开多仓 + 止损条件单 + 止盈挂单")
     prep_state()
-    S.last_signal = lambda f, c: canned_signal(1)
+    S.evaluate = lambda f, c: canned_signal(1)
     api = FakeOkx()
     res = m15_live.trade(api, cfg, send=True, now=NOW)
     check("开仓 1 笔", res["opened"] == 1, res)
@@ -195,7 +202,7 @@ def main():
 
     print("\n3) 信号已过期（收盘 30 分钟）→ 不追")
     prep_state(m15_seen={})
-    S.last_signal = lambda f, c: canned_signal(1, lag_min=30)
+    S.evaluate = lambda f, c: canned_signal(1, lag_min=30)
     api3 = FakeOkx()
     res3 = m15_live.trade(api3, cfg, send=True, now=NOW)
     check("没有开仓", res3["opened"] == 0, res3)
@@ -204,7 +211,7 @@ def main():
     prep_state(pos={"ARB-USDT-SWAP": {"t": int(time.time() - 25 * 3600),
                                       "strategy": "m15", "sl_pct": 0.008,
                                       "tp_pct": 0.024}})
-    S.last_signal = lambda f, c: None
+    S.evaluate = lambda f, c: canned_signal(ok=False, blocked="票数不足")
     api4 = FakeOkx()
     api4.pos["ARB-USDT-SWAP"] = {"instId": "ARB-USDT-SWAP", "pos": "5", "posSide": "net",
                                  "avgPx": f"{PRICE}", "markPx": f"{PRICE}",
@@ -230,7 +237,7 @@ def main():
 
     print("\n6) 最小下单额太大（BTC 46U > 目标 6.5U）→ 跳过，不发单")
     prep_state(pool=["BTC-USDT-SWAP"])
-    S.last_signal = lambda f, c: canned_signal(1)
+    S.evaluate = lambda f, c: canned_signal(1)
     api6 = FakeOkx()
     res6 = m15_live.trade(api6, cfg, send=True, now=NOW)
     check("跳过", res6["opened"] == 0, res6)
@@ -269,7 +276,7 @@ def main():
 
     print("\n10) 今日已开 6 笔 → 达上限不再开")
     prep_state(m15_n=6)
-    S.last_signal = lambda f, c: canned_signal(1)
+    S.evaluate = lambda f, c: canned_signal(1)
     api10 = FakeOkx()
     res10 = m15_live.trade(api10, cfg, send=True, now=NOW)
     check("没开仓", res10["opened"] == 0, res10)
@@ -280,20 +287,20 @@ def main():
     api11.pending = [{"instId": "ARB-USDT-SWAP", "ordId": "o9", "reduceOnly": "true"}]
     api11.algos = [{"instId": "ARB-USDT-SWAP", "algoId": "a9", "sz": "5",
                     "slTriggerPx": "0.1"}]
-    S.last_signal = lambda f, c: None
+    S.evaluate = lambda f, c: canned_signal(ok=False, blocked="票数不足")
     m15_live.trade(api11, cfg, send=True, now=NOW)
     check("清掉了残留挂单", not api11.pending, api11.pending)
     check("清掉了残留条件单", not api11.algos, api11.algos)
 
     print("\n12) DRY-RUN（send=False）→ 一个真单都不发")
     prep_state()
-    S.last_signal = lambda f, c: canned_signal(1)
+    S.evaluate = lambda f, c: canned_signal(1)
     api12 = FakeOkx()
     res12 = m15_live.trade(api12, cfg, send=False, now=NOW)
     check("没有下单", len(api12.orders) == 0, len(api12.orders))
     check("有计划输出", res12["opened"] == 0)
 
-    S.last_signal = orig
+    S.evaluate = orig_eval
     print("=" * 70)
     print("全部通过" if ok else "有失败项，先修再上实盘")
     return 0 if ok else 1
