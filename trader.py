@@ -142,7 +142,8 @@ def current_positions(api):
             continue
         if abs(pos) > 0:
             out[d["instId"]] = {"pos": pos, "avg_px": float(d.get("avgPx") or 0),
-                                "side": d.get("posSide", "net")}
+                                "side": d.get("posSide", "net"),
+                                "lever": float(d.get("lever") or 0)}
     return out
 
 
@@ -359,7 +360,19 @@ def run_once(api, cfg, send, pretend=0.0):
         log(f"  {r['instId']:20} {r['price']:>13,.4f} score {sc} "
             f"ATR {r['atr']/r['price']:5.2%} {'→ 多' if sig>0 else ('→ 空' if sig<0 else '→ 观望')}")
 
-    # 0a) 池外的仓位（被类型过滤或跌出前 N）→ 平掉
+    # 0a) 杠杆不达标的仓位 → 平掉，下一轮按新杠杆重建
+    for iid, p in list(pos.items()):
+        lv = p.get("lever") or 0
+        if lv and lv < cfg["lev_min"]:
+            log(f"  {iid:20} 当前 {lv:g}x < 下限 {cfg['lev_min']}x → 平仓重建")
+            if send:
+                try:
+                    api.close_position(iid, pos_side=p.get("side") if HEDGE["on"] else None)
+                    pos.pop(iid, None)
+                except OkxError as e:
+                    log(f"    平仓失败: {e}")
+
+    # 0b) 池外的仓位（被类型过滤或跌出前 N）→ 平掉
     universe_ids = {r["instId"] for r in rows}
     for iid, p in list(pos.items()):
         if iid not in universe_ids:
