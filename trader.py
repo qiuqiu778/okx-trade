@@ -265,6 +265,7 @@ def plan_trade(row, equity, cfg):
     tp = rnd_px(price + sig * tp_dist, meta["tickSz"])
     sl = rnd_px(price - sig * sl_dist, meta["tickSz"])
     return {"sz": sz, "sig": sig, "tp": tp, "sl": sl, "lev": lev,
+            "sl_dist": sl_dist, "tp_dist": tp_dist,
             "notional": notional, "margin": notional / lev}, ""
 
 
@@ -325,24 +326,70 @@ def sync_exits(api, rows, pos, send):
 
 
 def open_position(api, row, t, cfg):
+    """两步下单：先市价成交，再按真实成交价挂止盈止损。
+
+    一步挂 attachAlgoOrds 在 100 倍杠杆下会失败——止损只有 0.6%，
+    滑点一抖动止损价就跑到开仓价另一侧，OKX 直接拒单（51050/51051/51053）。
+    """
     iid = row["instId"]
+    meta = row["meta"]
     try:
         api.set_leverage(iid, t["lev"], "cross")
     except OkxError as e:
-        log(f"  {iid} 设置杠杆失败: {e}")
+        log(f"    {iid} 设置杠杆失败: {e}")
+
     side = "buy" if t["sig"] > 0 else "sell"
-    # 每单必带止盈止损
-    body = {
-        "instId": iid, "tdMode": "cross", "side": side,
-        "ordType": "market", "sz": f"{t['sz']:g}",
-        "attachAlgoOrds": [{
-            "tpTriggerPx": f"{t['tp']:g}", "tpOrdPx": "-1",
-            "slTriggerPx": f"{t['sl']:g}", "slOrdPx": "-1",
-        }],
-    }
-    if HEDGE["on"]:
-        body["posSide"] = "long" if t["sig"] > 0 else "short"
+    pos_side = ("long" if t["sig"] > 0 else "short") if HEDGE["on"] else None
+    body = {"instId": iid, "tdMode": "cross", "side": side,
+            "ordType": "market", "sz": f"{t['sz']:g}"}
+    if pos_side:
+        body["posSide"] = pos_side
     api.private("POST", "/api/v5/trade/order", body=body)
+
+    # 拿真实成交均价
+    entry = 0.0
+    for _ in range(4):
+        time.sleep(0.6)
+        p = current_positions(api).get(iid)
+        if p and p["avg_px"] > 0:
+            entry = p["avg_px"]
+            break
+    if entry <= 0:
+        log(f"    {iid} 拿不到成交价，无法挂止盈止损")
+        return False
+
+    sl = rnd_px(entry - t["sig"] * t["sl_dist"], meta["tickSz"])
+    tp = rnd_px(entry + t["sig"] * t["tp_dist"], meta["tickSz"])
+    # 防御：万一算出来仍在错误一侧，就按成交价放大 0.3% 兜底
+    pad = entry * 0.003
+    if t["sig"] > 0:
+        sl = min(sl, rnd_px(entry - pad, meta["tickSz"]))
+        tp = max(tp, rnd_px(entry + pad, meta["tickSz"]))
+    else:
+        sl = max(sl, rnd_px(entry + pad, meta["tickSz"]))
+        tp = min(tp, rnd_px(entry - pad, meta["tickSz"]))
+
+    algo = {
+        "instId": iid, "tdMode": "cross",
+        "side": "sell" if t["sig"] > 0 else "buy",
+        "ordType": "conditional", "sz": f"{t['sz']:g}",
+        "tpTriggerPx": f"{tp:g}", "tpOrdPx": "-1",
+        "slTriggerPx": f"{sl:g}", "slOrdPx": "-1",
+        "reduceOnly": "true",
+    }
+    if pos_side:
+        algo["posSide"] = pos_side
+    try:
+        api.private("POST", "/api/v5/trade/order-algo", body=algo)
+        log(f"    成交 {entry:.6g} → TP {tp:.6g} SL {sl:.6g}")
+    except OkxError as e:
+        log(f"    {iid} 止盈止损挂单失败: {e} → 立即平仓保命")
+        try:
+            api.close_position(iid, pos_side=pos_side)
+        except OkxError as e2:
+            log(f"    平仓也失败: {e2}")
+        return False
+    return True
 
 
 def run_once(api, cfg, send, pretend=0.0):
