@@ -168,21 +168,30 @@ def plan_trade(row, equity, cfg):
     lev = base * (1 + cfg["lev_boost"] * strength)
     lev = int(round(max(cfg["lev_min"], min(cfg["lev_max"], lev))))
 
-    # 仓位：每次重新按当前权益算 5%
+    # 仓位：每次重新按当前权益算 5% 保证金
     margin = equity * cfg["margin_pct"]
-    notional = margin * lev
-    ct = notional / (price * meta["ctVal"])
-    sz = rnd_down(ct, meta["lotSz"])
-    if sz < meta["minSz"]:
-        need = meta["minSz"] * meta["ctVal"] * price
-        return None, f"名义 {sz*meta['ctVal']*price:.2f} < 最小 {need:.2f} USDT"
+    need_n = meta["minSz"] * meta["ctVal"] * price
+
+    def size_with(lv):
+        n = margin * lv
+        q = rnd_down(n / (price * meta["ctVal"]), meta["lotSz"])
+        return q, q * meta["ctVal"] * price
+
+    sz, notional = size_with(lev)
+    if notional + 1e-9 < need_n:
+        # 小账户够不到最小下单额：抬杠杆去够，但止损必须仍在强平线内侧
+        lev_need = int(np.ceil(need_n / margin))
+        if lev_need <= cfg["lev_max"] and sl_pct * lev_need <= 0.9:
+            lev = max(lev, lev_need)
+            sz, notional = size_with(lev)
+        if notional + 1e-9 < need_n:
+            return None, f"5%保证金在{cfg['lev_max']}x下仍不够最小{need_n:.2f}U"
 
     sig = signal_of(row["score"], cfg)
     tp = rnd_px(price + sig * tp_dist, meta["tickSz"])
     sl = rnd_px(price - sig * sl_dist, meta["tickSz"])
     return {"sz": sz, "sig": sig, "tp": tp, "sl": sl, "lev": lev,
-            "notional": sz * meta["ctVal"] * price,
-            "margin": sz * meta["ctVal"] * price / lev}, ""
+            "notional": notional, "margin": notional / lev}, ""
 
 
 def open_position(api, row, t, cfg):
