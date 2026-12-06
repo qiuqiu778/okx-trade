@@ -1,1 +1,1 @@
-{"updated": "2026-12-06T14:04:10+00:00", "equity": 11.3335, "positions": [], "max_pos": 10, "rounds": 0, "uptime_min": 0.1, "recent_trades": [], "stats": {"n": 0, "wins": 0, "win_rate": null, "sum_pnl": 0}, "last_scan": null}
+{"updated": "2026-12-06T14:09:36+00:00", "equity": 11.2147, "positions": [], "max_pos": 10, "rounds": 11, "uptime_min": 5.5, "recent_trades": [], "stats": {"n": 0, "wins": 0, "win_rate": null, "sum_pnl": 0}, "last_scan": {"t": 1796565863, "coins": 10, "cands": 4, "skips": {"冷却中": 4, "波动过大": 2}, "slots": 6}}
