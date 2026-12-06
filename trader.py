@@ -246,12 +246,14 @@ def current_positions(api):
 def get_pool(api, cfg, st):
     """池子每天只重建一次，日内固定，避免按小时换手。"""
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    if st.get("pool_day") == today and st.get("pool"):
+    sig = f"{cfg['n_major']}+{cfg['n_alt']}"
+    if st.get("pool_day") == today and st.get("pool") and st.get("pool_sig") == sig:
         log(f"沿用今日池子（{today}）：{len(st['pool'])} 个")
         return st["pool"], {}
     picked, _meta, dropped = U.pick_pool(api, cfg["n_major"], cfg["n_alt"], cfg["allow"])
     ids = [r["instId"] for r in picked]
     st["pool_day"] = today
+    st["pool_sig"] = sig
     st["pool"] = ids
     save_state(st)
     log(f"重建今日池子（{today}）：{len(ids)} 个  过滤掉 {dropped}")
