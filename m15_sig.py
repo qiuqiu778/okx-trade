@@ -114,48 +114,79 @@ def vote_matrix(f):
     return np.nan_to_num(M, nan=0.0)
 
 
-def last_signal(f, cfg=None):
-    """对最后一根**已收线**的 bar 做判断。返回 dict 或 None。
+def evaluate(f, cfg=None):
+    """对最后一根已收线 bar 做完整判定，**并且把「被哪一道闸挡住」也说出来**。
 
-    返回的 detail 里带每个指标的票，日志/状态里能看出「到底几个指标同意」。
+    为什么不再直接返回 None：信号是黑的，只看得到「候选 0 个」。
+    雷达插件要统计「30 个币各自卡在哪」，所以这里把 failed gate 的名字带出来。
+    返回 dict（永远不返回 None），字段：
+      ok / blocked / side / score / valid / need / detail / adx / atr / atr_pct / ...
+    blocked 取值：数据不足 / 票数不足 / ADX<25 / 4H方向不符 / 时段外 / ATR异常 / 波动过大
     """
     cfg = {**P, **(cfg or {})}
-    if len(f) < 250:
-        return None
+    need = int(cfg["need"])
+    ev = {"ok": False, "blocked": "", "side": 0, "score": 0.0, "valid": 0,
+          "need": need, "detail": {}, "adx": None, "vol_r": None,
+          "atr": None, "atr_pct": None, "bar_ts": None, "price": None,
+          "bar_close_utc": ""}
+    if f is None or len(f) < 250:
+        ev["blocked"] = "数据不足"
+        return ev
     M = vote_matrix(f)
     i = -1
     score = float(M[:, i].sum())
     valid = int((M[:, i] != 0).sum())
     side = 0
-    if score >= cfg["need"] and valid >= cfg["min_valid"]:
+    if score >= need and valid >= cfg["min_valid"]:
         side = 1
-    elif score <= -cfg["need"] and valid >= cfg["min_valid"]:
+    elif score <= -need and valid >= cfg["min_valid"]:
         side = -1
+    ev.update({"score": score, "valid": valid, "side": side,
+               "detail": {VOTE_NAMES[k]: int(M[k, i]) for k in range(len(VOTE_NAMES))},
+               "adx": float(f["adx"].iloc[i]), "vol_r": float(f["vol_r"].iloc[i]),
+               "atr": float(f["atr"].iloc[i]), "atr_pct": float(f["atr_pct"].iloc[i]),
+               "bar_ts": int(f.index[i].timestamp()),
+               "bar_close_utc": f.index[i].strftime("%Y-%m-%d %H:%M"),
+               "price": float(f["c"].iloc[i])})
     if side == 0:
-        return None
-    adx = float(f["adx"].iloc[i])
-    if adx <= cfg["adx_min"]:
-        return None
+        ev["blocked"] = "票数不足"
+        return ev
+    # 闸门顺序 = 历史回测验证过的顺序，改顺序不影响结果，只影响「归因归到哪一条」
+    if ev["adx"] <= cfg["adx_min"]:
+        ev["blocked"] = "ADX<25"
+        return ev
     if cfg["htf4_align"]:
         h4 = float(f["htf4"].iloc[i])
         if (side > 0 and h4 <= 0) or (side < 0 and h4 >= 0):
-            return None
+            ev["blocked"] = "4H方向不符"
+            return ev
     if cfg.get("hours"):
         hr = f.index[i].hour
         if not (cfg["hours"][0] <= hr < cfg["hours"][1]):
-            return None
-    atr = float(f["atr"].iloc[i])
-    atr_pct = float(f["atr_pct"].iloc[i])
+            ev["blocked"] = "时段外"
+            return ev
+    atr, atr_pct = ev["atr"], ev["atr_pct"]
     if not np.isfinite(atr) or atr <= 0 or not np.isfinite(atr_pct) or atr_pct <= 0:
-        return None
+        ev["blocked"] = "ATR异常"
+        return ev
     if atr_pct > 0.03:      # 太妖的币，0.4~1.2% 的止损等于送
+        ev["blocked"] = "波动过大"
+        return ev
+    ev["ok"] = True
+    return ev
+
+
+def last_signal(f, cfg=None):
+    """对最后一根**已收线**的 bar 做判断。返回 dict 或 None。
+
+    返回的 detail 里带每个指标的票，日志/状态里能看出「到底几个指标同意」。
+    需要「为什么没成立」时用 evaluate()。
+    """
+    ev = evaluate(f, cfg)
+    if not ev.get("ok"):
         return None
-    detail = {VOTE_NAMES[k]: int(M[k, i]) for k in range(len(VOTE_NAMES))}
-    return {"side": side, "score": score, "valid": valid, "atr": atr,
-            "atr_pct": atr_pct, "bar_ts": int(f.index[i].timestamp()),
-            "bar_close_utc": f.index[i].strftime("%Y-%m-%d %H:%M"),
-            "price": float(f["c"].iloc[i]), "detail": detail,
-            "adx": adx, "vol_r": float(f["vol_r"].iloc[i])}
+    return {k: ev[k] for k in ("side", "score", "valid", "atr", "atr_pct", "bar_ts",
+                               "bar_close_utc", "price", "detail", "adx", "vol_r")}
 
 
 def plan(side, price, atr_pct, equity, meta, cfg=None):
