@@ -48,8 +48,8 @@ CFG = {
     "w_alt": {"trend": 0.15, "momentum": 0.20, "structure": 0.10,
               "volume": 0.13, "rs": 0.15, "strend": 0.17, "smomo": 0.10},
     "max_pos": 10,          # 最多同时持仓
-    "reentry_cool_min": 45, # 同一个币平仓后 45 分钟内不再进（防来回打）
-    "min_hold_min": 20,     # 信号反转也要先持有 20 分钟，否则 5 分钟内来回开平
+    "reentry_cool_min": 90, # 同一个币平仓后 90 分钟内不再进（手续费吃人）
+    "min_hold_min": 45,     # 信号反转也要先持有 45 分钟，否则手续费吃光
     "margin_pct": 0.05,     # 每单保证金 = 权益 × 5%（用户硬上限，实际常更低）
     "lev_stop_frac": 0.40,  # 止损打满 = 保证金的 40%
     "lev_min": 30,
@@ -676,11 +676,47 @@ def open_position(api, row, t, cfg):
 
     side = "buy" if t["sig"] > 0 else "sell"
     pos_side = ("long" if t["sig"] > 0 else "short") if HEDGE["on"] else None
-    body = {"instId": iid, "tdMode": "cross", "side": side,
-            "ordType": "market", "sz": fs(t["sz"])}
-    if pos_side:
-        body["posSide"] = pos_side
-    api.private("POST", "/api/v5/trade/order", body=body)
+
+    # 先试「做市挂单」：post_only 限价挂在买一/卖一，手续费 0.02% 而不是 0.05%。
+    # 挂 10 秒没成交（或交易所拒单）就撤掉转市价，绝不干等。
+    filled_by_maker = False
+    try:
+        tk = api.public("/api/v5/market/ticker", {"instId": iid})
+        if tk:
+            bid, ask = float(tk[0].get("bidPx") or 0), float(tk[0].get("askPx") or 0)
+            px = bid if t["sig"] > 0 else ask
+            if px > 0:
+                body = {"instId": iid, "tdMode": "cross", "side": side,
+                        "ordType": "post_only", "sz": fs(t["sz"]), "px": fs(px)}
+                if pos_side:
+                    body["posSide"] = pos_side
+                r = api.private("POST", "/api/v5/trade/order", body=body)
+                oid = (r[0] or {}).get("ordId") if r else None
+                if oid:
+                    for _ in range(10):
+                        time.sleep(1)
+                        p = current_positions(api).get(iid)
+                        if p and abs(p["pos"]) >= t["sz"] * 0.99:
+                            filled_by_maker = True
+                            break
+                    if not filled_by_maker:
+                        log(f"    {iid} 做市挂单 10 秒未成交 → 撤单转市价")
+                        try:
+                            api.private("POST", "/api/v5/trade/cancel-order",
+                                        body={"instId": iid, "ordId": oid})
+                        except OkxError:
+                            pass
+    except Exception as e:
+        log(f"    {iid} 做市挂单失败（转市价）: {type(e).__name__}")
+
+    if not filled_by_maker:
+        body = {"instId": iid, "tdMode": "cross", "side": side,
+                "ordType": "market", "sz": fs(t["sz"])}
+        if pos_side:
+            body["posSide"] = pos_side
+        api.private("POST", "/api/v5/trade/order", body=body)
+    else:
+        log(f"    {iid} 做市成交（省手续费）")
 
     # 拿真实成交均价
     entry = 0.0
