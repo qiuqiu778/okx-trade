@@ -497,6 +497,7 @@ def main():
     ap.add_argument("--min-sizes", action="store_true")
     ap.add_argument("--close-all", action="store_true", help="平掉全部仓位后退出")
     ap.add_argument("--pool", action="store_true", help="打印当前币种池后退出")
+    ap.add_argument("--fills", action="store_true", help="打印最近成交后退出")
     args = ap.parse_args()
 
     if args.mode:
@@ -523,6 +524,16 @@ def main():
             except OkxError as e:
                 log(f"  平仓失败 {iid}: {e}")
         log("完成")
+        return 0
+
+    if args.fills:
+        rows = api.private("GET", "/api/v5/trade/fills",
+                           {"instType": "SWAP", "limit": "40"})
+        log(f"最近 {len(rows)} 笔成交")
+        for r in rows:
+            ts = datetime.fromtimestamp(int(r["ts"]) / 1000, timezone.utc)
+            log(f"  {ts:%m-%d %H:%M:%S} {r['instId']:20} {r['side']:5} "
+                f"sz={r['sz']:>9} px={r['fillPx']:>12}  {r.get('fillTime','')}")
         return 0
 
     if args.pool:
