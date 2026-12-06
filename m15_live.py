@@ -6,19 +6,29 @@
   2. 多指标同时满足：m15_sig 里 7 个指标投票，要求 **6 个同向**；
      而且 4H 方向必须一致、ADX>25、ATR 不能太离谱、只在 UTC 12-22 交易。
   3. 杠杆 30~75：杠杆由止损宽度反推（lev = 0.30 / 止损%），夹在 [30,75]，
-     这样「止损打掉 = 保证金 30%」，离强平（1/lev）永远还有 2 倍以上距离。
+      这样「止损打掉 = 保证金 30%」，离强平（1/lev）永远还有 2 倍以上距离。
   4. 止盈止损必须做好：plan() 必须同时给出止盈和止损才允许下单；
-     开仓后立刻挂止盈 + 止损，**止盈用挂单（maker 0.02%，不是市价 0.05%）**，
-     挂不上就立即平仓；每轮巡检缺哪条补哪条，并对已平仓的币清理残留挂单。
+      开仓后立刻挂止盈 + 止损，**止盈用挂单（maker 0.02%，不是市价 0.05%）**，
+      挂不上就立即平仓；每轮巡检缺哪条补哪条，并对已平仓的币清理残留挂单。
 
 出场：止盈 3R / 止损 2.5×ATR / 持满 24 小时无条件平仓。
+
+插件接入点（见 plugins/）：
+  - fast    并行抓 15m/1H/4H（原来每个币 3 次串行请求，现在一次并行）+ K 线缓存
+  - think   开单前闸门：滚动期望 / 同向相关 / 单币失效；震荡市把门槛提到 7/7
+  - radar   记录每个币被哪道闸挡住、近失机会、回访
+  - analysis 平仓后归因（在 watch.py 的推送里）
+  所有插件都是**可选**的：关掉任何一个，这里的代码都会退回原来的直算路径。
 """
 import time
 
 import m15_sig as S
+import plugins as P
 import trader as T
 import universe as U
 from okx import OkxError
+
+SCAN_SPECS = (("15m", 300), ("1H", 200), ("4H", 120))
 
 
 def _log(log, msg):
@@ -32,6 +42,63 @@ def _dirs(api, iid):
     h1 = S.dir_from(d1, 20, 50) if len(d1) >= 60 else 0.0
     h4 = S.dir_from(d4, 12, 48) if len(d4) >= 60 else 0.0
     return h1, h4
+
+
+def _load_frames(api, ids, fast=None):
+    """取所有币的 15m/1H/4H。
+
+    有 fast 插件时：线程池并行 + 缓存到下一根收线（30 币 × 3 周期 ≈ 3~5 秒）。
+    没有时：退回串行（行为和改动前一致，只是慢）。
+    """
+    if fast is not None:
+        return fast.fetch_all(api, ids, SCAN_SPECS)
+    out = {}
+    for iid in ids:
+        row = {}
+        for bar, n in SCAN_SPECS:
+            try:
+                row[bar] = api.candles(iid, bar, n)
+            except Exception as e:
+                row[bar] = e
+        out[iid] = row
+    return out
+
+
+def _dirs_of(frames_row):
+    """从已经抓好的 K 线算 1H / 4H 方向（0 = 数据不够，不参与）。"""
+    d1, d4 = frames_row.get("1H"), frames_row.get("4H")
+    h1 = S.dir_from(d1, 20, 50) if hasattr(d1, "columns") and len(d1) >= 60 else 0.0
+    h4 = S.dir_from(d4, 12, 48) if hasattr(d4, "columns") and len(d4) >= 60 else 0.0
+    return h1, h4
+
+
+# ---------------- 大盘宽度 ----------------
+def _breadth(api, ids, fast=None):
+    """一次 tickers 请求算大盘状态；fast 没加载时也走同一条路（只是多 1 次请求）。"""
+    if fast is not None:
+        return fast.breadth(ids=ids)
+    rows = api.public("/api/v5/market/tickers", {"instType": "SWAP"}) or []
+    rets = {}
+    for t in rows:
+        iid = t.get("instId", "")
+        if iid not in ids:
+            continue
+        try:
+            last, op = float(t.get("last") or 0), float(t.get("open24h") or 0)
+        except (TypeError, ValueError):
+            continue
+        if last > 0 and op > 0:
+            rets[iid] = last / op - 1
+    if not rets:
+        return {"avg24": 0.0, "up_ratio": 0.5, "n": 0, "regime": "中性", "rets": {}}
+    avg = sum(rets.values()) / len(rets)
+    up = sum(1 for x in rets.values() if x > 0) / len(rets)
+    regime = "中性"
+    if avg >= 0.025 and up >= 0.65:
+        regime = "普涨"
+    elif avg <= -0.025 and up <= 0.35:
+        regime = "普跌"
+    return {"avg24": avg, "up_ratio": up, "n": len(rets), "regime": regime, "rets": rets}
 
 
 # ---------------- 平仓 / 挂单 ----------------
@@ -193,9 +260,12 @@ def trade(api, cfg, send, log=None, now=None):
     now = float(now if now is not None else time.time())   # 测试可以注入固定时间
     hold_sec = float(mc["hold_bars"]) * 900.0
     st = T.load_state()
+    P.attach_state(st)
     held = st.get("pos") or {}
     pos = T.current_positions(api)
     opened = closed = 0
+    fast = P.get("fast")
+    P.emit("cycle_start", now=now)
 
     # ---- 1) 持满 24 小时 → 时间止损 ----
     for iid, p in list(pos.items()):
@@ -215,7 +285,7 @@ def trade(api, cfg, send, log=None, now=None):
             closed += 1
 
     # ---- 2) 保护巡检 + 残留清理 ----
-    meta = U.swap_meta(api)
+    meta = fast.meta(api) if fast is not None else U.swap_meta(api)
     try:
         _repair(api, pos, held, meta, send, log)
         _cleanup_flat(api, pos, send, log)
@@ -233,9 +303,12 @@ def trade(api, cfg, send, log=None, now=None):
     if st.get("m15_day") != today:
         st["m15_day"], st["m15_n"] = today, 0
         T.save_state(st)
+    st["m15_cap"] = int(mc["max_trades_day"])
     left_today = int(mc["max_trades_day"]) - int(st.get("m15_n") or 0)
     if left_today <= 0:
         _log(log, f"  今日已开 {st.get('m15_n')} 笔，达到上限 {mc['max_trades_day']} → 不再开仓")
+        P.emit("cycle_end", need=int(mc["need"]), frames={}, state=st, now=now)
+        T.save_state(st)
         return {"opened": 0, "closed": closed, "slots": slots}
 
     equity = api.balance_usdt()
@@ -244,28 +317,47 @@ def trade(api, cfg, send, log=None, now=None):
     if not ids:
         _log(log, "  池子为空")
         return {"opened": 0, "closed": closed, "slots": slots}
-    _log(log, f"  扫 {len(ids)} 个币的 15m 信号（门槛：{mc['need']}/7 指标同向）")
+
+    # 大盘宽度：1 次 tickers。既给决策插件用（震荡市提门槛），也给日志。
+    breadth = _breadth(api, set(ids), fast)
+    need, nd_why = P.need(int(mc["need"]), breadth)
+    if need != int(mc["need"]):
+        _log(log, f"  决策插件调整门槛：{int(mc['need'])}/7 → {need}/7  {'；'.join(nd_why)}")
+    mc = {**mc, "need": need}
+    _log(log, f"  扫 {len(ids)} 个币的 15m 信号（门槛：{need}/7 指标同向，"
+              f"大盘 {breadth['regime']}）")
+
+    # 并行抓 K 线（fast 插件）；一次拿全 15m/1H/4H
+    t0 = time.time()
+    frames = _load_frames(api, ids, fast)
+    dt = time.time() - t0
+    if fast is not None:
+        _log(log, f"  并行取数 {len(ids)} 币 × 3 周期：{dt*1000:.0f} ms"
+                  f"（缓存命中 {fast.cache.hit} / 未命中 {fast.cache.miss}）")
 
     seen = st.get("m15_seen") or {}
     cands = []
     for iid in ids:
         if iid in pos:
             continue
+        row = frames.get(iid) or {}
+        df = row.get("15m")
+        if not hasattr(df, "columns") or len(df) < 260:
+            continue
         try:
-            h1, h4 = _dirs(api, iid)
+            h1, h4 = _dirs_of(row)
             if h1 == 0 or h4 == 0:
                 continue
-            df = api.candles(iid, "15m", 300)
-            if len(df) < 260:
-                continue
             f = S.build(df, htf=h1, htf4=h4)
-            sig = S.last_signal(f, mc)
+            ev = S.evaluate(f, mc)
         except Exception as e:
-            _log(log, f"    {iid} 取数/计算失败 {type(e).__name__}")
+            _log(log, f"    {iid} 计算失败 {type(e).__name__}")
             continue
-        if not sig:
+        P.emit("candidate", inst=iid, ev=ev, frames=frames, ret24=breadth["rets"].get(iid),
+               now=now)
+        if not ev.get("ok"):
             continue
-        bar_ts = sig["bar_ts"]
+        bar_ts = ev["bar_ts"]
         if seen.get(iid) == bar_ts:
             continue                       # 这根 bar 已经处理过
         lag = now - (bar_ts + 900)         # 信号 bar 收盘到现在过了多久
@@ -274,25 +366,45 @@ def trade(api, cfg, send, log=None, now=None):
         if lag > float(mc["max_gap_min"]) * 60:
             _log(log, f"    {iid:20} 信号已过期 {lag/60:.0f} 分钟 → 不追")
             continue
-        cands.append((abs(sig["score"]), iid, sig, df))
+        cands.append((abs(ev["score"]), iid, ev, df))
+
+    # 一轮结束：把漏斗/近失交给雷达插件（它负责写 state["radar"]）
+    P.emit("cycle_end", need=need, frames=frames, state=st, now=now)
+    T.save_state(st)
 
     cands.sort(key=lambda x: -x[0])
     if not cands:
         _log(log, "  本轮没有满足条件的 15m 共振信号")
-    for _sc, iid, sig, df in cands:
+    for _sc, iid, ev, df in cands:
         if slots <= 0 or left_today <= 0:
             break
-        side = sig["side"]
+        side = int(ev["side"])
         price = float(df["close"].iloc[-1])
-        t, why = S.plan(side, price, sig["atr_pct"], equity, meta[iid], mc)
+
+        # 决策插件：滚动期望 / 同向相关 / 单币失效。任何一条否决就不开。
+        verdict = P.decide(inst=iid, side=side, score=ev["score"], meta=meta[iid],
+                           equity=equity, pos=pos, state=st, atr_pct=ev["atr_pct"],
+                           breadth=breadth, now=now)
+        if verdict["veto"]:
+            _log(log, f"  {iid:20} 决策插件否决：{verdict['veto']}")
+            continue
+        mc_use = mc
+        if abs(verdict["size_mult"] - 1.0) > 1e-6:
+            mc_use = {**mc, "risk_pct": float(mc["risk_pct"]) * verdict["size_mult"]}
+            _log(log, f"  {iid:20} 仓位缩放 ×{verdict['size_mult']:g}"
+                      f"（{'；'.join(verdict['reasons'])}）")
+
+        t, why = S.plan(side, price, ev["atr_pct"], equity, meta[iid], mc_use)
         if t is None:
             _log(log, f"  {iid:20} 跳过：{why}")
             continue
-        _log(log, f"  {iid:20} {'多' if side > 0 else '空'} 共振 {int(abs(sig['score']))}/7 "
-                  f"{sig['bar_close_utc']}Z | {t['sz']:g} 张 {t['lev']}x "
+        _log(log, f"  {iid:20} {'多' if side > 0 else '空'} 共振 "
+                  f"{int(abs(ev['score']))}/7 票（门槛 {int(ev['need'])}/7）"
+                  f" {ev['bar_close_utc']}Z | "
+                  f"{t['sz']:g} 张 {t['lev']}x "
                   f"名义 {t['notional']:,.2f} 保证金 {t['margin']:,.2f} | "
                   f"SL {t['sl_pct']:.2%}({t['sl_loss']:.3f}U) TP {t['tp_pct']:.2%}")
-        _log(log, "     指标：" + " ".join(f"{k}{v:+d}" for k, v in sig["detail"].items()))
+        _log(log, "     指标：" + " ".join(f"{k}{v:+d}" for k, v in ev["detail"].items()))
         row = {"instId": iid, "meta": meta[iid]}
         if not send:
             slots -= 1
@@ -328,47 +440,65 @@ def trade(api, cfg, send, log=None, now=None):
             _log(log, f"    止盈改挂单失败 {type(e).__name__}: {e} → 保留条件止盈兜底")
 
         st = T.load_state()
+        P.attach_state(st)
         pp = st.setdefault("pos", {}).setdefault(iid, {})
         pp.update({"t": int(now), "strategy": "m15", "sl_pct": t["sl_pct"],
-                   "tp_pct": t["tp_pct"], "atr_pct": sig["atr_pct"],
-                   "bar_ts": sig["bar_ts"], "side": "long" if side > 0 else "short",
-                   "lev": t["lev"], "sl_dist": t["sl_dist"], "tp_dist": t["tp_dist"]})
+                   "tp_pct": t["tp_pct"], "atr_pct": ev["atr_pct"],
+                   "bar_ts": ev["bar_ts"], "side": "long" if side > 0 else "short",
+                   "lev": t["lev"], "sl_dist": t["sl_dist"], "tp_dist": t["tp_dist"],
+                   # ↓ 归因用：止损金额（算 R 的分母）、信号价（算跳空/滑点）、
+                   #   票数与大盘状态（按什么条件赚的）
+                   "sl_loss": t["sl_loss"], "sig_price": float(price),
+                   "hits": int(abs(ev["score"])), "score": ev["score"],
+                   "valid": int(ev["valid"]), "votes": ev.get("detail"),
+                   "regime": breadth["regime"], "need": int(need),
+                   "size_mult": verdict["size_mult"]})
         st["m15_n"] = int(st.get("m15_n") or 0) + 1
-        st.setdefault("m15_seen", {})[iid] = sig["bar_ts"]
+        st.setdefault("m15_seen", {})[iid] = ev["bar_ts"]
         T.save_state(st)
+        P.emit("opened", inst=iid, side=side, detail=t, score=ev["score"], now=now)
         slots -= 1
         left_today -= 1
         opened += 1
-    return {"opened": opened, "closed": closed, "slots": max(0, slots)}
+    return {"opened": opened, "closed": closed, "slots": max(0, slots),
+            "need": need, "breadth": breadth}
 
 
 def scan_signals(api, cfg, send=False, log=None):
     """只扫不下的诊断模式（--check 用）：把 7 个指标的票打出来。"""
     mc = {**S.P, **(cfg.get("m15") or {})}
     st = T.load_state()
-    meta = U.swap_meta(api)
+    P.attach_state(st)
+    fast = P.get("fast")
+    meta = fast.meta(api) if fast is not None else U.swap_meta(api)
     pool, _ = T.get_pool(api, cfg, st)
-    _log(log, f"扫描 {len(pool)} 个币的 15m 共振信号（门槛 {mc['need']}/7）")
+    pool = [i for i in pool if i in meta]
+    breadth = _breadth(api, set(pool), fast)
+    need, why = P.need(int(mc["need"]), breadth)
+    if need != int(mc["need"]):
+        _log(log, f"决策插件调整门槛：{int(mc['need'])} → {need}/7（{'；'.join(why)}）")
+    mc = {**mc, "need": need}
+    _log(log, f"扫描 {len(pool)} 个币的 15m 共振信号（门槛 {need}/7，"
+              f"大盘 {breadth['regime']} {breadth['avg24']:+.2%}）")
+    frames = _load_frames(api, pool, fast)
     hits = 0
     for iid in pool:
-        if iid not in meta:
+        row = frames.get(iid) or {}
+        df = row.get("15m")
+        if not hasattr(df, "columns") or len(df) < 260:
             continue
         try:
-            h1, h4 = _dirs(api, iid)
-            df = api.candles(iid, "15m", 300)
-            if len(df) < 260:
-                continue
+            h1, h4 = _dirs_of(row)
             f = S.build(df, htf=h1, htf4=h4)
-            sig = S.last_signal(f, mc)
-            M = S.vote_matrix(f)
-            score, valid = float(M[:, -1].sum()), int((M[:, -1] != 0).sum())
-            ap = float(f["atr_pct"].iloc[-1])
+            ev = S.evaluate(f, mc)
         except Exception as e:
             _log(log, f"  {iid} 跳过 {type(e).__name__}")
             continue
-        _log(log, f"  {iid:20} {'命中' if sig else '----'} 票 {score:+.0f}/7 valid {valid} "
-                  f"ADX {f['adx'].iloc[-1]:4.0f} ATR {ap:5.2%} 1H {h1:+.0f} 4H {h4:+.0f}")
-        if sig:
+        tag = "命中" if ev.get("ok") else (ev.get("blocked") or "----")
+        _log(log, f"  {iid:20} {tag:<6} 票 {ev['score']:+.0f}/7 valid {ev['valid']} "
+                  f"ADX {(ev['adx'] or 0):4.0f} ATR {(ev['atr_pct'] or 0):5.2%} "
+                  f"1H {h1:+.0f} 4H {h4:+.0f}")
+        if ev.get("ok"):
             hits += 1
     _log(log, f"共 {hits} 个信号")
     return hits
