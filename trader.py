@@ -973,6 +973,19 @@ def run_once(api, cfg, send, pretend=0.0):
     elif regime == "普跌":
         log("  普跌行情 → 本轮不开新多单")
 
+    # 拥挤度护栏：散户挤着做多 + 主力持仓偏空 + 主动卖出占优 = 拉高派发的典型结构。
+    # 三个条件必须同时极端才触发，平时不影响开仓。
+    crowded = []
+    for ccy, v in ((st.get("flow") or {}).get("majors") or {}).items():
+        ls = v.get("ls_acct")
+        tp = v.get("top_pos")
+        net = (v.get("taker") or {}).get("net")
+        if ls is not None and tp is not None and net is not None \
+                and float(ls) >= 2.5 and float(tp) < 0.95 and float(net) < -0.15:
+            crowded.append(f"{ccy}(多{float(ls):.2f}/主力{float(tp):.2f}/净卖{float(net):.0%})")
+    if crowded:
+        log(f"  拥挤度警报：{' '.join(crowded)} → 本轮不开新多单")
+
     # 2) 开新仓：顺势优先，趋势中性时才做反转单（仓位打折）
     cands = []
     skip_cnt = {}
@@ -988,6 +1001,9 @@ def run_once(api, cfg, send, pretend=0.0):
             continue
         if regime == "普跌" and sig > 0:
             skip_cnt["普跌不做多"] = skip_cnt.get("普跌不做多", 0) + 1
+            continue
+        if crowded and sig > 0:
+            skip_cnt["资金流拥挤不做多"] = skip_cnt.get("资金流拥挤不做多", 0) + 1
             continue
         # 1H 动量反向时只降级不加否决——它已经是条件之一，数够 3 个就能开
         if cfg["require_1h_confirm"] and sig * row.get("smomo", 0.0) <= 0:
@@ -1079,6 +1095,8 @@ def run_once(api, cfg, send, pretend=0.0):
                 why = "普涨不做空"
             elif regime == "普跌" and sig > 0:
                 why = "普跌不做多"
+            elif crowded and sig > 0:
+                why = "资金流拥挤"
             elif gone_r and time.time() - gone_r < cool_r:
                 why = f"冷却 {max(0, (cool_r - (time.time() - gone_r)) / 60):.0f}分"
             elif atr_pct_r > cfg["max_atr_pct"]:
