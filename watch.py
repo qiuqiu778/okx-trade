@@ -117,6 +117,29 @@ def status_extra(api, stx, eq, pos):
     return out
 
 
+def daily_ledger(st, eq, now=None):
+    """每天 UTC 00:00 记一次权益，用来判定「连续 N 天不亏」。
+
+    目标定的是「每日 00:00 权益不低于前一日」，所以要有日收盘序列，
+    不能只看当前权益。当天反复更新最后一条，跨天时自然定稿。
+    """
+    now = now or time.time()
+    day = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d")
+    rows = list(st.get("daily") or [])
+    if rows and rows[-1].get("day") == day:
+        rows[-1]["eq"] = round(eq, 4)
+    else:
+        rows.append({"day": day, "eq": round(eq, 4)})
+    st["daily"] = rows[-60:]
+    streak = 0
+    for i in range(len(st["daily"]) - 1, 0, -1):
+        if float(st["daily"][i]["eq"]) >= float(st["daily"][i - 1]["eq"]):
+            streak += 1
+        else:
+            break
+    return {"streak": streak, "rows": st["daily"]}
+
+
 def realized(api, inst_id, since_ts):
     """从成交记录里取这笔仓位的真实盈亏：价格盈亏 + 手续费分开算。
 
@@ -354,6 +377,7 @@ def main():
                     "scan_top": stx.get("scan_top"),
                     "flow": stx.get("flow"),
                     "attr": attribution(stx.get("trades") or []),
+                    "daily": (daily_ledger(stx, eq) or {}),
                     "shadow": {"stats": (stx.get("shadow") or {}).get("stats"),
                                "open": [{"inst": x.get("inst"), "side": x.get("side"),
                                          "entry": x.get("entry")}
