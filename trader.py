@@ -1050,7 +1050,8 @@ def main():
             if p["side"] == "short" or p["pos"] < 0:
                 log(f"  平空 {iid} 浮盈 {p.get('upl', 0):+.3f}")
                 try:
-                    api.close_position(iid, pos_side="short" if HEDGE["on"] else None)
+                    api.close_position(
+                        iid, pos_side=p.get("side") if p.get("side") in ("long", "short") else None)
                     mark_closed(iid)
                     n += 1
                 except OkxError as e:
