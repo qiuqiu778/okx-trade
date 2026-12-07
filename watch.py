@@ -339,40 +339,52 @@ def main():
             # 仓位消失了（止盈/止损/手动平）→ 记时间 + 估算盈亏，供复盘
             cur_ids = set(pos.keys())
             for gone in prev_ids - cur_ids:
-                st0 = T.load_state()
-                st0.setdefault("closed", {})[gone] = time.time()
-                info = (st0.get("pos", {}) or {}).pop(gone, None)
-                if info is None:
-                    T.save_state(st0)      # 这笔已经记过，不重复记
-                    continue
-                last = prev_snap.get(gone, {})
-                pnl = float(last.get("upl") or 0)
-                margin = float(last.get("margin") or 0)
-                g_real, fee_real = realized(api, gone, info.get("t"))
-                if g_real is not None:
-                    pnl = g_real + fee_real
-                tr = {"inst": gone, "side": last.get("side"),
-                      "kind": info.get("kind", "trend") or info.get("strategy"),
-                      "entry": info.get("entry") or last.get("avg"),
-                      "pnl": round(pnl, 4),
-                      "pnl_gross": g_real if g_real is not None else round(pnl, 4),
-                      "fee": fee_real if fee_real is not None else None,
-                      "roi": round(pnl / margin, 4) if margin > 0 else None,
-                      "held_min": round((time.time() - float(info.get("t") or time.time())) / 60, 1),
-                      "t": int(time.time())}
-                # 把开仓时的证据一起带进成交记录，归因靠它（analysis 插件按这些算 R/跳空）
-                for k in ("hits", "parts", "score", "atr_pct", "oi1h", "maker", "flow",
-                          "sl_loss", "sig_price", "regime", "need", "size_mult",
-                          "valid", "votes", "lev"):
-                    if info.get(k) is not None:
-                        tr[k] = info[k]
-                st0.setdefault("trades", []).append(tr)
-                st0["trades"] = st0["trades"][-80:]
-                T.save_state(st0)
-                hb(f"  {gone} 已平仓 估算 {pnl:+.3f}U"
-                   f"（{tr['roi']*100:+.0f}% 保证金），冷却 {cfg['reentry_cool_min']:.0f} 分钟")
-                P.attach_state(st0)
-                P.emit("trade_closed", trade=tr)
+                # 单笔记账失败不能拖垮整个 30 秒主循环：老代码用 tr["roi"]*100 拼日志，
+                # 而 cross 全仓下 OKX 的 margin 常是 0 → roi=None → TypeError，
+                # 结果每笔平仓都要白丢 1~2 个 tick（status 不推、裸仓不巡检、开仓扫描被拖）。
+                try:
+                    st0 = T.load_state()
+                    st0.setdefault("closed", {})[gone] = time.time()
+                    info = (st0.get("pos", {}) or {}).pop(gone, None)
+                    if info is None:
+                        T.save_state(st0)      # 这笔已经记过，不重复记
+                        continue
+                    last = prev_snap.get(gone, {})
+                    pnl = float(last.get("upl") or 0)
+                    margin = float(last.get("margin") or 0)
+                    g_real, fee_real = realized(api, gone, info.get("t"))
+                    if g_real is not None:
+                        pnl = g_real + (fee_real or 0.0)
+                    # 保证金口径在 cross 下经常拿到 0：这时 roi 记 None，
+                    # 绝不能让 None 参与乘法（2026-12-07 01:02 实盘就是这样炸的）。
+                    roi = round(pnl / margin, 4) if margin > 0 else None
+                    tr = {"inst": gone, "side": last.get("side"),
+                          "kind": info.get("kind", "trend") or info.get("strategy"),
+                          "entry": info.get("entry") or last.get("avg"),
+                          "pnl": round(pnl, 4),
+                          "pnl_gross": g_real if g_real is not None else round(pnl, 4),
+                          "fee": fee_real if fee_real is not None else None,
+                          "roi": roi,
+                          "held_min": round((time.time() - float(info.get("t") or time.time())) / 60, 1),
+                          "t": int(time.time())}
+                    # 把开仓时的证据一起带进成交记录，归因靠它（analysis 插件按这些算 R/跳空）
+                    for k in ("hits", "parts", "score", "atr_pct", "oi1h", "maker", "flow",
+                              "sl_loss", "sig_price", "regime", "need", "size_mult",
+                              "valid", "votes", "lev"):
+                        if info.get(k) is not None:
+                            tr[k] = info[k]
+                    st0.setdefault("trades", []).append(tr)
+                    st0["trades"] = st0["trades"][-80:]
+                    T.save_state(st0)
+                    hb(f"  {gone} 已平仓 估算 {pnl:+.3f}U"
+                       f"（{(f'{roi*100:+.0f}%' if roi is not None else '保证金未知')}），"
+                       f"冷却 {cfg['reentry_cool_min']:.0f} 分钟")
+                    P.attach_state(st0)
+                    P.emit("trade_closed", trade=tr)
+                except Exception as e:
+                    import traceback
+                    hb(f"  平仓记账异常 {type(e).__name__}: {e}")
+                    hb("    " + traceback.format_exc().strip().splitlines()[-1])
             prev_ids = cur_ids
             prev_snap = {k: dict(v) for k, v in pos.items()}
             eq = api.balance_usdt()
@@ -399,12 +411,20 @@ def main():
                 if pos:
                     try:
                         st = T.load_state()
-                        rows = T.scan(api, cfg, st.get("pool") or [], held_ids=pos.keys())
+                        # 只扫持仓的币（5 个而不是 506 个）。
+                        # 老代码扫全池：每币 4H 220 根 + 15m 200 根、不走 fast 缓存，
+                        # 实测一次 3.8~4.2 分钟，把 30 秒主循环整个堵死 ——
+                        # 于是 status 不推、裸仓不巡检、开仓扫描被拖到信号过期（max_gap 8 分钟）。
+                        # sync_exits 只用得到持仓币的 price/atr/strend，扫 506 个纯属浪费。
+                        ids_held = list(pos.keys())
+                        rows = T.scan(api, cfg, ids_held, held_ids=ids_held)
                         # 出场统一交给 run_once（它带最短持有时间 + 冷却），
                         # 这里只做保本止损，避免两套出场逻辑打架
                         T.sync_exits(api, rows, pos, send=enabled)
                     except Exception as e:
+                        import traceback
                         hb(f"信号巡检异常 {type(e).__name__}: {e}")
+                        hb("    " + traceback.format_exc().strip().splitlines()[-1])
 
             # 3) 每 5 分钟把状态推出去
             if time.time() - last_status >= STATUS_EVERY:
@@ -446,6 +466,8 @@ def main():
                               "win_rate": round(len(wins) / len(trades), 3) if trades else None,
                               "sum_pnl": round(sum(t.get("pnl") or 0 for t in trades), 4)},
                     "last_scan": stx.get("last_scan"),
+                    # 开仓闸门：为什么「名额还有、信号也有」却没开单
+                    "entry": stx.get("entry"),
                     "scan_top": stx.get("scan_top"),
                     "flow": stx.get("flow"),
                     "attr": attribution(stx.get("trades") or []),
@@ -480,8 +502,12 @@ def main():
         except Exception as e:
             P.emit("tick", ok=False)
             import traceback
+            tb = traceback.format_exc().strip().splitlines()
             hb(f"异常 {type(e).__name__}: {e}")
-            hb("    " + traceback.format_exc().strip().splitlines()[-1])
+            # 只打最后一行定位不到问题（2026-12-07 01:02 那个 None*int 就是这样白丢两轮）；
+            # 打「文件:行号」那一行，一眼能看出是哪段代码。
+            hb("    " + (tb[-2] if len(tb) >= 2 else tb[-1]))
+            hb("    " + tb[-1])
 
         # 睡到下一个 30 秒刻度，避免漂移
         cycles = int(time.time() // POLL) + 1

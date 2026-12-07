@@ -56,6 +56,9 @@ CFG = {
     "w_alt": {"trend": 0.15, "momentum": 0.20, "structure": 0.10,
               "volume": 0.13, "rs": 0.15, "strend": 0.17, "smomo": 0.10},
     "max_pos": 10,          # 最多同时持仓（用户 2026-12-07 要求，原 6）
+    # 池子门槛：合约最大杠杆低于这个值的品种不进池（它们是股票/ETF 代币或极冷门币，
+    # 违反「30~75x」红线 3，开不了单却会占满候选排序的头部）。0 = 不过滤。
+    "pool_min_max_lev": 30.0,
     "reentry_cool_min": 120, # 同一个币平仓后 120 分钟内不再进（手续费吃人）
     "min_hold_min": 60,     # 信号反转也要先持有 60 分钟，否则手续费吃光
     "margin_pct": 0.05,     # 每单保证金 = 权益 × 5%（用户硬上限，实际常更低）
@@ -69,6 +72,10 @@ CFG = {
     "sl_roi_max": 0.80,     # 止损上限：亏掉 80% 保证金（降风险，原 120%）
     "tp_roi_min": 0.20,     # 止盈下限：赚 20%（反转单快进快出）
     "tp_roi_max": 1.20,     # 止盈上限：赚 120%
+    # 老路径（补挂止盈 / reset_tpsl / plan_trade 的 max 分支）用的默认赔率：
+    # 止盈 = 止损 × 1.25。2026-12-07 改成 lev_tiers 后这个 key 漏在 CFG 外面，
+    # 结果「裸仓巡检」每次抛 KeyError('tp_sl_ratio')，补挂止盈止损整整失效了几小时。
+    "tp_sl_ratio": 1.25,
     "min_hits": 3,          # 多信号组合：至少几个条件同时成立
     "liq_guard": 0.95,      # 止损价不得超过强平距离的 95%
     # 实测 24 小时 100 笔成交里 maker 只占 4%：post_only 挂在买一卖一，
@@ -350,6 +357,12 @@ def current_positions(api):
     return out
 
 
+def pool_sig(cfg):
+    """池子缓存的签名：规则一变（类别 / 杠杆门槛）就重建池子，不能沿用老池子。"""
+    base = "all" if cfg.get("scan_all") else f"{cfg['n_major']}+{cfg['n_alt']}"
+    return base + f"|lev{float(cfg.get('pool_min_max_lev') or 0):g}"
+
+
 def get_pool(api, cfg, st):
     """池子每天只重建一次，日内固定，避免按小时换手。
 
@@ -357,12 +370,15 @@ def get_pool(api, cfg, st):
     只按 allow 剔除股票代币；false 时才走「成交额前 N 个」的老路子。
     """
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    sig = "all" if cfg.get("scan_all") else f"{cfg['n_major']}+{cfg['n_alt']}"
+    # 池子里不放「合约最大杠杆 < 30x」的品种：违反红线 3、永远开不了单，
+    # 却会靠低 ATR 被排到候选最前面白占名额（股票/ETF 代币基本都是这类）。
+    min_lev = float(cfg.get("pool_min_max_lev") or 0)
+    sig = pool_sig(cfg)
     if st.get("pool_day") == today and st.get("pool") and st.get("pool_sig") == sig:
         log(f"沿用今日池子（{today}）：{len(st['pool'])} 个")
         return st["pool"], {}
     if cfg.get("scan_all"):
-        picked, _meta, dropped = U.universe(api, 10 ** 6, cfg["allow"])
+        picked, _meta, dropped = U.universe(api, 10 ** 6, cfg["allow"], min_max_lev=min_lev)
     else:
         picked, _meta, dropped = U.pick_pool(api, cfg["n_major"], cfg["n_alt"], cfg["allow"])
     ids = [r["instId"] for r in picked]
@@ -528,7 +544,8 @@ def plan_trade(row, equity, cfg, gross=0.0):
             sl_pct = cap
             sl_dist = price * sl_pct
         tp_pct = min(cfg["tp_roi_max"] / lev,
-                     max(cfg["tp_roi_min"] / lev, sl_pct * cfg["tp_sl_ratio"]))
+                     max(cfg["tp_roi_min"] / lev,
+                         sl_pct * cfg.get("tp_sl_ratio", 1.25)))
         tp_dist = price * tp_pct
         sl_roi, tp_roi = sl_pct * lev, tp_pct * lev
 
@@ -608,12 +625,25 @@ def ensure_tpsl(api, pos, meta, send, verbose=False):
             continue
         m = meta[iid]
         lev = p.get("lever") or CFG["lev_min"]
-        # 补挂时不知道开仓时的 ATR，取区间中位：止损 90% 保证金 / 止盈 112%
-        sl_roi = (CFG["sl_roi_min"] + CFG["sl_roi_max"]) / 2
-        sl_pct = min(sl_roi / lev, CFG["liq_guard"] / lev)
-        tp_roi = min(CFG["tp_roi_max"],
-                     max(CFG["tp_roi_min"], sl_roi * CFG["tp_sl_ratio"]))
-        tp_pct = tp_roi / lev
+        # 优先用开仓时记下的真实距离（m15 是 3.5×ATR 分档）。补挂时若拿旧口径
+        # （90% 保证金）去算，30x 会变成 3% 的止损，比原计划宽 3 倍，等于改掉风控。
+        try:
+            saved = ((load_state().get("pos") or {}).get(iid) or {})
+        except Exception:
+            saved = {}
+        sl_dist = float(saved.get("sl_dist") or 0)
+        tp_dist = float(saved.get("tp_dist") or 0)
+        if sl_dist > 0:
+            sl_pct = sl_dist / entry
+            tp_pct = (tp_dist / entry) if tp_dist > 0 else sl_pct * CFG.get("tp_sl_ratio", 1.25)
+            sl_pct = min(sl_pct, CFG["liq_guard"] / lev)
+        else:
+            # 老仓位没有记录，才退回区间中位：止损 90% 保证金 / 止盈 112%
+            sl_roi = (CFG["sl_roi_min"] + CFG["sl_roi_max"]) / 2
+            sl_pct = min(sl_roi / lev, CFG["liq_guard"] / lev)
+            tp_roi = min(CFG["tp_roi_max"],
+                         max(CFG["tp_roi_min"], sl_roi * CFG.get("tp_sl_ratio", 1.25)))
+            tp_pct = tp_roi / lev
         long_ = p.get("side") == "long"
         sz = rnd_down(abs(p["pos"]), m["lotSz"])
         close_side = "sell" if long_ else "buy"
@@ -663,7 +693,7 @@ def reset_tpsl(api, pos, meta, send, verbose=False):
                 except OkxError as e:
                     log(f"    降杠杆失败: {e}")
         sl_pct = algos_mid / lev
-        tp_roi = min(CFG["tp_roi_max"], max(CFG["tp_roi_min"], algos_mid * CFG["tp_sl_ratio"]))
+        tp_roi = min(CFG["tp_roi_max"], max(CFG["tp_roi_min"], algos_mid * CFG.get("tp_sl_ratio", 1.25)))
         tp_pct = tp_roi / lev
         long_ = p.get("side") == "long"
         sz = rnd_down(abs(p["pos"]), m["lotSz"])
@@ -1027,6 +1057,9 @@ def run_once(api, cfg, send, pretend=0.0):
                             "slots": int(res.get("slots") or 0), "mode": "m15",
                             "min_hits": int(res.get("need") or 6),
                             "halt_entries": False, "fast": True}
+        # 开仓闸门诊断：为什么「名额还有、信号也有」却没开单。
+        # 面板/推送直接读这一块，不用再去翻 GH Actions 日志。
+        st2["entry"] = res.get("entry") or {}
         save_state(st2)
         return
 

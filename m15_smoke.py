@@ -128,8 +128,7 @@ def prep_state(**kw):
     import trader as _T
     st = {"hwm": 0.0, "pool_day": time.strftime("%Y-%m-%d", time.gmtime()),
           "pool": ["ARB-USDT-SWAP"],
-          "pool_sig": ("all" if _T.CFG.get("scan_all")
-                       else f"{_T.CFG['n_major']}+{_T.CFG['n_alt']}"),
+          "pool_sig": _T.pool_sig(_T.CFG),
           "m15_day": time.strftime("%Y-%m-%d", time.gmtime()), "m15_n": 0}
     st.update(kw)
     T.save_state(st)

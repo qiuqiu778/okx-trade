@@ -35,6 +35,11 @@ STOCK = {
     "SPCX", "SAMSUNG", "SKHY", "MU", "MSTU", "SNXX",
     # 2026-12-07 07:55 线上雷达抓到的漏网（7/7 通过、ATR 0.02~0.07%）：
     "AMGN", "SOFTBANK", "MEITUAN", "AMC",
+    # 2026-12-07 09:20 再从开仓日志里抓到的漏网（都是 10~20x 杠杆的 ETF/个股，
+    # 在普涨里 ADX 高、ATR 低，正好被 rank(adx_desc, atr_asc) 排到最前面占掉名额）：
+    "TMF", "TLT", "BRKB", "JNJ", "WMT", "EIDO", "ADBE", "SMH", "ARM", "ORCL",
+    "AMAT", "GE", "TWLO", "ZM", "FLNC", "CRDO", "GPRO", "UMC", "INFQ", "HYUNDAI",
+    "MURATA", "ACN", "UNH", "EWZ", "BWET", "CSOPSAMSUNG2L", "SAMSUNG2L",
 }
 
 
@@ -131,16 +136,27 @@ def pick_pool(api, n_major=4, n_alt=6, allow=("crypto", "commodity")):
     return picked, meta, dropped
 
 
-def universe(api, n=50, allow=("crypto", "commodity")):
+def universe(api, n=50, allow=("crypto", "commodity"), min_max_lev=0.0):
+    """全市场 USDT 永续，按成交额排序，只留 allow 里的类别。
+
+    min_max_lev > 0 时再把「合约最大杠杆低于这个值」的品种剔掉：
+    它们违反「杠杆 30~75x」的红线，永远开不了单，却会在普涨里靠低 ATR
+    被 rank(adx_desc, atr_asc) 排到候选最前面、白占名额（2026-12-07 09:00 的实证）。
+    这类品种 90% 就是代币化股票/ETF（10~20x）。
+    """
     meta = swap_meta(api)
     ranked = rank_by_volume(api, meta)
     seen, dropped = [], {}
     for r in ranked:
         c = classify(r["instId"])
-        if c in allow:
-            seen.append(r)
-        else:
+        if c not in allow:
             dropped[c] = dropped.get(c, 0) + 1
+            continue
+        lev = float((meta.get(r["instId"]) or {}).get("maxLev") or 0)
+        if min_max_lev > 0 and lev < min_max_lev:
+            dropped["低杠杆"] = dropped.get("低杠杆", 0) + 1
+            continue
+        seen.append(r)
     return seen[:n], meta, dropped
 
 

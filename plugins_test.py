@@ -995,6 +995,143 @@ def test_strategy():
         T.STATE_FILE, T.STOP_FILE = old_state, old_stop
 
 
+def test_entry_gates():
+    """开仓闸门可解释性：「名额还有、信号也有、却没开单」要能说清卡在哪。
+
+    另外守两件事：
+      1) 被「盘感否决 / 计划失败」挡掉的候选**不标记 seen** —— 盘感会翻转，
+         同一根 bar 后面还有机会开；只有股票代币、杠杆不足这种终态才标记。
+      2) 补挂止盈止损优先用开仓时记下的 sl_dist/tp_dist，不能退回老口径
+         （90% 保证金），否则 30x 仓位的止损会从 0.9% 变成 3%。
+    """
+    print("\n[6d] 开仓闸门诊断 / seen 语义 / 补挂距离")
+    import strategies as ST
+    from strategies.base import Strategy
+
+    ok("CFG 有 tp_sl_ratio（裸仓巡检不再 KeyError）", "tp_sl_ratio" in T.CFG,
+       T.CFG.get("tp_sl_ratio"))
+
+    class FakeStrat(Strategy):
+        name = "fake2"
+        label = "假策略2"
+
+        def scan(self, ctx):
+            return [{"inst": iid, "bar_ts": int(ctx["now"]), "price": 100.0, "side": 1,
+                     "expired": False,
+                     "ev": {"side": 1, "score": 7, "valid": 7, "need": 6, "adx": 30,
+                            "atr_pct": 0.01, "ok": True}}
+                    for iid in ctx["ids"]]
+
+        def plan(self, cand, ctx):
+            ntl = 10.0
+            return {"sig": 1, "sz": 1, "lev": 30, "notional": ntl, "margin": ntl / 30,
+                    "sl_pct": 0.02, "tp_pct": 0.06, "sl_dist": 2.0, "tp_dist": 6.0,
+                    "sl_loss": ntl * 0.02, "kind": "m15", "price": 100.0}, ""
+
+    real_get = ST.get
+    real_decide = P.decide
+    tmp = tempfile.mkdtemp(prefix="okxgrid-entry-")
+    old_state, old_stop = T.STATE_FILE, T.STOP_FILE
+    T.STATE_FILE, T.STOP_FILE = os.path.join(tmp, "state.json"), os.path.join(tmp, "STOP")
+    try:
+        ids = ["TMF-USDT-SWAP", "AAA-USDT-SWAP", "BBB-USDT-SWAP"]   # TMF 是股票代币
+        api = FakeApi(ids=ids, latency=0.0)
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        cfg = {**T.CFG, "entry_mode": "m15", "strategy": "fake2", "max_pos": 10}
+        cfg["m15"] = {**T.CFG["m15"], "hours": (0, 24), "hours_skip": (),
+                      "max_gap_min": 999, "max_open_per_cycle": 0,
+                      "max_side_gross_mult": 0}
+
+        def run(decide=None):
+            T.save_state({"pool_day": today, "pool": ids, "pool_sig": T.pool_sig(cfg),
+                          "pos": {}, "hwm": 100.0, "day_start": 100.0})
+            logs = []
+            import universe as U
+            U.invalidate_meta()
+            P.reset()
+            P.load(cfg, api, None)
+            ST.get = lambda name, c=None: FakeStrat(c) if name == "fake2" else real_get(name, c)
+            if decide is not None:
+                m15_live.P.decide = decide
+            try:
+                return m15_live.trade(api, cfg, send=False, log=logs.append), logs
+            finally:
+                ST.get = real_get
+                m15_live.P.decide = real_decide
+
+        res, logs = run()
+        e = res.get("entry") or {}
+        ok("trade() 返回 entry 块", isinstance(e, dict) and e.get("why") is not None, list(e)[:6])
+        for k in ("bar", "session_ok", "cands", "sides", "opened", "slots", "blocked", "why"):
+            ok(f"entry 有 {k}", k in e, e.get(k))
+        ok("股票代币计入 blocked", (e.get("blocked") or {}).get("股票代币") == 1,
+           e.get("blocked"))
+        ok("股票代币仍然规划不出单（2 笔）", res.get("planned") == 2, res.get("planned"))
+        seen = (T.load_state().get("fake2_seen") or {})
+        ok("股票代币是终态 → 标记 seen", "TMF-USDT-SWAP" in seen, seen)
+        ok("正常候选不标记 seen（留给下一轮）", "AAA-USDT-SWAP" not in seen, seen)
+
+        # 盘感否决：全部候选被否决 → 计数 + 不标 seen
+        def veto_all(**kw):
+            return {"veto": "盘感偏多（24h 平均 +3.22% / 上涨 81%）→ 不做空",
+                    "reasons": [], "size_mult": 1.0}
+
+        res2, _ = run(decide=veto_all)
+        e2 = res2.get("entry") or {}
+        ok("盘感否决单独计数（2 个非股票候选）",
+           (e2.get("blocked") or {}).get("盘感否决") == 2, e2.get("blocked"))
+        ok("盘感否决不标记 seen（同一根 bar 还能重试）",
+           "AAA-USDT-SWAP" not in (T.load_state().get("fake2_seen") or {}),
+           T.load_state().get("fake2_seen"))
+        ok("entry.why 说清被谁挡住", "盘感" in (e2.get("why") or ""), e2.get("why"))
+
+        # 低杠杆品种：进不了池子（红线 3）
+        class LowLevApi(FakeApi):
+            def public(self, path, params=None):
+                rows = super().public(path, params)
+                if path == "/api/v5/public/instruments":
+                    rows = [dict(r, lever="20") for r in rows]
+                return rows
+
+        import universe as U
+        U.invalidate_meta()
+        picked, _m, dropped = U.universe(LowLevApi(ids=["AAA-USDT-SWAP"]), 10,
+                                         ("crypto", "commodity"), min_max_lev=30.0)
+        ok("低杠杆品种被池子剔除", len(picked) == 0 and dropped.get("低杠杆") == 1,
+           (len(picked), dropped))
+        U.invalidate_meta()
+        picked2, _m2, dropped2 = U.universe(FakeApi(ids=["AAA-USDT-SWAP"]), 10,
+                                            ("crypto", "commodity"), min_max_lev=30.0)
+        ok("杠杆够的品种保留", len(picked2) == 1, (len(picked2), dropped2))
+
+        # 补挂止盈止损：用开仓时的真实距离
+        class AlgoApi:
+            def __init__(self):
+                self.placed = []
+
+            def private(self, method, path, params=None, body=None):
+                if path == "/api/v5/trade/orders-algo-pending":
+                    return []
+                if path == "/api/v5/trade/order-algo":
+                    self.placed.append(dict(body))
+                    return [{}]
+                return []
+
+        T.save_state({"pos": {"AAA-USDT-SWAP": {"sl_dist": 1.0, "tp_dist": 3.0}}})
+        aaa = AlgoApi()
+        meta = {"AAA-USDT-SWAP": {"ctVal": 1.0, "lotSz": 1.0, "minSz": 1.0,
+                                  "tickSz": 0.01, "maxLev": 100.0}}
+        pos = {"AAA-USDT-SWAP": {"pos": 1.0, "avg_px": 100.0, "side": "long",
+                                 "lever": 30.0}}
+        T.ensure_tpsl(aaa, pos, meta, send=True)
+        sl_px = [p for p in aaa.placed if p.get("slTriggerPx")][0]["slTriggerPx"]
+        tp_px = [p for p in aaa.placed if p.get("tpTriggerPx")][0]["tpTriggerPx"]
+        ok("补挂止损用开仓时的 sl_dist（100-1=99）", abs(float(sl_px) - 99.0) < 0.011, sl_px)
+        ok("补挂止盈用开仓时的 tp_dist（100+3=103）", abs(float(tp_px) - 103.0) < 0.011, tp_px)
+    finally:
+        T.STATE_FILE, T.STOP_FILE = old_state, old_stop
+
+
 def main():
     t0 = time.time()
     print("=" * 60)
@@ -1017,6 +1154,7 @@ def main():
     test_chase()
     test_rank()
     test_stock_guard()
+    test_entry_gates()
     test_strategy()
     print("\n" + "=" * 60)
     print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项，耗时 {time.time()-t0:.1f}s")
