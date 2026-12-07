@@ -21,6 +21,23 @@
 import time
 
 
+def pos_is_long(p):
+    """判断一个持仓是不是多头。
+
+    为什么不能只 `float(pos) > 0`：账号是**双向(对冲)模式**时，OKX 的 pos 永远是
+    正数（张数），方向在 posSide（long/short）里。2026-12-07 盘感指数就是这么错的：
+    6 个仓位里 3 个空单被算成多头（面板会显示「多 6 · 空 0」）。
+    """
+    p = p or {}
+    side = str(p.get("side") or "").lower()
+    if side in ("long", "short"):
+        return side == "long"
+    try:
+        return float(p.get("pos") or 0) > 0
+    except (TypeError, ValueError):
+        return True
+
+
 class Plugin:
     """所有插件继承它。name 必须唯一，order 越小越先执行（决定合并顺序）。"""
 

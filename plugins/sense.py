@@ -27,7 +27,7 @@ import time
 
 import universe as U
 
-from .base import Plugin
+from .base import Plugin, pos_is_long
 
 
 def _tanh(x):
@@ -133,8 +133,7 @@ class Sense(Plugin):
         breadth = self._breadth(state, api)
         exposure, exp_ok = self._exposure(pos, api)
 
-        long_n = sum(1 for p in pos.values()
-                     if (p.get("side") == "long" or float(p.get("pos") or 0) > 0))
+        long_n = sum(1 for p in pos.values() if pos_is_long(p))
         short_n = len(pos) - long_n
         slots = len(pos)
         sense = sense_score(breadth.get("avg24"), breadth.get("up_ratio"))

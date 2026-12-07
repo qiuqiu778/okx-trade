@@ -866,3 +866,11 @@ strategies/            ← 新增
    pulse 缺失时用兜底口径并标注，需重启 App 引擎一次生效。
 
 **验证**：plugins_test 133 项、plugins_test_ind 38 项、m15_smoke 全绿。
+
+## 2026-12-07 08:52 修对冲模式的持仓方向判定（盘感指数显示错的根因）
+
+**现象**：线上 status.pulse 显示「多 6 · 空 0」，实际是 3 多 3 空。
+**根因**：账号是双向(对冲)模式，OKX 的 `pos` 恒为正数，方向在 `posSide`。
+旧逻辑 `float(pos) > 0` 把所有仓位都当多头；think 的同向统计也是同一处写法。
+**改法**：`plugins/base.pos_is_long()` 统一判方向（posSide 优先，没有才看 pos 正负），
+sense / think 都改用它；新增对冲模式回归用例。

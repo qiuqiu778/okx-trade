@@ -21,7 +21,7 @@
 """
 import time
 
-from .base import Plugin
+from .base import Plugin, pos_is_long
 
 
 def r_of(trade):
@@ -88,7 +88,7 @@ class Think(Plugin):
         # 2) 同向相关：6 个多单 ≈ 1 个 BTC 多单
         same = 0
         for iid, p in pos.items():
-            s = 1 if (p.get("side") == "long" or float(p.get("pos") or 0) > 0) else -1
+            s = 1 if pos_is_long(p) else -1
             if s == int(side):
                 same += 1
         # 0 或负数 = 不限数量（用户 2026-12-07 要求：开仓多空不可限制，

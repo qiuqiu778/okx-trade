@@ -315,7 +315,30 @@ def test_sense():
     ok("多空分布正确", p.get("longs") == 1 and p.get("shorts") == 0, p)
     ok("仓位指数在 0-100", 0 <= float(p.get("pos_index") or 0) <= 100, p.get("pos_index"))
     ok("盘感指数在 0-100", 0 <= float(p.get("sense") or 0) <= 100, p.get("sense"))
-    U.invalidate_meta()          # 别把只含一个币的 meta 缓存留给后面的用例
+
+    # 对冲模式下 OKX 的 pos 恒为正、方向在 posSide：空单不能被算成多头
+    # （2026-12-07 线上真踩过：6 个仓位里 3 个空单，面板显示「多 6 · 空 0」）
+    api2 = FakeApi(ids=["AAA-USDT-SWAP", "BBB-USDT-SWAP"], latency=0.0)
+    U.invalidate_meta()
+    P.reset()
+    P.load({"enabled": ["fast", "sense"]}, api2, None)
+    pos2 = {"AAA-USDT-SWAP": {"pos": 2, "mark": 100.0, "side": "short"},
+            "BBB-USDT-SWAP": {"pos": 3, "mark": 100.0, "side": "long"}}
+    pay2 = {"equity": 100.0, "max_pos": 10}
+    P.emit("status", payload=pay2, state={"pool": list(pos2)}, api=api2, pos=pos2,
+           equity=100.0, cfg={"max_gross_hi": 18.0, "max_pos": 10}, need=6)
+    p2 = pay2.get("pulse") or {}
+    ok("对冲模式：空单算空头，不算多头",
+       p2.get("longs") == 1 and p2.get("shorts") == 1, p2)
+
+    # think 的同向统计也用同一口径（否则做空时会把空单当成同向多单）
+    P.reset()
+    P.load({"enabled": ["think"], "think": {"max_same_side": 2}}, None, None)
+    pos3 = {f"S{i}-USDT-SWAP": {"pos": 1, "side": "short"} for i in range(2)}
+    v_e = P.decide(inst="CCC-USDT-SWAP", side=-1, equity=100, pos=pos3, state={"trades": []})
+    ok("think 对冲模式：2 个空单后第 3 个空单被数量上限拦",
+       bool(v_e["veto"]) and "同方向" in v_e["veto"], v_e["veto"])
+    U.invalidate_meta()          # 别把只含两个币的 meta 缓存留给后面的用例
 
 
 # ---------------- 4) radar 插件 ----------------
