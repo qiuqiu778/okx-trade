@@ -1423,6 +1423,8 @@ def main():
                     help="atr=按波动率 | max=拉满上限")
     ap.add_argument("--pretend-equity", type=float, default=0.0)
     ap.add_argument("--min-sizes", action="store_true")
+    ap.add_argument("--order-test", action="store_true",
+                    help="下单权限自检：挂一张远离市价的 post_only 单再撤掉（模拟盘用）")
     ap.add_argument("--close-all", action="store_true", help="平掉全部仓位后退出")
     ap.add_argument("--pool", action="store_true", help="打印当前币种池后退出")
     ap.add_argument("--fills", action="store_true", help="打印最近成交后退出")
@@ -1572,6 +1574,41 @@ def main():
             kind = "主流" if U.is_major(r["instId"]) else (
                 "商品" if U.classify(r["instId"]) == "commodity" else "山寨")
             log(f"  {i:2d}. {r['instId']:20} {kind} 24h {r['quote_vol']/1e6:>9,.0f}M  {r['price']:>13,.6g}")
+        return 0
+
+    if args.order_test:
+        # 只验「能不能下单 / 有没有交易权限」，不产生任何成交：
+        # 买单挂在买一价下方 10%，post_only 不会成交，挂上后立刻撤。
+        iid = "BTC-USDT-SWAP"
+        meta = U.swap_meta(api)
+        if iid not in meta:
+            log(f"{iid} 不在合约列表里（模拟盘可能不提供），换一个")
+            iid = next(iter(meta)) if meta else ""
+        if not iid:
+            log("没有任何合约，无法自检")
+            return 2
+        m = meta[iid]
+        tk = api.public("/api/v5/market/ticker", {"instId": iid})
+        bid = float((tk[0] if tk else {}).get("bidPx") or 0)
+        if bid <= 0:
+            log("拿不到买一价，无法自检")
+            return 2
+        px = round(bid * 0.90, 8)
+        sz = m["minSz"]
+        log(f"下单自检 {iid}：post_only 买 {sz:g} 张 @ {px}（买一 {bid}，故意挂远）")
+        body = {"instId": iid, "tdMode": "cross", "side": "buy",
+                "ordType": "post_only", "sz": fs(sz), "px": fs(px)}
+        try:
+            r = api.private("POST", "/api/v5/trade/order", body=body)
+            oid = (r[0] or {}).get("ordId") if r else None
+            log(f"  下单成功 ordId={oid}（模拟盘：{api.demo}）")
+            if oid:
+                api.private("POST", "/api/v5/trade/cancel-order",
+                            body={"instId": iid, "ordId": oid})
+                log("  已撤单，未产生成交")
+        except OkxError as e:
+            log(f"  下单失败 {e} ← 如果 code=50113/51008，说明 API Key 没有交易权限或账户等级不够")
+            return 1
         return 0
 
     if args.min_sizes:

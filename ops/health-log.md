@@ -58,3 +58,11 @@
 
 - 补充（09:40）：OKX 订单历史里 01:33:39 UTC 有 4 笔同秒市价平仓（XAU/PEPE/LIT/XPT），
   机器人日志里没有任何平仓调用，工作流也没跑 closeall → 疑似手动/第三方，待用户确认
+
+## 2026-12-07 10:00 切模拟盘
+
+- 用户提供 demo API Key：secrets 已换，仓库变量 `OKX_DEMO=1`，workflow 的 OKX_DEMO 统一走变量
+- `ensure_account_state()` 生效：state 里 account 从 live 换 demo 时清空仓位/成交/权益曲线/风控起点，
+  池子缓存保留；实盘切走前已空仓
+- 验证：demo 认证通过（orders 诊断为 0 笔、无报错），权益 7557.28U，持仓 0/10
+- 下一可开 K 线：UTC 02:00 bar 收线（02:15Z / 10:15 CST），首个可开扫描约 02:19Z
