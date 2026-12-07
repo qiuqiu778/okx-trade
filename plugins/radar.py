@@ -15,6 +15,8 @@
 """
 import time
 
+import universe as U
+
 from .base import Plugin
 
 
@@ -41,13 +43,16 @@ class Radar(Plugin):
     def on_candidate(self, inst="", ev=None, ret24=None, now=None, **kw):
         """记住每个币这一轮的评估结果（包括被挡掉的）。"""
         ev = ev or {}
+        # 股票 / ETF 代币：不进候选榜、也不算近失。名单见 universe.STOCK，
+        # 开仓那边还有一道硬拦（m15_live.trade），这里只管把面板显示对齐。
+        stock = U.classify(inst) == "stock"
         self.rows.append({
             "inst": inst,
             "side": ev.get("side") or 0,
-            "score": ev.get("score"),
-            "valid": ev.get("valid"),
+            "score": None if stock else ev.get("score"),
+            "valid": None if stock else ev.get("valid"),
             "need": ev.get("need"),
-            "blocked": ev.get("blocked") or "",
+            "blocked": "股票代币" if stock else (ev.get("blocked") or ""),
             "adx": ev.get("adx"),
             "atr_pct": ev.get("atr_pct"),
             "ret24": ret24 if ret24 is not None else ev.get("ret24"),

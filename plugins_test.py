@@ -279,6 +279,26 @@ def test_radar():
                                     for x in r.get("near_miss") or []), r.get("near_miss"))
     ok("近失回访有价格变化", bool(r.get("followups")), r.get("followups"))
 
+    # 股票代币：面板上必须显示「股票代币」，且不能混进候选榜/近失
+    P.emit("cycle_start", now=time.time())
+    P.emit("candidate", inst="AMGN-USDT-SWAP",
+           ev=dict(side=1, score=7, valid=7, need=6, blocked="", adx=47, atr_pct=0.0002))
+    P.emit("candidate", inst="ETH-USDT-SWAP",
+           ev=dict(side=1, score=5, valid=5, need=6, blocked="票数不足", adx=20,
+                   detail={"量能": 0}))
+    P.emit("cycle_end", need=6, frames={}, state=st)
+    r2 = st.get("radar") or {}
+    top = [x["inst"] for x in r2.get("top") or []]
+    amgn = [x for x in r2.get("top") or [] if x["inst"] == "AMGN-USDT-SWAP"]
+    ok("股票代币在榜上标成「股票代币」（不再显示 7/7 可开）",
+       bool(amgn) and amgn[0]["blocked"] == "股票代币" and amgn[0]["valid"] is None,
+       str(amgn[:1]))
+    ok("股票代币不进近失", not any(x["inst"] == "AMGN-USDT-SWAP"
+                                   for x in r2.get("near_miss") or []),
+       r2.get("near_miss"))
+    ok("漏斗把股票代币单独计数", (r2.get("funnel", {}).get("blocked") or {}).get("股票代币") == 1,
+       r2.get("funnel"))
+
     payload = {"naked": ["XXX-USDT-SWAP"], "risk": {"drawdown": 0.27, "day_loss": 0.11},
                "fees": {"fee": -3.0}}
     P.emit("status", payload=payload, state=st, pos={}, equity=100, rounds=3)
