@@ -193,7 +193,7 @@ CFG = {
     # 四类能力：fast=更快处理 / think=更好决策 / radar=信号监控 / analysis=分析
     # 关掉任何一个，调用方都会退回不依赖插件的原路径，不会导致不能交易。
     "plugins": {
-        "enabled": ["fast", "think", "sense", "radar", "analysis"],
+        "enabled": ["fast", "think", "sense", "radar", "analysis", "aipa"],
         "fast": {"workers": 8, "skip_legacy_scan": True},
         # 同向数量不限（用户 2026-12-07：开仓多空不可限制），方向交给 sense 按盘感裁决
         "think": {"max_same_side": 0, "chop_need": 7,
