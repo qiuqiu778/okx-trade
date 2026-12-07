@@ -1,0 +1,35 @@
+name: levreport
+
+# 只读：打印池内各合约的最大杠杆分布，回答「还会不会有杠杆不足挡单」。
+# 手机直连 OKX 会被墙，所以借 Actions 跑一次。
+
+on:
+  workflow_dispatch:
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install -q -r requirements.txt
+
+      - name: 恢复风控状态（里面有当日池子）
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: state.json
+          key: state-restore-lev
+          restore-keys: state-
+
+      - env:
+          OKX_API_KEY: ${{ secrets.OKX_API_KEY }}
+          OKX_SECRET_KEY: ${{ secrets.OKX_SECRET_KEY }}
+          OKX_PASSPHRASE: ${{ secrets.OKX_PASSPHRASE }}
+          OKX_DEMO: ${{ vars.OKX_DEMO || '0' }}
+        run: python ops/lev_report.py
