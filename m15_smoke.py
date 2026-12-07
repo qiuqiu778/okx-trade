@@ -26,6 +26,11 @@ INSTRUMENTS = [
      "tickSz": "0.00001", "lever": "75", "state": "live"},
     {"instId": "BTC-USDT-SWAP", "ctVal": "0.001", "lotSz": "1", "minSz": "1",
      "tickSz": "0.1", "lever": "75", "state": "live"},
+    # 同向闸门用例要用到更多币（一个币只能持一个方向）
+    {"instId": "SOL-USDT-SWAP", "ctVal": "1", "lotSz": "1", "minSz": "1",
+     "tickSz": "0.001", "lever": "75", "state": "live"},
+    {"instId": "XRP-USDT-SWAP", "ctVal": "100", "lotSz": "1", "minSz": "1",
+     "tickSz": "0.0001", "lever": "75", "state": "live"},
 ]
 PRICE = 0.115
 
@@ -44,6 +49,7 @@ class FakeOkx:
         self.pos = {}
         self.algos = []
         self.pending = []          # 普通挂单（止盈）
+        self.partial = []          # 市价减仓（部分止盈）
         self.orders = []
         self.fail_algo = False
         self.now = int(time.time())
@@ -81,9 +87,25 @@ class FakeOkx:
         if path == "/api/v5/trade/orders-pending":
             return list(self.pending)
         if path == "/api/v5/trade/order":
+            if body.get("ordType") == "market" and \
+                    str(body.get("reduceOnly", "")).lower() == "true":
+                # 部分止盈：按张数减仓，不动其余
+                iid = body["instId"]
+                sz = float(body.get("sz") or 0)
+                cur = self.pos.get(iid)
+                if cur:
+                    sign = 1 if float(cur["pos"]) > 0 else -1
+                    left = abs(float(cur["pos"])) - sz
+                    if left > 1e-9:
+                        cur["pos"] = str(sign * left)
+                    else:
+                        self.pos.pop(iid, None)
+                self.partial.append({"instId": iid, "sz": sz})
+                return [{"ordId": "r1"}]
             if body.get("ordType") == "limit" and body.get("reduceOnly") == "true":
                 self.pending.append({"instId": body["instId"], "ordId": "o1",
-                                     "reduceOnly": "true", "px": body["px"]})
+                                     "reduceOnly": "true", "px": body["px"],
+                                     "sz": body.get("sz")})
                 return [{"ordId": "o1"}]
             # 开仓（post_only 或市价）
             self.orders.append(dict(body))
@@ -303,6 +325,77 @@ def main():
     res12 = m15_live.trade(api12, cfg, send=False, now=NOW)
     check("没有下单", len(api12.orders) == 0, len(api12.orders))
     check("有计划输出", res12["opened"] == 0)
+
+    print("\n13) 浮盈 1R → 平掉一半 + 剩余止损移到开仓价（方案 A）")
+    prep_state(pos={"ARB-USDT-SWAP": {"t": NOW - 3600, "strategy": "m15",
+                                      "sl_pct": 0.008, "tp_pct": 0.024,
+                                      "sl_dist": PRICE * 0.008, "side": "long"}})
+    api13 = FakeOkx()
+    api13.pos["ARB-USDT-SWAP"] = {"instId": "ARB-USDT-SWAP", "pos": "5", "posSide": "net",
+                                  "avgPx": f"{PRICE}", "markPx": f"{PRICE * 1.009}",
+                                  "lever": "40", "margin": "0.2"}
+    api13.algos = [{"instId": "ARB-USDT-SWAP", "algoId": "a1", "sz": "5",
+                    "slTriggerPx": f"{PRICE * 0.992}"}]
+    api13.pending = [{"instId": "ARB-USDT-SWAP", "ordId": "o1", "reduceOnly": "true",
+                      "px": f"{PRICE * 1.024}", "sz": "5"}]
+    S.evaluate = lambda f, c: canned_signal(ok=False, blocked="票数不足")
+    m15_live.trade(api13, cfg, send=True, now=NOW)
+    check("平掉了 2 张（5 的一半，按 lotSz 向下取整）",
+          bool(api13.partial) and abs(api13.partial[0]["sz"] - 2) < 1e-9, api13.partial)
+    check("剩余 3 张", abs(float(api13.pos["ARB-USDT-SWAP"]["pos"]) - 3) < 1e-9,
+          api13.pos.get("ARB-USDT-SWAP"))
+    check("止损只剩 1 条且移到开仓价",
+          len(api13.algos) == 1
+          and abs(float(api13.algos[0]["slTriggerPx"]) - PRICE) < 1e-9, api13.algos)
+    check("止盈按剩余张数重挂",
+          len(api13.pending) == 1 and api13.pending[0].get("sz") == "3",
+          api13.pending)
+    check("state 标记 partial（不会重复减半）",
+          bool((T.load_state().get("pos") or {}).get("ARB-USDT-SWAP", {}).get("partial")),
+          T.load_state().get("pos"))
+    # 再跑一轮：已经 partial 的仓不应再减半
+    m15_live.trade(api13, cfg, send=True, now=NOW + 60)
+    check("第二轮不再减半", len(api13.partial) == 1, api13.partial)
+    check("第二轮仓位仍是 3 张",
+          abs(float(api13.pos["ARB-USDT-SWAP"]["pos"]) - 3) < 1e-9, api13.pos)
+
+    print("\n14) 同向已有 3 个多单 → 第 4 个多单被挡（方案 C）")
+    prep_state(pool=["XRP-USDT-SWAP"],
+               pos={"ARB-USDT-SWAP": {"t": NOW - 600, "strategy": "m15",
+                                      "sl_pct": 0.008, "tp_pct": 0.024, "side": "long"},
+                    "BTC-USDT-SWAP": {"t": NOW - 600, "strategy": "m15",
+                                      "sl_pct": 0.008, "tp_pct": 0.024, "side": "long"},
+                    "SOL-USDT-SWAP": {"t": NOW - 600, "strategy": "m15",
+                                      "sl_pct": 0.008, "tp_pct": 0.024, "side": "long"}})
+    api14 = FakeOkx()
+    for _iid in ("ARB-USDT-SWAP", "BTC-USDT-SWAP", "SOL-USDT-SWAP"):
+        api14.pos[_iid] = {"instId": _iid, "pos": "1", "posSide": "net",
+                           "avgPx": f"{PRICE}", "markPx": f"{PRICE}",
+                           "lever": "40", "margin": "0.2"}
+    S.evaluate = lambda f, c: canned_signal(1)
+    res14 = m15_live.trade(api14, cfg, send=True, now=NOW)
+    check("没有开第 4 个多单", res14["opened"] == 0, res14)
+    check("被挡原因是同向仓数", (res14.get("entry") or {}).get("blocked", {}).get("同向仓数"),
+          (res14.get("entry") or {}).get("blocked"))
+    check("仓位仍是 3 个", len(api14.pos) == 3, len(api14.pos))
+
+    print("\n15) 多头最近连亏 3 笔 → 多头冷却（方案 C）")
+    prep_state(trades=[{"side": "long", "pnl": -30.0, "t": NOW - 1200},
+                       {"side": "long", "pnl": -31.0, "t": NOW - 900},
+                       {"side": "long", "pnl": -29.0, "t": NOW - 600}])
+    S.evaluate = lambda f, c: canned_signal(1)
+    api15 = FakeOkx()
+    res15 = m15_live.trade(api15, cfg, send=True, now=NOW)
+    check("多头被冷却、没开仓", res15["opened"] == 0, res15)
+    check("被挡原因是同向连亏冷却",
+          (res15.get("entry") or {}).get("blocked", {}).get("同向连亏冷却"),
+          (res15.get("entry") or {}).get("blocked"))
+    # 冷却结束（2.5 小时后）自动解除：直接测判定函数，避免伪造 K 线时间
+    _mc = {**S.P, **cfg["m15"]}
+    check("2.5 小时后冷却解除",
+          m15_live._side_cool(T.load_state(), 1, NOW + int(2.5 * 3600), _mc) is None)
+    check("冷却中也只拦多头，空头照常",
+          m15_live._side_cool(T.load_state(), -1, NOW, _mc) is None)
 
     S.evaluate = orig_eval
     print("=" * 70)

@@ -376,7 +376,12 @@ def main():
                     # 保证金口径在 cross 下经常拿到 0：这时 roi 记 None，
                     # 绝不能让 None 参与乘法（2026-12-07 01:02 实盘就是这样炸的）。
                     roi = round(pnl / margin, 4) if margin > 0 else None
-                    tr = {"inst": gone, "side": last.get("side"),
+                    # net 模式下 posSide 是 "net"，取不到多/空；用开仓记录里的 side 兜底，
+                    # 否则「同向连亏冷却」在单向持仓账户上永远不触发（2026-12-07）。
+                    _side = last.get("side")
+                    if _side not in ("long", "short"):
+                        _side = info.get("side") or _side
+                    tr = {"inst": gone, "side": _side,
                           "kind": info.get("kind", "trend") or info.get("strategy"),
                           "entry": info.get("entry") or last.get("avg"),
                           "pnl": round(pnl, 4),

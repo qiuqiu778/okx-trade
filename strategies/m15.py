@@ -43,6 +43,11 @@ class M15Strategy(Strategy):
                 "scan_min": 5,
                 "rank": "adx_desc,atr_asc",
                 "max_side_gross_mult": mc.get("max_side_gross_mult"),
+                "max_same_side": mc.get("max_same_side"),
+                "partial_r": mc.get("partial_r"),
+                "partial_frac": mc.get("partial_frac"),
+                "side_loss_stop": mc.get("side_loss_stop"),
+                "side_cool_hours": mc.get("side_cool_hours"),
                 "max_open_per_cycle": mc.get("max_open_per_cycle")}
 
     def daily_cap(self):

@@ -528,7 +528,8 @@ def test_risk_caps():
                           "day_start": 100.0})
             cfg = {**T.CFG, "entry_mode": "m15", "strategy": "fake"}
             cfg["m15"] = {**T.CFG["m15"], "hours": (0, 24), "max_gap_min": 999,
-                          **m15_over}
+                          # 这一组用例只测「名义敞口」护栏，同向仓数护栏关掉
+                          "max_same_side": 0, **m15_over}
             logs = []
             import universe as U
             U.invalidate_meta()      # 别用上一个用例留下的合约参数缓存
@@ -553,6 +554,13 @@ def test_risk_caps():
         ok("敞口上限极小 → 一笔都开不出", res.get("planned") == 0, res.get("planned"))
         res, _ = run({"max_open_per_cycle": 0, "max_side_gross_mult": 0})
         ok("上限配 0 = 关闭护栏（5 笔全开）", res.get("planned") == 5, res.get("planned"))
+        # 同向仓数护栏（2026-12-07 C 方案）：5 个同向候选，最多同时持 3 个
+        res, logs = run({"max_open_per_cycle": 0, "max_side_gross_mult": 0,
+                         "max_same_side": 3})
+        ok("同向仓数上限 3 → 5 个候选只规划 3 笔", res.get("planned") == 3,
+           res.get("planned"))
+        ok("日志说明是同向仓数拦的", any("同向仓数" in x for x in logs),
+           [x for x in logs if "同向" in x][:2])
     finally:
         T.STATE_FILE, T.STOP_FILE = old_state, old_stop
         ST.get = real_get

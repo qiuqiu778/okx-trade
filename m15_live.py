@@ -11,7 +11,8 @@
       开仓后立刻挂止盈 + 止损，**止盈用挂单（maker 0.02%，不是市价 0.05%）**，
       挂不上就立即平仓；每轮巡检缺哪条补哪条，并对已平仓的币清理残留挂单。
 
-出场：止盈 3R / 止损 2.5×ATR / 持满 24 小时无条件平仓。
+出场：止盈 3R / 止损 3.5×ATR / 浮盈 1R 先平一半并把剩余止损移到开仓价 / 持满 24 小时无条件平仓。
+开仓闸门：同方向最多 3 仓；同方向最近 3 笔全亏 → 该方向冷却 2 小时（2026-12-07 A+C）。
 
 插件接入点（见 plugins/）：
   - fast    并行抓 15m/1H/4H（原来每个币 3 次串行请求，现在一次并行）+ K 线缓存
@@ -160,6 +161,145 @@ def _cancel_tp_algo(api, iid):
         except OkxError as e:
             _log(T.log, f"    撤止盈条件单失败 {iid}: {e}")
     return len(tps)
+
+
+# ---------------- 方案 A：部分止盈 + 保本（2026-12-07 用户选定） ----------------
+def _close_part(api, iid, p, sz):
+    """市价减仓 sz 张（reduceOnly）。只减半仓，不碰其余。"""
+    long_ = (p.get("side") == "long") if T.HEDGE["on"] else (p.get("pos", 0) > 0)
+    body = {"instId": iid, "tdMode": "cross",
+            "side": "sell" if long_ else "buy", "ordType": "market",
+            "sz": T.fs(sz), "reduceOnly": "true"}
+    if T.HEDGE["on"]:
+        body["posSide"] = "long" if long_ else "short"
+    api.private("POST", "/api/v5/trade/order", body=body)
+
+
+def _cancel_side_orders(api, iid):
+    """撤掉这个币的减仓挂单（止盈）和条件单（止损）。平掉一半后必须整套重挂，
+    因为交易所的挂单/条件单都按「张数」挂，张数变了旧单就对不上。"""
+    n = 0
+    try:
+        pend = api.private("GET", "/api/v5/trade/orders-pending", {"instType": "SWAP"}) or []
+    except OkxError:
+        pend = []
+    for o in pend:
+        if o.get("instId") != iid or str(o.get("reduceOnly", "")).lower() != "true":
+            continue
+        try:
+            api.private("POST", "/api/v5/trade/cancel-order",
+                        body={"instId": iid, "ordId": o.get("ordId")})
+            n += 1
+        except OkxError:
+            pass
+    try:
+        algos = T.pending_algos(api).get(iid, [])
+    except OkxError:
+        algos = []
+    for a in algos:
+        try:
+            api.private("POST", "/api/v5/trade/cancel-algos",
+                        body=[{"instId": iid, "algoId": a["algoId"]}])
+            n += 1
+        except OkxError:
+            pass
+    return n
+
+
+def _lock_in(api, pos, meta, send, log, mc, now):
+    """方案 A：浮盈 ≥ partial_r 时平掉一部分，剩余仓位止损移到开仓价。
+
+    只处理本策略（m15）开的仓，每个仓只做一次（state 里 partial=True 后跳过）。
+    为什么不等交易所的止盈挂单：止盈挂单按全仓张数挂，减半后剩余张数对不上；
+    由主循环「平一半 → 撤旧单 → 按剩余张数重挂保本止损 + 3R 止盈」状态最干净。
+    返回本轮锁利润的仓数。
+    """
+    if not send or not pos:
+        return 0
+    st = T.load_state()
+    done = 0
+    for iid, p in list(pos.items()):
+        info = (st.get("pos") or {}).get(iid) or {}
+        if info.get("strategy") != "m15" or info.get("partial"):
+            continue
+        m = meta.get(iid) or {}
+        entry = float(p.get("avg_px") or 0)
+        mark = float(p.get("mark") or 0)
+        sl_dist = float(info.get("sl_dist") or 0)
+        if entry <= 0 or mark <= 0 or sl_dist <= 0:
+            continue
+        long_ = (p.get("side") == "long") if T.HEDGE["on"] else (p.get("pos", 0) > 0)
+        sign = 1 if long_ else -1
+        gain_r = (mark - entry) * sign / sl_dist
+        if gain_r < float(mc.get("partial_r") or 0):
+            continue
+        sz_total = abs(float(p.get("pos") or 0))
+        lot = m.get("lotSz") or "1"
+        close_sz = T.rnd_down(sz_total * float(mc.get("partial_frac") or 0.5), lot)
+        if close_sz <= 0 or close_sz >= sz_total:
+            continue
+        rest = T.rnd_down(sz_total - close_sz, lot)
+        if rest <= 0:
+            continue
+        # 1) 先市价平掉一半（taker 5bp，只有半仓，代价约 0.02R）
+        try:
+            _close_part(api, iid, p, close_sz)
+        except OkxError as e:
+            _log(log, f"  {iid:20} 部分止盈下单失败 {e} → 下轮再试")
+            continue
+        # 2) 旧止盈/止损按全仓张数挂的，全部撤掉重挂
+        _cancel_side_orders(api, iid)
+        # 3) 剩余仓：止损移到开仓价（保本），止盈仍按开仓时记录的 tp_pct（3R）
+        sl_px = T.rnd_px(entry, m.get("tickSz") or "0.0001")
+        tp_pct = float(info.get("tp_pct") or 0)
+        tp_px = T.rnd_px(entry * (1 + sign * tp_pct), m.get("tickSz") or "0.0001") \
+            if tp_pct > 0 else 0.0
+        try:
+            T.place_leg(api, iid, "sell" if long_ else "buy",
+                        ("long" if long_ else "short") if T.HEDGE["on"] else None,
+                        rest, sl_px, "sl")
+        except OkxError as e:
+            # 保本止损没挂上：交给下一轮的 _repair / 裸仓巡检补，别留裸仓
+            _log(log, f"  {iid:20} 剩余仓保本止损重挂失败 {e}（巡检会补）")
+        if tp_px > 0:
+            try:
+                _tp_limit(api, iid, long_, rest, tp_px)
+            except OkxError as e:
+                _log(log, f"  {iid:20} 剩余仓止盈挂单失败 {e}")
+        st = T.load_state()
+        pp = (st.get("pos") or {}).setdefault(iid, {})
+        pp.update({"partial": True, "partial_sz": close_sz, "be_px": sl_px,
+                   "partial_t": int(now)})
+        T.save_state(st)
+        done += 1
+        _log(log, f"  {iid:20} 浮盈 {gain_r:.2f}R → 平掉 {close_sz:g} 张"
+                  f"（{float(mc.get('partial_frac') or 0.5):.0%}），"
+                  f"剩余 {rest:g} 张止损移到开仓价 {T.fs(sl_px)}")
+    return done
+
+
+def _side_cool(st, side, now, mc):
+    """同方向连续止损 N 笔后，该方向冷却 H 小时。返回冷却结束时间（HH:MMZ）或 None。
+
+    用 state["trades"] 现算，不另存计数器：重启/接力后不会丢，也不会漏记一次就卡死。
+    """
+    n = int(mc.get("side_loss_stop") or 0)
+    hours = float(mc.get("side_cool_hours") or 0)
+    if n <= 0 or hours <= 0:
+        return None
+    side_s = "long" if side > 0 else "short"
+    tr = [t for t in (st.get("trades") or [])
+          if str(t.get("side") or "") == side_s and t.get("pnl") is not None]
+    if len(tr) < n:
+        return None
+    tr.sort(key=lambda x: float(x.get("t") or 0))
+    last = tr[-n:]
+    if not all(float(t.get("pnl") or 0) < 0 for t in last):
+        return None
+    until = float(last[-1].get("t") or 0) + hours * 3600
+    if until <= now:
+        return None
+    return time.strftime("%H:%MZ", time.gmtime(until))
 
 
 def _cleanup_flat(api, pos, send, log):
@@ -386,6 +526,8 @@ def trade(api, cfg, send, log=None, now=None):
         strat = None
 
     # ---- 1) 主动出场：按仓位记录里的策略名找对应策略 ----
+    meta = fast.meta(api) if fast is not None else U.swap_meta(api)
+    mc = {**S.P, **(cfg.get("m15") or {})}
     for iid, p in list(pos.items()):
         info = held.get(iid) or {}
         sname = info.get("strategy")
@@ -406,8 +548,21 @@ def trade(api, cfg, send, log=None, now=None):
             pos.pop(iid, None)
             closed += 1
 
+    # ---- 1.5) 方案 A：浮盈到 1R → 平掉一半 + 剩余止损移到开仓价 ----
+    # 放在保护巡检之前：重挂完的「剩余仓」能被 _repair 当场验证；重挂失败也会被巡检补上。
+    try:
+        locked = _lock_in(api, pos, meta, send, log, mc, now)
+    except Exception as e:
+        locked = 0
+        _log(log, f"  部分止盈异常 {type(e).__name__}: {e}")
+    if locked:
+        # _lock_in 自己读过并写过 state；这里必须重读，否则后面保存的旧 st
+        # 会把刚写进去的 partial 标记覆盖掉（第二轮会再减半一次）。
+        st = T.load_state()
+        P.attach_state(st)
+        held = st.get("pos") or {}
+
     # ---- 2) 保护巡检 + 残留清理 ----
-    meta = fast.meta(api) if fast is not None else U.swap_meta(api)
     try:
         _repair(api, pos, held, meta, send, log)
         _cleanup_flat(api, pos, send, log)
@@ -418,8 +573,10 @@ def trade(api, cfg, send, log=None, now=None):
     # 用户 2026-12-07：笔数不限制（可以多个同向），但「同向名义敞口」要有上限，
     # 否则普涨行情一轮 50+ 个 6/6 候选，10 个仓全做多 = 1 个放大 10 倍的 BTC 多单。
     # 敞口按「张数 × ctVal × 标记价」算，和 status 里的名义口径一致。
-    mc = {**S.P, **(cfg.get("m15") or {})}
+    # 2026-12-07 22:56 再加一条「同向仓数上限」：名义敞口挡不住「止损后立刻补一个同向」，
+    # 11 个多单就是这么滚出来的——一天被同一段下跌扫掉 10 笔。
     side_gross = {1: 0.0, -1: 0.0}
+    side_cnt = {1: 0, -1: 0}
     for iid, p in pos.items():
         m = meta.get(iid) or {}
         try:
@@ -427,7 +584,9 @@ def trade(api, cfg, send, log=None, now=None):
                 * float(p.get("mark") or 0)
         except (TypeError, ValueError):
             ntl = 0.0
-        side_gross[1 if float(p.get("pos") or 0) > 0 else -1] += ntl
+        _sd = 1 if float(p.get("pos") or 0) > 0 else -1
+        side_gross[_sd] += ntl
+        side_cnt[_sd] += 1
     side_cap_mult = float(mc.get("max_side_gross_mult") or 0.0)
     batch_cap = int(mc.get("max_open_per_cycle") or 0)
 
@@ -626,6 +785,25 @@ def trade(api, cfg, send, log=None, now=None):
         side = int(c.get("side") or ev.get("side") or 0)
         price = float(c["price"])
 
+        # 同向闸门（2026-12-07 22:56 用户选定的 C 方案）：
+        #   1) 同方向最多同时持 max_same_side 个仓——治「11 个多单一起被一段下跌扫光」
+        #   2) 同方向最近 side_loss_stop 笔全亏 → 该方向冷却 side_cool_hours 小时
+        # 只在开仓前挡，不影响已有仓位的止损/止盈；被挡的候选不标记 seen，冷却完还能上。
+        max_same = int(mc.get("max_same_side") or 0)
+        if max_same and side_cnt.get(side, 0) >= max_same:
+            _blk("同向仓数")
+            _log(log, f"  {iid:20} 跳过：同向已有 {side_cnt[side]} 仓"
+                      f"（同向仓数上限 {max_same}）")
+            continue
+        cool_until = _side_cool(st, side, now, mc)
+        if cool_until:
+            _blk("同向连亏冷却")
+            _log(log, f"  {iid:20} 跳过：{'多' if side > 0 else '空'}头最近连亏 "
+                      f"{int(mc.get('side_loss_stop') or 0)} 笔"
+                      f"（{float(mc.get('side_cool_hours') or 0):g}h）"
+                      f"，冷却到 {cool_until}")
+            continue
+
         # 股票 / ETF 代币一律不碰（2026-12-07 07:55 实盘发现）：
         # 当日池子是按天缓存的，universe.STOCK 补的名单要等明天重建池子才生效，
         # 所以在这里再拦一次。这些标的休市时 15m K 线平躺、ATR 只剩 0.02%，
@@ -685,6 +863,7 @@ def trade(api, cfg, send, log=None, now=None):
         strat.annotate(c, log)
         row = {"instId": iid, "meta": meta[iid]}
         side_gross[side] = side_gross.get(side, 0.0) + float(t["notional"])
+        side_cnt[side] = side_cnt.get(side, 0) + 1   # 本轮已开/已计划的同向仓数
         if not send:
             slots -= 1
             planned += 1
