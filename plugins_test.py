@@ -1015,6 +1015,12 @@ def test_aipa():
     _o, hit2 = A.eval_shadow(hist2, {"AAA-USDT-SWAP": df2}, idx2[10].timestamp(), 4)
     ok("涨了→down 算错", hit2["correct"] == 0 and hit2["rate"] == 0.0, hit2)
 
+    # 间隔：2026-12-08 用户把「每 4 小时」改成「每 1 小时」，别被改回去
+    import plugins as PL
+    ok("AI 分析默认 1 小时一次",
+       float((PL.DEFAULT_CFG.get("aipa") or {}).get("interval_h") or 0) == 1.0,
+       PL.DEFAULT_CFG.get("aipa", {}).get("interval_h"))
+
     # 没配 Key：只写一条 why，不抛异常、不发请求
     old = os.environ.pop("DEEPSEEK_API_KEY", None)
     try:

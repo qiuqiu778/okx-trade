@@ -69,7 +69,9 @@ DEFAULT_CFG = {
     },
     # AI 价格行为分析：只写 status 给手机看，不下单（要配 DEEPSEEK_API_KEY 才跑）。
     "aipa": {
-        "interval_h": 4,             # 每 4 小时分析一次（再密成本不划算）
+        # 2026-12-08 用户选「1 小时一次」：约 ¥0.7/天（7 个持仓时），
+        # 面板上的方向/结构/见顶结论每小时刷新一次；只有持仓非空时才跑，空仓不花钱。
+        "interval_h": 1,
         "max_pos": 10,               # 最多分析几个持仓
         "model": "deepseek-chat",
         "base_url": "https://api.deepseek.com",

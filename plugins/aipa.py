@@ -7,14 +7,14 @@
 
 工作方式（每次 status 推送时调用）：
   1. 有 DEEPSEEK_API_KEY 才跑；没配就只在 status 里写一条 why，不报错。
-  2. 每 interval_h 小时最多跑一次（默认 4h）；只分析当前持仓，最多 max_pos 个。
+  2. 每 interval_h 小时最多跑一次（默认 1h，用户 2026-12-08 选定）；只分析当前持仓，最多 max_pos 个。
   3. 每个币取 15m/1H/4H 最近若干根 K 线，一次性打包给模型（省 token），
      要求回严格 JSON：方向/概率/结构/是否见顶/关键位/失效位/理由。
   4. 结果写 status.ai（手机插件读），并记 state.ai_last / state.ai_hist。
   5. 影子记账：上次的判断按 4 小时后的真实价格判对错，算命中率——
      这是验证「80% 胜率」的唯一办法，不靠嘴。
 
-成本控制：默认一次批量、只分析持仓、4 小时一次；usage 写进 status，手机能看。
+成本控制：默认一次批量、只分析持仓、1 小时一次（≈¥0.7/天）；空仓不跑。usage 写进 status，手机能看。
 任何异常都只记一笔，绝不影响交易主流程（插件总线本来就 isolate）。
 """
 import json
@@ -257,12 +257,12 @@ class Aipa(Plugin):
                                           "why": "未配置 DEEPSEEK_API_KEY（加到 GitHub secrets 后下一段对监控生效）",
                                           "t": int(now)}
             return {}
-        interval = float(c.get("interval_h", 4)) * 3600
+        interval = float(c.get("interval_h", 1)) * 3600
         run = bool(pos) and api is not None and \
             now - float(last.get("t") or 0) >= interval
         if run:
             res = self._run(api, pos, st, c)
-            res["interval_h"] = float(c.get("interval_h", 4))
+            res["interval_h"] = float(c.get("interval_h", 1))
             res["horizon_h"] = float(c.get("shadow_horizon_h", 4))
             # 影子记账：用本次已经抓到的 1H K 线判上次的对错
             hist = st.get("ai_hist") or []
