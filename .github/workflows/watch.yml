@@ -54,7 +54,7 @@ jobs:
           OKX_API_KEY: ${{ secrets.OKX_API_KEY }}
           OKX_SECRET_KEY: ${{ secrets.OKX_SECRET_KEY }}
           OKX_PASSPHRASE: ${{ secrets.OKX_PASSPHRASE }}
-          OKX_DEMO: "0"
+          OKX_DEMO: ${{ vars.OKX_DEMO || '0' }}
           TRADE_ENABLED: ${{ vars.TRADE_ENABLED }}
           GITHUB_TOKEN: ${{ github.token }}
         run: python watch.py --max-minutes 330

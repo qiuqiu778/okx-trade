@@ -965,3 +965,14 @@ m15_smoke 全绿。
 side/sz 正好是平仓）。机器人两份日志里都没有任何平仓调用（`_close` 会打「平仓完成」），
 `closeall`/`fixtpsl` 工作流今天也没跑过。所以不是当前代码路径干的，需要确认是
 手动平仓还是别的程序/设备在动同一个账户。
+
+## 2026-12-07 09:58 切到模拟盘（用户提供 demo API Key）
+
+- 做法：GitHub 仓库 secrets（OKX_API_KEY / OKX_SECRET_KEY / OKX_PASSPHRASE）换成模拟盘
+  的 Key，新增仓库变量 `OKX_DEMO=1`，所有 workflow 的 `OKX_DEMO` 改成
+  `${{ vars.OKX_DEMO || '0' }}`（以后切回实盘：`gh variable set OKX_DEMO --body 0`）。
+- 关键：**换账户必须清交易账本**。`trader.ensure_account_state()` 用 state 里的
+  `account` 字段判断，不一致就清掉 仓位/成交/权益曲线/风控起点（hwm/day_start），
+  只保留当天池子缓存。不清的话：实盘 hwm=16.8 配模拟盘 10 万权益 → 回撤 99% 直接熔断。
+- 切换后实盘仓位不再被机器人管理（切走前已空仓）；模拟盘余额/持仓从零开始记账。
+- 待确认：模拟盘账户初始资金、下单最小张数是否和实盘一致（不同账户权限可能不同）。

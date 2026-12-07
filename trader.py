@@ -993,7 +993,30 @@ def _m15_fast_path(cfg):
     return bool((pc.get("fast") or {}).get("skip_legacy_scan", True))
 
 
+def ensure_account_state():
+    """切到另一个账户（实盘 <-> 模拟盘）时清空交易账本。
+
+    为什么必须清：风控起点（hwm/day_start）、成交记录、权益曲线都是**按账户**的。
+    拿实盘的 hwm=16.8 去算模拟盘的 10 万权益，回撤立刻是 99% → 直接熔断；
+    反过来用模拟盘的 10 万当 hwm，实盘的真实回撤就永远算不出来。
+    只有池子缓存（当天按成交额建的）跟账户无关，可以留着。
+
+    用 OKX_DEMO 环境变量判断账户；state 里记 account 字段，只在不一致时清一次。
+    """
+    acct = "demo" if os.getenv("OKX_DEMO", "0") == "1" else "live"
+    st = load_state()
+    if st.get("account") == acct:
+        return st
+    keep = {k: st[k] for k in ("pool_day", "pool", "pool_sig", "fees_last") if k in st}
+    keep["account"] = acct
+    save_state(keep)
+    log(f"账户切换：{st.get('account') or '未知'} → {acct}，已清空旧交易账本"
+        f"（仓位/成交/权益曲线/风控起点）")
+    return keep
+
+
 def run_once(api, cfg, send, pretend=0.0):
+    ensure_account_state()
     equity = api.balance_usdt() if not pretend else pretend
     if pretend:
         st, dd = load_state(), 0.0

@@ -316,6 +316,7 @@ def main():
         hb(f"读账户配置失败: {e}")
 
     P.load(cfg, api, hb)
+    T.ensure_account_state()          # 实盘/模拟盘切换时清旧账本（见 trader.py）
     pls = [pl.name for pl in (P.bus().plugins if P.bus() else [])]
     hb(f"插件 {len(pls)} 个：{', '.join(pls) if pls else '无'}")
 

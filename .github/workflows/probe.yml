@@ -14,5 +14,5 @@ jobs:
           OKX_API_KEY: ${{ secrets.OKX_API_KEY }}
           OKX_SECRET_KEY: ${{ secrets.OKX_SECRET_KEY }}
           OKX_PASSPHRASE: ${{ secrets.OKX_PASSPHRASE }}
-          OKX_DEMO: "0"
+          OKX_DEMO: ${{ vars.OKX_DEMO || '0' }}
         run: python trader.py --min-sizes
