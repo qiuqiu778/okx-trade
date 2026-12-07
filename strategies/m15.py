@@ -41,7 +41,9 @@ class M15Strategy(Strategy):
                 "max_pos": int((self.cfg or {}).get("max_pos") or 0),
                 "scan_all": bool((self.cfg or {}).get("scan_all")),
                 "scan_min": 5,
-                "rank": "adx_desc,atr_asc"}
+                "rank": "adx_desc,atr_asc",
+                "max_side_gross_mult": mc.get("max_side_gross_mult"),
+                "max_open_per_cycle": mc.get("max_open_per_cycle")}
 
     def daily_cap(self):
         return int(self.mc.get("max_trades_day") or 0) or None

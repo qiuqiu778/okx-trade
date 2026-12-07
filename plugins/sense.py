@@ -135,6 +135,7 @@ class Sense(Plugin):
 
         long_n = sum(1 for p in pos.values() if pos_is_long(p))
         short_n = len(pos) - long_n
+        long_gross, short_gross = self._gross_by_side(pos, api)
         slots = len(pos)
         sense = sense_score(breadth.get("avg24"), breadth.get("up_ratio"))
         pidx = pos_index_of(exposure, eq, gross_mult, slots, max_pos)
@@ -156,6 +157,11 @@ class Sense(Plugin):
             "max_pos": max_pos,
             "longs": long_n,
             "shorts": short_n,
+            # 同向名义敞口（护栏口径：同方向 ≤ 权益 × side_cap_mult）
+            "long_gross": round(long_gross, 4),
+            "short_gross": round(short_gross, 4),
+            "side_cap_mult": float(((cfg or {}).get("m15") or {}).get(
+                "max_side_gross_mult") or 0.0),
             "need": kw.get("need"),
             "t": int(time.time()),
         }
@@ -179,6 +185,26 @@ class Sense(Plugin):
         except Exception:
             pass
         return {"avg24": 0.0, "up_ratio": 0.5, "n": 0, "regime": "中性"}
+
+    def _gross_by_side(self, pos, api):
+        """多/空各自的名义敞口，和 m15_live 的同向敞口护栏同口径。"""
+        try:
+            meta = U.swap_meta(api) if api is not None else {}
+        except Exception:
+            return 0.0, 0.0
+        long_g = short_g = 0.0
+        for iid, p in pos.items():
+            m = meta.get(iid) or {}
+            try:
+                ntl = abs(float(p.get("pos") or 0)) * float(m.get("ctVal") or 0) \
+                    * float(p.get("mark") or 0)
+            except (TypeError, ValueError):
+                ntl = 0.0
+            if pos_is_long(p):
+                long_g += ntl
+            else:
+                short_g += ntl
+        return long_g, short_g
 
     def _exposure(self, pos, api):
         """名义敞口 = Σ |张数| × 每张面值(ctVal) × 标记价。拿不到 ctVal 就返回 (0, False)。"""

@@ -376,7 +376,7 @@ def trade(api, cfg, send, log=None, now=None):
     P.attach_state(st)
     held = st.get("pos") or {}
     pos = T.current_positions(api)
-    opened = closed = 0
+    opened = closed = planned = 0
     fast = P.get("fast")
     P.emit("cycle_start", now=now)
     try:
@@ -413,6 +413,23 @@ def trade(api, cfg, send, log=None, now=None):
         _cleanup_flat(api, pos, send, log)
     except Exception as e:
         _log(log, f"  巡检异常 {type(e).__name__}: {e}")
+
+    # ---- 2.5) 同向敞口护栏 ----
+    # 用户 2026-12-07：笔数不限制（可以多个同向），但「同向名义敞口」要有上限，
+    # 否则普涨行情一轮 50+ 个 6/6 候选，10 个仓全做多 = 1 个放大 10 倍的 BTC 多单。
+    # 敞口按「张数 × ctVal × 标记价」算，和 status 里的名义口径一致。
+    mc = {**S.P, **(cfg.get("m15") or {})}
+    side_gross = {1: 0.0, -1: 0.0}
+    for iid, p in pos.items():
+        m = meta.get(iid) or {}
+        try:
+            ntl = abs(float(p.get("pos") or 0)) * float(m.get("ctVal") or 0) \
+                * float(p.get("mark") or 0)
+        except (TypeError, ValueError):
+            ntl = 0.0
+        side_gross[1 if float(p.get("pos") or 0) > 0 else -1] += ntl
+    side_cap_mult = float(mc.get("max_side_gross_mult") or 0.0)
+    batch_cap = int(mc.get("max_open_per_cycle") or 0)
 
     # ---- 3) 开新仓 ----
     # 名额/日限额满了也**照常扫描**，只是不下单：
@@ -565,14 +582,30 @@ def trade(api, cfg, send, log=None, now=None):
         if t is None:
             _log(log, f"  {iid:20} 跳过：{why}")
             continue
+
+        # 单轮开仓批次：一轮开太多就是同一根 bar 的批量下单，历史证明会立刻反向被扫
+        if batch_cap and (opened + planned) >= batch_cap:
+            _log(log, f"  本轮已开 {opened + planned} 笔（单轮上限 {batch_cap}）"
+                      f"→ 剩余候选下一轮再上")
+            break
+        # 同向名义敞口上限（笔数不限，只限方向上的总仓位）
+        if side_cap_mult > 0:
+            cap_u = equity * side_cap_mult
+            cur = side_gross.get(side, 0.0)
+            if cur + float(t["notional"]) > cap_u + 1e-9:
+                _log(log, f"  {iid:20} 跳过：同向敞口 {cur:,.1f} + {t['notional']:,.1f}U "
+                          f"> 上限 {cap_u:,.1f}U（权益×{side_cap_mult:g}）")
+                continue
         _log(log, f"  {iid:20} {'多' if side > 0 else '空'} 信号 {strat.describe(c)} | "
                   f"{t['sz']:g} 张 {t['lev']}x 名义 {t['notional']:,.2f} "
                   f"保证金 {t['margin']:,.2f} | "
                   f"SL {t['sl_pct']:.2%}({t['sl_loss']:.3f}U) TP {t['tp_pct']:.2%}")
         strat.annotate(c, log)
         row = {"instId": iid, "meta": meta[iid]}
+        side_gross[side] = side_gross.get(side, 0.0) + float(t["notional"])
         if not send:
             slots -= 1
+            planned += 1
             continue
         try:
             # 只做 maker：post_only 挂单，不成交就刷新盘口再挂，最多 3 次；
@@ -623,7 +656,8 @@ def trade(api, cfg, send, log=None, now=None):
         slots -= 1
         left_today -= 1
         opened += 1
-    return {"opened": opened, "closed": closed, "slots": max(0, slots),
+    return {"opened": opened, "planned": planned, "closed": closed,
+            "slots": max(0, slots),
             "need": need, "breadth": breadth,
             "strategy": strat.name if strat else None, "shadow": shadow_res}
 

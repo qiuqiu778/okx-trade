@@ -483,6 +483,82 @@ def test_sl_tier():
                               for a in (0.001, 0.003, 0.006, 0.012, 0.03)), "ok")
 
 
+# ---------------- 6c) 同向敞口 / 单轮批次上限 ----------------
+def test_risk_caps():
+    """用户 2026-12-07：笔数不限制，但同向名义敞口和单轮批次要有上限。
+
+    真信号的候选数随时间随机（同一根 bar 才有信号），所以这里用一个假策略
+    直接喂 5 个候选，专测执行层的两道护栏。
+    """
+    print("\n[6c] 同向敞口 / 单轮批次上限")
+    import strategies as ST
+    from strategies.base import Strategy
+
+    class FakeStrat(Strategy):
+        name = "fake"
+        label = "假策略"
+
+        def scan(self, ctx):
+            return [{"inst": iid, "bar_ts": int(ctx["now"]), "price": 100.0,
+                     "side": 1, "ev": {"side": 1, "score": 7, "valid": 7, "need": 6,
+                                       "adx": 30, "atr_pct": 0.01, "ok": True}}
+                    for iid in ctx["ids"]]
+
+        def plan(self, cand, ctx):
+            ntl = 30.0
+            return {"sig": 1, "sz": 1, "lev": 30, "notional": ntl,
+                    "margin": ntl / 30, "sl_pct": 0.02, "tp_pct": 0.06,
+                    "sl_dist": 2.0, "tp_dist": 6.0, "sl_loss": ntl * 0.02,
+                    "kind": "m15", "price": 100.0}, ""
+
+    real_get = ST.get
+    tmp = tempfile.mkdtemp(prefix="okxgrid-cap-")
+    old_state, old_stop = T.STATE_FILE, T.STOP_FILE
+    T.STATE_FILE, T.STOP_FILE = os.path.join(tmp, "state.json"), os.path.join(tmp, "STOP")
+    try:
+        ids = [f"F{i}-USDT-SWAP" for i in range(5)]
+        api = FakeApi(ids=ids, latency=0.0)
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        T.save_state({"pool_day": today, "pool": ids, "pool_sig": "all", "pos": {},
+                      "fake_day": today, "hwm": 100.0, "day_start": 100.0})
+
+        def run(m15_over):
+            T.save_state({"pool_day": today, "pool": ids, "pool_sig": "all",
+                          "pos": {}, "fake_day": today, "hwm": 100.0,
+                          "day_start": 100.0})
+            cfg = {**T.CFG, "entry_mode": "m15", "strategy": "fake"}
+            cfg["m15"] = {**T.CFG["m15"], "hours": (0, 24), "max_gap_min": 999,
+                          **m15_over}
+            logs = []
+            import universe as U
+            U.invalidate_meta()      # 别用上一个用例留下的合约参数缓存
+            P.reset()
+            P.load(cfg, api, None)
+            ST.get = lambda name, c=None: FakeStrat(c) if name == "fake" else real_get(name, c)
+            try:
+                return m15_live.trade(api, cfg, send=False, log=logs.append), logs
+            finally:
+                ST.get = real_get
+
+        res, _ = run({"max_open_per_cycle": 2})
+        ok("单轮批次上限 2 → 只规划 2 笔（共 5 个候选）", res.get("planned") == 2,
+           res.get("planned"))
+        res, logs = run({"max_open_per_cycle": 0, "max_side_gross_mult": 1.0})
+        # 权益 100U × 1.0 = 100U 上限，每笔 30U → 最多 3 笔
+        ok("同向敞口上限权益×1 → 5 个候选只开 3 笔", res.get("planned") == 3,
+           res.get("planned"))
+        ok("日志说明了是敞口上限拦的", any("同向敞口" in x for x in logs),
+           [x for x in logs if "敞口" in x][:2])
+        res, _ = run({"max_open_per_cycle": 0, "max_side_gross_mult": 0.0001})
+        ok("敞口上限极小 → 一笔都开不出", res.get("planned") == 0, res.get("planned"))
+        res, _ = run({"max_open_per_cycle": 0, "max_side_gross_mult": 0})
+        ok("上限配 0 = 关闭护栏（5 笔全开）", res.get("planned") == 5, res.get("planned"))
+    finally:
+        T.STATE_FILE, T.STOP_FILE = old_state, old_stop
+        ST.get = real_get
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 # ---------------- 7) 端到端：m15_live.trade（DRY-RUN） ----------------
 def test_e2e():
     print("\n[7] 端到端：m15_live.trade 只扫不下单")
@@ -936,6 +1012,7 @@ def main():
     test_same_cycle_pos()
     test_full_slots_scan()
     test_sl_tier()
+    test_risk_caps()
     test_protect_m15()
     test_chase()
     test_rank()
