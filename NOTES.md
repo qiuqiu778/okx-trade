@@ -927,10 +927,12 @@ sense / think 都改用它；新增对冲模式回归用例。
 - `trader.py`：CFG 补回 `tp_sl_ratio`（老路径用），且全部改 `.get(...,1.25)`；
   `ensure_tpsl` 补挂止盈止损优先用开仓时记录的 `sl_dist/tp_dist`（否则 30x 会按
   老口径补成 3% 止损，比计划宽 3 倍）。
-- `universe.py` / `trader.get_pool`：池子剔除「合约最大杠杆 < 30x」的品种
-  （`pool_min_max_lev=30`，缓存签名带 `|lev30` 自动重建）；STOCK 名单再补 27 个
+- `universe.py` / `trader.get_pool`：STOCK 名单再补 27 个
   （TMF/TLT/BRKB/JNJ/WMT/EIDO/ADBE/SMH/ARM/ORCL/AMAT/GE/TWLO/ZM/FLNC/CRDO/
   GPRO/UMC/INFQ/HYUNDAI/MURATA/ACN/UNH/EWZ/BWET/CSOPSAMSUNG2L/SAMSUNG2L）。
+  · 杠杆 <30x 的品种不进**候选**（`m15_live` 排序前预筛，计入 entry.blocked）；
+    不给池子加杠杆门槛：实测 OKX 有 406 个币只有 20x，过滤后池子 497→74，
+    「扫全部永续」就没了。`pool_min_max_lev` 开关默认 0（关）。
 - `m15_live.py`：
   · 新增 `status.entry`：本轮候选数、多/空分布、名额、已开、每道闸门拦截数
     （杠杆不足/股票代币/盘感否决/决策否决/计划失败/同向敞口/单轮上限/名额）、
