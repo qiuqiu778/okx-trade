@@ -6,9 +6,12 @@
 import collections
 import json
 import os
+import sys
 
-import universe as U
-from okx import Okx
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import universe as U  # noqa: E402
+from okx import Okx  # noqa: E402
 
 
 def main():
