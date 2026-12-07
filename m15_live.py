@@ -437,8 +437,10 @@ def trade(api, cfg, send, log=None, now=None):
     #   2) 满仓时更需要监控，知道下一根 bar 有没有更好的机会
     # K 线有缓存，扫一轮几乎不花请求（同一根 bar 内 0 次网络请求）。
     slots = int(cfg.get("max_pos", 6)) - len(pos)
+    open_block = ""
     if slots <= 0:
-        _log(log, f"  名额已满（{len(pos)}/{cfg.get('max_pos')}）→ 本轮只扫不开")
+        open_block = f"名额已满（{len(pos)}/{cfg.get('max_pos')}），本轮只扫不开"
+        _log(log, f"  {open_block}")
 
     today = time.strftime("%Y-%m-%d", time.gmtime(now))
     cap = strat.daily_cap() if strat is not None else None
@@ -453,7 +455,8 @@ def trade(api, cfg, send, log=None, now=None):
             st[f"{strat.name}_cap"] = int(cap)
             left_today = int(cap) - int(st.get(n_key) or 0)
             if left_today <= 0:
-                _log(log, f"  今日已开 {st.get(n_key)} 笔，达到上限 {cap} → 只扫不开")
+                open_block = f"今日已开 {st.get(n_key)} 笔，达到上限 {cap}"
+                _log(log, f"  {open_block} → 只扫不开")
                 can_open = False
         else:
             st[f"{strat.name}_cap"] = 0     # 每日不限：清掉额度，雷达不再报「额度用完」
@@ -567,7 +570,9 @@ def trade(api, cfg, send, log=None, now=None):
     def _entry(opened_now=0):
         """本轮开仓闸门的可读快照：手机面板/推送共用。"""
         nxt = int(bar_ts_now // 3600 * 3600 + 3600)
-        if not session_ok:
+        if open_block:
+            why = open_block
+        elif not session_ok:
             why = (f"跳过时段 UTC {bar_hour:02d}:00（黑名单 "
                    f"{'/'.join(f'{h:02d}' for h in hours_skip)}），"
                    f"下一可开时段 {time.strftime('%H:%M', time.gmtime(nxt))}Z")
@@ -588,6 +593,7 @@ def trade(api, cfg, send, log=None, now=None):
                 "hours_skip": hours_skip,
                 "session_next": None if session_ok else
                 time.strftime("%H:%MZ", time.gmtime(nxt)),
+                "open_block": open_block,
                 "cands": len(cands), "expired": n_expired,
                 "sides": sides, "opened": opened_now,
                 "slots": max(0, slots), "max_pos": int(cfg.get("max_pos") or 0),
