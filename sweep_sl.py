@@ -53,28 +53,28 @@ def sim(f, score, valid, sl_mult, sl_hi, sl_lo, tp_r, hold, need=6,
             sl_p, tp_p = p0 * (1 - sl_pct), p0 * (1 + sl_pct * tp_r)
         else:
             sl_p, tp_p = p0 * (1 + sl_pct), p0 * (1 - sl_pct * tp_r)
-        exit_p, bars = None, 0
+        exit_p, bars, typ = None, 0, "time"
         for k in range(j, min(j + hold, n)):
             bars = k - j + 1
             if side > 0:
                 if l[k] <= sl_p:
-                    exit_p = o[k] if o[k] < sl_p else sl_p
+                    exit_p, typ = (o[k] if o[k] < sl_p else sl_p), "sl"
                     break
                 if h[k] >= tp_p:
-                    exit_p = o[k] if o[k] > tp_p else tp_p
+                    exit_p, typ = (o[k] if o[k] > tp_p else tp_p), "tp"
                     break
             else:
                 if h[k] >= sl_p:
-                    exit_p = o[k] if o[k] > sl_p else sl_p
+                    exit_p, typ = (o[k] if o[k] > sl_p else sl_p), "sl"
                     break
                 if l[k] <= tp_p:
-                    exit_p = o[k] if o[k] < tp_p else tp_p
+                    exit_p, typ = (o[k] if o[k] < tp_p else tp_p), "tp"
                     break
         if exit_p is None:
             k = min(j + hold, n) - 1
             exit_p, bars = c[k], k - j + 1
         gross = side * (exit_p / p0 - 1)
-        out.append({"net_r": (gross - RT_COST) / sl_pct, "i": j, "bars": bars})
+        out.append({"net_r": (gross - RT_COST) / sl_pct, "i": j, "bars": bars, "typ": typ})
         i = j + bars + COOL
     return out
 
@@ -91,7 +91,9 @@ def stats(trades):
     h2 = r[mid:].mean() if n - mid else 0.0
     return {"n": n, "mean_r": mean, "win": (r > 0).mean(), "t": t,
             "h1": h1, "h2": h2,
-            "sl_hit": np.mean([t["bars"] < 96 for t in trades])}
+            "sl_rate": np.mean([t["typ"] == "sl" for t in trades]),
+            "tp_rate": np.mean([t["typ"] == "tp" for t in trades]),
+            "time_rate": np.mean([t["typ"] == "time" for t in trades])}
 
 
 def main():
@@ -127,7 +129,8 @@ def main():
     import os
     os.makedirs("out", exist_ok=True)
     df.to_csv(out, index=False)
-    show = ["sl_mult", "sl_hi", "tp_r", "n", "mean_r", "win", "t", "h1", "h2", "sl_hit"]
+    show = ["sl_mult", "sl_hi", "tp_r", "n", "mean_r", "win", "t", "h1", "h2",
+            "sl_rate", "tp_rate"]
     df["both_pos"] = (df["h1"] > 0) & (df["h2"] > 0)
     good = df[df["both_pos"]].sort_values("mean_r", ascending=False)
     print("=== 前后两段都为正（按净 R 排序） ===")
