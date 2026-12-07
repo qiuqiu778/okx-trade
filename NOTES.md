@@ -984,3 +984,19 @@ side/sz 正好是平仓）。机器人两份日志里都没有任何平仓调用
   `x-simulated-trading: 1` 的 public 请求也只返回模拟盘支持的合约列表。
   → 模拟盘的「扫全部」实际是 125，信号频率比实盘低约 3/4，样本不能直接和实盘对比。
 - 观察：权益在无持仓时会在 7557~7576 小幅晃动（模拟盘余额口径，暂不影响交易）。
+
+## 2026-12-07 21:35 保本止损修好（51000）+ HIMS 加入股票过滤
+
+- `trader.sync_exits`：amend-algos 只传 `newSlTriggerPx`/`newSlOrdPx`，OKX 回
+  51000「Parameter newSlTriggerPxType error」。07:29Z 那段监控日志里 37 次
+  「止损移至开仓价」37 次全失败——保本止损一直是死的（原止损还在，不是裸仓）。
+  补 `newSlTriggerPxType`：沿用该条件单原来的触发类型，读不到就按 OKX 默认 `last`。
+- `trader.open_position`：做市挂单抛 OkxError 时原来只打异常类名，YGG 连续 8 次
+  只看到「第 1 次挂单失败: OkxError」，看不出 sCode；改成打完整错误串。
+- `universe.STOCK` 补 `HIMS`（Hims & Hers 美股代币，13:15Z 雷达候选 7/7 票、
+  ADX 43、ATR 0.39%，和之前那批漏网股票代币同一画像）。
+- 测试：`plugins_test.py` 新增 `test_breakeven_amend`（改单必须带
+  newSlTriggerPxType / 沿用原触发类型 / 止损确实移到开仓价），stock_guard 加 HIMS；
+  167 项全绿 + ind 38 + m15_smoke 全绿。
+- 生效时间：watch 下一段接力（当前 run 47825715762 约 18:30Z 退出）才换代码，不要重启。
+

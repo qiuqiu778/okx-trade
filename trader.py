@@ -812,10 +812,14 @@ def sync_exits(api, rows, pos, send):
         if not send:
             continue
         for a in algos.get(iid, []):
+            # OKX 的 amend-algos 要求同时给 newSlTriggerPxType（只给 newSlTriggerPx
+            # 会回 51000 "Parameter newSlTriggerPxType error"，保本止损一次都移不动）。
+            # 用这张条件单原来的触发价类型，没有就按下单默认值 last。
             try:
                 api.private("POST", "/api/v5/trade/amend-algos", body={
                     "instId": iid, "algoId": a["algoId"],
-                    "newSlTriggerPx": fs(new_sl), "newSlOrdPx": "-1"})
+                    "newSlTriggerPx": fs(new_sl), "newSlOrdPx": "-1",
+                    "newSlTriggerPxType": a.get("slTriggerPxType") or "last"})
             except OkxError as e:
                 log(f"    调整止损失败: {e}")
 
@@ -893,7 +897,8 @@ def open_position(api, row, t, cfg):
             if attempt < chase_n:
                 log(f"    {iid} 第 {attempt} 次挂单 {wait_sec} 秒未成交 → 追单（刷新盘口重挂）")
         except Exception as e:
-            log(f"    {iid} 第 {attempt} 次挂单失败: {type(e).__name__}")
+            detail = str(e) if isinstance(e, OkxError) else f"{type(e).__name__}: {e}"
+            log(f"    {iid} 第 {attempt} 次挂单失败: {detail}")
             break
 
     if not filled_by_maker:

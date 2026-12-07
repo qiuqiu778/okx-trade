@@ -40,6 +40,9 @@ STOCK = {
     "TMF", "TLT", "BRKB", "JNJ", "WMT", "EIDO", "ADBE", "SMH", "ARM", "ORCL",
     "AMAT", "GE", "TWLO", "ZM", "FLNC", "CRDO", "GPRO", "UMC", "INFQ", "HYUNDAI",
     "MURATA", "ACN", "UNH", "EWZ", "BWET", "CSOPSAMSUNG2L", "SAMSUNG2L",
+    # 2026-12-07 13:30 体检从雷达候选里抓到的漏网：HIMS 是美股（Hims & Hers），
+    # 不是加密；7/7 票、ADX 43、ATR 0.39%，和上面那批股票代币同一个画像。
+    "HIMS",
 }
 
 

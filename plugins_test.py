@@ -884,6 +884,56 @@ def test_protect_m15():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+# ---------------- 11b) 保本止损改单：必须带 newSlTriggerPxType ----------------
+class AmendApi:
+    """只记录 amend-algos 请求体。
+
+    回归 2026-12-07 13:00Z 的 51000「Parameter newSlTriggerPxType error」：
+    日志里 37 次「止损移至开仓价」全部失败，等于保本功能一直是死的。
+    """
+
+    def __init__(self, sl_type=None):
+        self.amends = []
+        self.sl_type = sl_type
+
+    def private(self, method, path, params=None, body=None):
+        if path == "/api/v5/trade/orders-algo-pending":
+            a = {"instId": "AAA-USDT-SWAP", "algoId": "a1", "sz": "1",
+                 "slTriggerPx": "90"}
+            if self.sl_type:
+                a["slTriggerPxType"] = self.sl_type
+            return [a]
+        if path == "/api/v5/trade/amend-algos":
+            self.amends.append(body)
+            return [{"algoId": (body or {}).get("algoId")}]
+        return []
+
+
+def test_breakeven_amend():
+    print("\n[11b] 保本止损改单带 newSlTriggerPxType（51000 回归）")
+    tmp = tempfile.mkdtemp(prefix="okxgrid-amend-")
+    old_state = T.STATE_FILE
+    T.STATE_FILE = os.path.join(tmp, "state.json")
+    T.save_state({"pos": {"AAA-USDT-SWAP": {"sl_dist": 5.0}}})
+    rows = [{"instId": "AAA-USDT-SWAP", "price": 110.0, "atr": 1.0, "strend": 1}]
+    pos = {"AAA-USDT-SWAP": {"avg_px": 100.0, "side": "long", "pos": 1.0}}
+    try:
+        api = AmendApi()
+        T.sync_exits(api, rows, pos, send=True)
+        ok("盈利 2R 触发保本改单", len(api.amends) == 1, api.amends)
+        body = api.amends[0] if api.amends else {}
+        ok("带 newSlTriggerPxType", body.get("newSlTriggerPxType") == "last", body)
+        ok("止损移到开仓价", abs(float(body.get("newSlTriggerPx") or 0) - 100.0) < 1e-9, body)
+
+        api = AmendApi(sl_type="mark")
+        T.sync_exits(api, rows, pos, send=True)
+        got = (api.amends[0] if api.amends else {}).get("newSlTriggerPxType")
+        ok("沿用条件单原触发类型", got == "mark", api.amends)
+    finally:
+        T.STATE_FILE = old_state
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 # ---------------- 12) 名额不足时的择优 ----------------
 def test_rank():
     print("\n[12] 名额不足时的择优顺序")
@@ -900,7 +950,7 @@ def test_rank():
 def test_stock_guard():
     print("\n[12b] 股票 / ETF 代币不进候选")
     import universe as U
-    for name in ("AMGN", "SOFTBANK", "MEITUAN", "AMC", "SPCX", "NVDA"):
+    for name in ("AMGN", "SOFTBANK", "MEITUAN", "AMC", "SPCX", "NVDA", "HIMS"):
         ok(f"{name} 判为 stock", U.classify(f"{name}-USDT-SWAP") == "stock",
            U.classify(f"{name}-USDT-SWAP"))
     ok("BTC 仍是 crypto", U.classify("BTC-USDT-SWAP") == "crypto")
@@ -1178,6 +1228,7 @@ def main():
     test_sl_tier()
     test_risk_caps()
     test_protect_m15()
+    test_breakeven_amend()
     test_chase()
     test_rank()
     test_stock_guard()
