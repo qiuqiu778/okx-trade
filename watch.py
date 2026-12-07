@@ -10,7 +10,8 @@
   每 30 秒   看仓位（只读，不写）；发现仓位消失就记下平仓时间（用于冷却）
   每 90 秒   裸仓巡检：缺止盈/止损立刻补
   每 5 分钟  信号巡检：保本止损、方向反转平仓（15m 条件）
-  每 5 分钟  扫信号并开新仓（4H 定大势 + 15m 择时）
+  每 5 分钟  仓位管理：出场 / 分批止盈 / 移动止损 / 补挂（不抓全池 K 线）
+  每根 15m bar 收线后 30 秒  扫全池信号并开新仓（见 entry_due）
 """
 import argparse
 import base64
@@ -30,15 +31,73 @@ ALGO_EVERY = 60
 SIGNAL_EVERY = 180
 STATUS_EVERY = 300      # 每 5 分钟把状态推到仓库 status.json，方便外部实时查看
 FEE_EVERY = 1800        # 每 30 分钟统计一次成交成本（多一次接口调用，别太勤）
-# 实时捕捉信号：**每个 tick 都扫**（30 秒一次）。
-# 之所以敢这么勤：fast 插件把 15m/1H/4H 缓存到下一根收线，同一根 bar 内的重复扫描
-# 基本 0 次 API 请求，只花几十毫秒 CPU；换成每 3 分钟扫一次，反而可能把刚收线的
-# 信号拖到 max_gap_min（8 分钟）之外。
-# 用户 2026-12-07 要求：每 5 分钟扫一次前 100 个币。
-# 100 币 × 3 周期 = 300 次请求，按 12 次/秒限速约 25 秒抓完，5 分钟一轮绰绰有余；
-# 再加 6 个仓位的保护巡检（30 秒一次）不受影响。
-ENTRY_EVERY = 300
+MANAGE_EVERY = 300      # 仓位管理（出场/分批止盈/移动止损/补挂）节奏，保持 5 分钟
 BAR_SEC_15 = 900
+
+# 开仓扫描：跟 15m 收线对齐，不再每 5 分钟自由漂移。
+# 2026-12-08 实测（3 小时 35 次推送）：5 分钟一轮会让一根 15m bar 被扫 2~3 次，
+# 同一根 bar 的 K 线完全一样；第三次必然落在 max_gap（8 分钟）之外，于是面板
+# 每 15 分钟报一次「3 个信号过期」——而它们只是上一轮被「决策否决」挡掉的同一批
+# 信号的回声，并没有漏掉行情。收线对齐后：进场迟滞从 2~7 分钟降到 1 分钟内，
+# 请求量降到 1/3（381 次/轮 × 3 轮 → 381 次/根 bar），过期只在真故障时出现。
+ENTRY_DELAY = 30        # 收线后等这么多秒再扫（等交易所发布新 bar；取数约 10 秒）
+ENTRY_RETRY = 90        # 取数没更新（stale_bar）时，收线后多少秒补扫
+ENTRY_RESCAN = 240      # 有候选但被「会变的闸门」挡住时，收线后多少秒补扫一次
+# 这些闸门会随持仓/冷却/盘感变化，同一根 bar 晚几分钟再看可能就开了；
+# 数据类闸门（票数/ADX/ATR/时段/杠杆）同一根 bar 不会变，重扫纯浪费请求。
+RESCAN_GATES = ("名额", "同向仓数", "同向连亏冷却", "同向敞口", "单轮上限",
+                "决策否决", "盘感否决", "下单失败", "保护失败")
+
+
+def bar_clock(now=None):
+    """返回 (最近一根已收线 15m bar 的起点, 它收线到现在过了多少秒)。"""
+    now = time.time() if now is None else now
+    bar_open = int(now // BAR_SEC_15) * BAR_SEC_15
+    return bar_open - BAR_SEC_15, now - bar_open
+
+
+def rescan_needed(primary):
+    """主扫有候选、但被会变的闸门挡住 → 值得在这根 bar 的窗口里再扫一次。"""
+    if not primary:
+        return False
+    if int(primary.get("opened") or 0):
+        return False                       # 已经开了，剩下的机会留给下一根 bar
+    if int(primary.get("cands") or 0) <= 0:
+        return False                       # 本来就没信号，重扫还是同一批数据
+    if primary.get("open_block"):
+        return True                        # 名额满/熔断：名额空出来可以再上
+    blocked = primary.get("blocked") or {}
+    return any(k in blocked for k in RESCAN_GATES)
+
+
+def entry_due(now, scanned_bar, retried_bar, rescanned_bar, primary, stale=0):
+    """该不该扫开仓信号：返回 ("scan"|"retry"|"rescan", bar) 或 None。
+
+    scan  ：每根 15m bar 收线后 ENTRY_DELAY 秒，只主扫一次（不管有没有信号）。
+    retry ：这轮取数没拿到新 bar（stale > 0）→ ENTRY_RETRY 秒后补一次；
+            补扫时 fast 缓存已经把新 bar 都留在内存里，只会重取缺的那几个币。
+    rescan：有候选但被会变的闸门挡住 → ENTRY_RESCAN 秒后再看一次。
+    """
+    last_closed, age = bar_clock(now)
+    if age < ENTRY_DELAY:
+        return None
+    if scanned_bar != last_closed:
+        return ("scan", last_closed)
+    if retried_bar != last_closed and stale > 0 and age >= ENTRY_RETRY:
+        return ("retry", last_closed)
+    if (rescanned_bar != last_closed and rescan_needed(primary)
+            and age >= ENTRY_RESCAN):
+        return ("rescan", last_closed)
+    return None
+
+
+def stale_bar_count():
+    """fast 插件累计「拿到少一根的旧数据」次数；两轮取差 = 本轮有没有取数不齐。"""
+    fast = P.get("fast")
+    try:
+        return int(((getattr(fast, "stats", None) or {}).get("stale_bar")) or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def push_status(payload):
@@ -342,13 +401,17 @@ def main():
        f"{'真实下单' if enabled else '只监控不下单'}")
     t_start = time.time()
     deadline = t_start + args.max_minutes * 60
-    last_algo = last_signal = last_status = last_entry = last_fee = 0.0
+    last_algo = last_signal = last_status = last_manage = last_fee = 0.0
+    scanned_bar = retried_bar = rescanned_bar = 0
+    entry_primary = {}
+    stale = 0
     prev_ids = set()
     prev_snap = {}
     rounds = 0
 
     hb(f"监控启动：最长 {args.max_minutes:.0f} 分钟，"
-       f"轮询 {POLL}s / 裸仓 {ALGO_EVERY}s / 信号 {SIGNAL_EVERY}s / 准点开仓")
+       f"轮询 {POLL}s / 裸仓 {ALGO_EVERY}s / 信号 {SIGNAL_EVERY}s / "
+       f"开仓跟 15m 收线对齐（收线+{ENTRY_DELAY}s，仓位管理 {MANAGE_EVERY}s）")
 
     while time.time() < deadline:
         cycles = 0
@@ -509,13 +572,53 @@ def main():
                 T.save_state(stx)
                 push_status(payload)
 
-            # 4) 每 5 分钟扫信号并开仓（实时跟随，不等整点）
-            if time.time() - last_entry >= ENTRY_EVERY:
-                last_entry = time.time()
+            # 4) 开仓扫描：跟 15m 收线对齐（每根 bar 一次 + 条件补扫）
+            #    其余时间只做仓位管理，保证出场/分批止盈/移动止损还是 5 分钟级——
+            #    不能因为「开仓改成 15 分钟一次」把止损响应也拖慢。
+            act = entry_due(time.time(), scanned_bar, retried_bar, rescanned_bar,
+                            entry_primary, stale)
+            if act:
+                kind, bar = act
+                t0 = time.time()
+                before = stale_bar_count() if kind == "scan" else None
                 try:
                     T.run_once(api, cfg, send=enabled)
+                    st_after = T.load_state()
+                    e_after = st_after.get("entry") or {}
+                    # 只认「这一轮刚写的」开仓快照：熔断/当日亏损等早退分支不会更新
+                    # entry，拿旧快照去判补扫会误判。
+                    if int(e_after.get("t") or 0) >= int(t0) - 2:
+                        entry_primary = e_after
+                    else:
+                        entry_primary = {}
+                    if kind == "scan":
+                        scanned_bar = bar
+                        last_manage = time.time()
+                        stale = (max(0, stale_bar_count() - before)
+                                 if before is not None else 0)
+                        if stale:
+                            hb(f"  本轮有 {stale} 个币没拿到新 bar → "
+                               f"{ENTRY_RETRY} 秒后补扫")
+                    elif kind == "retry":
+                        retried_bar = bar
+                        stale = 0
+                    else:
+                        rescanned_bar = bar
+                    hb(f"开仓扫描（{'主扫' if kind == 'scan' else ('补扫·取数' if kind == 'retry' else '补扫·闸门')}，"
+                       f"bar {time.strftime('%H:%M', time.gmtime(bar))}Z）")
                 except Exception as e:
-                    hb(f"信号扫描异常 {type(e).__name__}: {e}")
+                    # 主扫失败也要把这根 bar 记成「扫过了」：否则 30 秒一次重试会把
+                    # 请求打爆，而且修不好了照样是过期。下一根 bar 再扫。
+                    if kind == "scan":
+                        scanned_bar = bar
+                    hb(f"开仓扫描异常 {type(e).__name__}: {e}")
+            # 4b) 仓位管理轮：只做出场/分批/追损/补挂，不抓全池、不扫信号
+            elif time.time() - last_manage >= MANAGE_EVERY:
+                last_manage = time.time()
+                try:
+                    T.run_once(api, cfg, send=enabled, entry=False)
+                except Exception as e:
+                    hb(f"仓位管理异常 {type(e).__name__}: {e}")
 
             rounds += 1
             P.emit("tick", pos=pos, equity=eq, rounds=rounds, ok=True)

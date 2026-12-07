@@ -404,6 +404,11 @@ def test_radar():
     ok("手续费告警", "FEE_BURN" in codes, codes)
     ok("health 有数据年龄", (payload.get("health") or {}).get("data_age_min") is not None,
        payload.get("health"))
+    h = payload.get("health") or {}
+    ok("health 单独给扫描年龄（主循环是否在跑）",
+       "scan_age_min" in h, list(h)[:6])
+    ok("data_age 是「最后一根已收线 bar 的年龄」（0~15 分钟）",
+       0 <= float(h.get("data_age_min") or 0) <= 15, h.get("data_age_min"))
 
 
 # ---------------- 5) analysis 插件 ----------------
@@ -1466,6 +1471,88 @@ def test_entry_gates():
         T.STATE_FILE, T.STOP_FILE = old_state, old_stop
 
 
+def test_entry_schedule():
+    """开仓调度：跟 15m 收线对齐（2026-12-08「信号过期」问题的修法）。
+
+    守四件事：
+      1) 收线后 30 秒内不扫；过了 30 秒每根 bar 只主扫一次；
+      2) 同一根 bar 不会被自由漂移的 5 分钟节奏反复扫成「过期」（过期只在真延迟时出现）；
+      3) 只有「取数没更新」和「会变的闸门挡住」才补扫，且都在 max_gap 窗口内；
+      4) 仓位管理轮不抓全池、不扫信号、不动 status.entry（管理节奏不受开仓影响）。
+    """
+    print("\n[6e] 开仓调度：收线对齐 / 补扫 / 仓位管理轮")
+    import watch as W
+
+    # 实盘数据：2026-12-07 17:47:00Z 轮到的是 17:30 那根（17:45 收盘），已过 120 秒
+    t = 1796665620
+    bar, age = W.bar_clock(t)
+    ok("bar_clock 取最近已收线 bar", bar == 1796664600 and age == 120,
+       (bar, age))
+    ok("收线后 30 秒内不扫", W.entry_due(1796664610, 0, 0, 0, {}) is None)
+    ok("收线 30 秒后主扫一次", W.entry_due(t, 0, 0, 0, {}) == ("scan", bar),
+       W.entry_due(t, 0, 0, 0, {}))
+    ok("同一根 bar 不会被 5 分钟节奏再扫一次（不再产生过期回声）",
+       W.entry_due(t, bar, 0, 0, {"cands": 0}) is None,
+       W.entry_due(t, bar, 0, 0, {"cands": 0}))
+    # 数据没取全：90 秒后补扫一次（补扫只重取缺的币，缓存命中）
+    ok("取数没更新 → 90 秒后补扫", W.entry_due(t, bar, 0, 0, {"cands": 1}, stale=2)
+       == ("retry", bar), W.entry_due(t, bar, 0, 0, {"cands": 1}, stale=2))
+    ok("补扫过就不再补第二次", W.entry_due(t, bar, bar, 0, {"cands": 1}, stale=2) is None)
+    # 状态类闸门：决策否决/名额/冷却 → 240 秒后补扫
+    prim = {"cands": 2, "opened": 0, "blocked": {"决策否决": 2}}
+    ok("决策否决 → 240 秒后补扫（盘感会翻转）",
+       W.entry_due(t, bar, bar, 0, prim) is None
+       and W.entry_due(t + 130, bar, bar, 0, prim) == ("rescan", bar),
+       W.entry_due(t + 130, bar, bar, 0, prim))
+    ok("补扫过就不再补第二次", W.entry_due(t + 400, bar, bar, bar, prim) is None)
+    ok("数据类闸门不补扫（票数/ADX 同一根 bar 不会变）",
+       not W.rescan_needed({"cands": 3, "blocked": {"票数不足": 3}}))
+    ok("已经开了就不补扫", not W.rescan_needed({"cands": 2, "opened": 2}))
+    ok("没候选不补扫", not W.rescan_needed({"cands": 0, "blocked": {"决策否决": 2}}))
+    ok("名额满/熔断被挡 → 补扫（名额空出来还能上）",
+       W.rescan_needed({"cands": 2, "open_block": "名额已满（10/10）"}))
+
+    # 仓位管理轮：不抓全池、不扫信号、不动 status.entry
+    import strategies as ST
+    from strategies.base import Strategy
+
+    class FakeStrat(Strategy):
+        name = "fake3"
+        label = "假策略3"
+
+        def scan(self, ctx):
+            raise AssertionError("仓位管理轮不该扫信号")
+
+    real_get = ST.get
+    tmp = tempfile.mkdtemp(prefix="okxgrid-mng-")
+    old_state, old_stop = T.STATE_FILE, T.STOP_FILE
+    T.STATE_FILE, T.STOP_FILE = os.path.join(tmp, "state.json"), os.path.join(tmp, "STOP")
+    try:
+        api = FakeApi(ids=["AAA-USDT-SWAP"])
+        cfg = {**T.CFG, "entry_mode": "m15", "strategy": "fake3", "max_pos": 10}
+        cfg["m15"] = {**T.CFG["m15"], "hours": (0, 24), "hours_skip": ()}
+        T.save_state({"pos": {}, "hwm": 100.0, "day_start": 100.0,
+                      "entry": {"t": 123, "why": "上一轮快照"}})
+        logs = []
+        P.reset()
+        P.load(cfg, api, None)
+        ST.get = lambda name, c=None: FakeStrat(c) if name == "fake3" else real_get(name, c)
+        try:
+            res = m15_live.trade(api, cfg, send=False, log=logs.append, allow_entry=False)
+        finally:
+            ST.get = real_get
+        ok("管理轮返回 opened=0", (res or {}).get("opened") == 0, res)
+        ok("管理轮不抓 K 线（没有 candles 请求）",
+           not any(c[0] == "candles" for c in api.calls), api.calls[:4])
+        ok("管理轮不覆盖 status.entry 快照",
+           (T.load_state().get("entry") or {}).get("t") == 123,
+           T.load_state().get("entry"))
+        ok("管理轮日志说明只做仓位管理",
+           any("仓位管理轮" in x for x in logs), logs[-2:])
+    finally:
+        T.STATE_FILE, T.STOP_FILE = old_state, old_stop
+
+
 def main():
     t0 = time.time()
     print("=" * 60)
@@ -1495,6 +1582,7 @@ def main():
     test_partial_ai()
     test_entry_gates()
     test_strategy()
+    test_entry_schedule()
     print("\n" + "=" * 60)
     print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项，耗时 {time.time()-t0:.1f}s")
     if FAIL:

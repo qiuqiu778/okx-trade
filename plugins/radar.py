@@ -209,16 +209,19 @@ class Radar(Plugin):
         now = time.time()
         alerts = []
 
-        # 1) 数据停更：最后一根 15m 收盘到现在多久
+        # 1) 数据停更。两种「年龄」必须分开看：
+        #    data_age = 最新一根**已收线**的 15m bar 到现在（数据本身有多旧，0~15 分钟）
+        #    scan_age = 上一轮**扫描**到现在（主循环是否在跑、有没有卡住）
+        # 老代码把 scan_age 当 data_age 用。开仓改成跟收线对齐后，scan_age 会周期性
+        # 跳到 ~15 分钟（正常等下一根 bar），面板就会误报「数据 15 分钟没更新」。
         radar = (state or {}).get("radar") or {}
-        data_age = None
+        data_age = (now % 900) / 60.0       # 0~15 分钟，收线后立刻归零
         ts = radar.get("t")
-        if ts:
-            data_age = (now - float(ts)) / 60.0
+        scan_age = (now - float(ts)) / 60.0 if ts else None
         stale = float(self.cfg.get("stale_min", 20))
-        if data_age is not None and data_age > stale:
+        if scan_age is not None and scan_age > stale:
             alerts.append({"level": "bad", "code": "STALE_DATA",
-                           "msg": f"15m 数据已经 {data_age:.0f} 分钟没更新（阈值 {stale:.0f}）",
+                           "msg": f"15m 扫描已经 {scan_age:.0f} 分钟没跑（阈值 {stale:.0f}）",
                            "t": int(now)})
 
         # 2) 裸仓：有仓位但没有止盈或止损
@@ -265,7 +268,8 @@ class Radar(Plugin):
         # 健康块：手机端顶部的圆点靠它
         bus = self.bus
         health = {
-            "data_age_min": round(data_age, 1) if data_age is not None else None,
+            "data_age_min": round(data_age, 1),
+            "scan_age_min": round(scan_age, 1) if scan_age is not None else None,
             "status_age_min": round((now - self.last_push) / 60.0, 1) if self.last_push else None,
             "api_err": self.api_err,
             "rounds": rounds,

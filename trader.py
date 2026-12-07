@@ -1072,7 +1072,13 @@ def ensure_account_state():
     return keep
 
 
-def run_once(api, cfg, send, pretend=0.0):
+def run_once(api, cfg, send, pretend=0.0, entry=True):
+    """一轮：仓位管理 +（可选）扫信号开新仓。
+
+    entry=False 是「仓位管理轮」：只出场/分批止盈/移动止损/补挂，不扫全池信号。
+    开仓扫描改由 watch.py 跟 15m 收线对齐（见 watch.entry_due），所以这里要能把
+    两件事拆开：管理保持 5 分钟级，开仓每根 bar 一次。
+    """
     ensure_account_state()
     equity = api.balance_usdt() if not pretend else pretend
     if pretend:
@@ -1130,7 +1136,9 @@ def run_once(api, cfg, send, pretend=0.0):
     # 省掉 ~60 次请求 / 15 秒，信号一到就能立即进（不再等慢扫描跑完）。
     if _m15_fast_path(cfg):
         import m15_live
-        res = m15_live.trade(api, cfg, send, log=log)
+        res = m15_live.trade(api, cfg, send, log=log, allow_entry=entry)
+        if not entry or res is None:
+            return                     # 仓位管理轮：不动 last_scan / entry 快照
         b = res.get("breadth") or {}
         st2 = load_state()
         st2["last_scan"] = {"t": int(time.time()), "coins": int(b.get("n") or 0),
@@ -1145,6 +1153,9 @@ def run_once(api, cfg, send, pretend=0.0):
         st2["entry"] = res.get("entry") or {}
         save_state(st2)
         return
+
+    if not entry:
+        return                         # 老路径没有「只管理不开仓」的模式，直接跳过
 
     pool_ids, _dropped = get_pool(api, cfg, st)
     rows = scan(api, cfg, pool_ids, held_ids=pos.keys())

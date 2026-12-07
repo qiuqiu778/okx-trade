@@ -3,6 +3,8 @@
 四条红线在这里的落点：
   1. 15m K 线：每次只看「最后一根已收线的 15m bar」，信号成立才开仓；
      信号 bar 收盘超过 max_gap_min（8 分钟）就不追，避免拿过期信号进场。
+     扫描节奏由 watch.py 跟收线对齐（watch.entry_due）：每根 bar 收线后 30 秒
+     扫一次，正常迟滞 <1 分钟；max_gap 退化成一个安全网（主循环被堵/接口挂时才触发）。
   2. 多指标同时满足：m15_sig 里 7 个指标投票，要求 **6 个同向**；
      而且 4H 方向必须一致、ADX>25、ATR 不能太离谱、只在 UTC 12-22 交易。
   3. 杠杆 30~75：杠杆由止损宽度反推（lev = 0.30 / 止损%），夹在 [30,75]，
@@ -655,8 +657,12 @@ def _rank(ev):
     return (float(ev.get("adx") or 0), -float(ev.get("atr_pct") or 0))
 
 
-def trade(api, cfg, send, log=None, now=None):
-    """一轮：出场 → 保护巡检 → 扫信号开仓。策略由 strategies 注册表决定。
+def trade(api, cfg, send, log=None, now=None, allow_entry=True):
+    """一轮：出场 → 保护巡检 → （可选）扫信号开仓。策略由 strategies 注册表决定。
+
+    allow_entry=False = 仓位管理轮：只做出场/分批止盈/移动止损/补挂，不抓全池 K 线、
+    不扫信号。开仓扫描由 watch.py 跟 15m 收线对齐调度，这两件事必须能分开，
+    否则「开仓改成 15 分钟一次」会把止损响应也拖慢 3 倍。
 
     cfg 是 trader.CFG（账户级：max_pos / 池子 / strategy / shadow）。
     策略只负责「算」；这里的执行层统一负责名额/日限额、下单、追单、补保护、平仓。
@@ -754,6 +760,14 @@ def trade(api, cfg, send, log=None, now=None):
         side_cnt[_sd] += 1
     side_cap_mult = float(mc.get("max_side_gross_mult") or 0.0)
     batch_cap = int(mc.get("max_open_per_cycle") or 0)
+
+    if not allow_entry:
+        # 仓位管理轮：到此为止。开仓扫描跟 15m 收线对齐，由 watch.py 调度。
+        _log(log, "  仓位管理轮（开仓按 15m 收线对齐，本轮不扫信号、不抓全池）")
+        return {"opened": 0, "planned": 0, "closed": closed,
+                "slots": max(0, int(cfg.get("max_pos") or 6) - len(pos)),
+                "need": 0, "breadth": {}, "strategy": strat.name if strat else None,
+                "shadow": [], "entry": None}
 
     # ---- 3) 开新仓 ----
     # 名额/日限额满了也**照常扫描**，只是不下单：
