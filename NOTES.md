@@ -1032,3 +1032,15 @@ side/sz 正好是平仓）。机器人两份日志里都没有任何平仓调用
 - 生效：watch 下一段接力（约 18:30Z）才带 aipa 和 status.candles；Key 要在
   GitHub 仓库 Settings → Secrets and variables → Actions 加 `DEEPSEEK_API_KEY`；
   不加时面板显示「AI 未运行：未配置」。
+
+## 2026-12-07 22:50 AI 看盘跑通（demo 实盘）
+
+- 用户提供 DeepSeek Key：已加到 repo secrets `DEEPSEEK_API_KEY`（值不写进仓库/日志）。
+- 新增 `trader.py --ai-check`：只读跑一次 aipa 并打印结果；`diag.yml` 传 Key。
+  用途是不等 watch 接力就能验证 AI 链路（不下单、不改状态）。
+- 修 bug：`aipa._run` 里 `any(v.values())` 对 DataFrame 求真假值会崩（空 K 线时）；
+  加了回归测试，plugins_test 183 项全绿。
+- 实跑（diag run 47846371309）：7 个持仓，12,081 in / 558 out tokens，¥0.0286，2.9s；
+  结论「整体偏空，多数币 15m/1H 回落」，SHIB 多单 topping=true（会触发逃顶提醒）。
+- 手机插件 `local-ai-desk` 已安装；AI 自动分析在 watch 下一段接力后每 4h 一次，
+  结果进 status.ai，面板显示方向概率/结构/命中率。成本约 ¥0.03/次 ≈ ¥0.17/天。
