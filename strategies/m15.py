@@ -61,6 +61,7 @@ class M15Strategy(Strategy):
         frames, ids, pos = ctx["frames"], ctx["ids"], ctx["pos"]
         now = ctx["now"]
         seen = (ctx["st"].get(self.seen_key()) or {})
+        meta = ctx.get("meta") or {}
         quiet = bool(ctx.get("quiet"))
         self._log = ctx.get("log")
         out = []
@@ -80,6 +81,14 @@ class M15Strategy(Strategy):
                 if self._log:
                     self._log(f"    {iid} 计算失败 {type(e).__name__}")
                 continue
+            # 合约最大杠杆 < 30x（股票/ETF 代币、多数新山寨）→ 违反红线 3，开不了。
+            # 在**信号层**就判掉：否则它们会以「ADX 高、ATR 低」排在候选最前面白占名额，
+            # 而雷达还会显示成「可开」。判掉后雷达的「卡住」列会写「杠杆」，面板能解释。
+            if ev.get("ok"):
+                lev_cap = float((meta.get(iid) or {}).get("maxLev") or 0)
+                if lev_cap and lev_cap < float(self.mc.get("lev_min") or 0):
+                    ev["ok"] = False
+                    ev["blocked"] = "杠杆不足"
             if not quiet:
                 import plugins as P
                 P.emit("candidate", inst=iid, ev=ev, frames=frames,

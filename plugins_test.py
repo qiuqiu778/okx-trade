@@ -1104,6 +1104,33 @@ def test_entry_gates():
                                             ("crypto", "commodity"), min_max_lev=30.0)
         ok("杠杆够的品种保留", len(picked2) == 1, (len(picked2), dropped2))
 
+        # 信号层就判掉「杠杆 <30x」：否则它排在候选最前面、雷达还显示可开
+        import strategies.m15 as M15
+        stg = M15.M15Strategy({**T.CFG, "m15": {**T.CFG["m15"], "lev_min": 30.0}})
+        stg._log = None
+        stg._dirs_of = None
+        old_dirs = M15._dirs_of
+        M15._dirs_of = lambda row: (1.0, 1.0)
+        stg._evaluate = lambda df, h1, h4: {
+            "ok": True, "blocked": "", "side": 1, "bar_ts": int(time.time()) // 900 * 900,
+            "score": 7, "valid": 7, "need": 6, "atr": 1.0, "atr_pct": 0.01,
+            "price": 100.0, "adx": 30.0, "detail": {}}
+        try:
+            fake = FakeApi(ids=["AAA-USDT-SWAP", "BBB-USDT-SWAP"])
+            rows = [{"15m": fake.make_df(i), "1H": fake.make_df(i, "1H"),
+                     "4H": fake.make_df(i, "4H")} for i in ("AAA-USDT-SWAP", "BBB-USDT-SWAP")]
+            ctx = {"frames": dict(zip(["AAA-USDT-SWAP", "BBB-USDT-SWAP"], rows)),
+                   "ids": ["AAA-USDT-SWAP", "BBB-USDT-SWAP"],
+                   "meta": {"AAA-USDT-SWAP": {"maxLev": 20.0},
+                            "BBB-USDT-SWAP": {"maxLev": 100.0}},
+                   "pos": {}, "equity": 100.0, "breadth": {}, "now": time.time(),
+                   "st": {}, "cfg": T.CFG, "log": None, "quiet": True}
+            got = stg.scan(ctx)
+            ok("杠杆 <30x 的币在信号层就被判掉（雷达显示「杠杆」）",
+               [c["inst"] for c in got] == ["BBB-USDT-SWAP"], got)
+        finally:
+            M15._dirs_of = old_dirs
+
         # 补挂止盈止损：用开仓时的真实距离
         class AlgoApi:
             def __init__(self):
