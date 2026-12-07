@@ -1163,6 +1163,56 @@ def test_strategy():
         T.STATE_FILE, T.STOP_FILE = old_state, old_stop
 
 
+
+# ---------------- 12c) 出场管理插件（保本 / 棘轮 / Chandelier） ----------------
+def test_trail():
+    print("\n[12c] 出场管理插件：只收紧、不放宽")
+    import plugins as P
+    from plugins.trail import Trail
+
+    ok("插件注册名是 trail", Trail.name == "trail")
+    ok("trail 进了默认插件列表", "trail" in P.DEFAULT_CFG["enabled"])
+    ok("默认模式 tier（等于不改行为）", P.DEFAULT_CFG["trail"]["mode"] == "tier")
+
+    # 30x、止损 1% → 1R = 30% 保证金；止盈 3% 价格 = 90% 保证金
+    kw = dict(entry=100.0, lev=30.0, sl_pct=0.01, tp_pct=0.03, atr_pct=0.005)
+    tier = Trail({"mode": "tier"})
+    ok("tier 模式不额外收紧",
+       tier.lock_roi(mark=101.0, peak_px=101.0, sign=1, **kw) is None)
+
+    t = Trail({"mode": "hybrid", "breakeven_r": 0.5, "ratchet_from_r": 1.0,
+               "ratchet_frac": 0.333, "atr_mult": 3.0, "cap_tp_frac": 0.85})
+    ok("浮盈 0.4R 还不保本",
+       t.lock_roi(mark=100.4, peak_px=100.4, sign=1, **kw) is None)
+    ok("浮盈 0.6R → 止损至少到成本（锁 0）",
+       t.lock_roi(mark=100.6, peak_px=100.6, sign=1, **kw) == 0.0)
+    lock = t.lock_roi(mark=101.6, peak_px=101.6, sign=1, **kw)
+    ok("浮盈 1.6R → 锁住峰值利润的 1/3（≈16%）", abs(lock - 0.16) < 0.005, lock)
+    lock = t.lock_roi(mark=110.0, peak_px=110.0, sign=1, **kw)
+    ok("锁定位不超过止盈的 85%（≤76.5%）", abs(lock - 0.765) < 0.005, lock)
+    # 空头对称：价格跌 3% = 90% ROI
+    lock = t.lock_roi(mark=97.0, peak_px=96.9, sign=-1, **kw)
+    ok("空头用 ATR 追踪（97 跌到 96.9 → 锁 ≈49%）", abs(lock - 0.4945) < 0.01, lock)
+
+    ch = Trail({"mode": "chandelier", "atr_mult": 3.0, "cap_tp_frac": 0.85})
+    lock = ch.lock_roi(mark=104.0, peak_px=104.0, sign=1, **kw)
+    # 104 × (1 − 3×0.5%) = 102.44 → (2.44%) × 30 = 73.2%，再被止盈 85% 压到 76.5 以内
+    ok("Chandelier：峰值 −3×ATR 换算成锁定 ROI（≈73%）", abs(lock - 0.732) < 0.01, lock)
+    ok("Chandelier 空头：峰值 +3×ATR",
+       abs(ch.lock_roi(mark=96.0, peak_px=96.0, sign=-1, **kw) - 0.765) < 0.01)
+
+    # on_status 给手机看板的数据
+    payload = {"positions": [{"inst": "AAA-USDT-SWAP", "side": "long", "lev": 30.0,
+                              "avg": 100.0, "mark": 101.6, "upl": 4.8}]}
+    state = {"pos": {"AAA-USDT-SWAP": {"lev": 30.0, "sl_pct": 0.01, "tp_pct": 0.03,
+                                       "atr_pct": 0.005, "peak_px": 101.6,
+                                       "be_px": 100.0, "trail_roi": 0.0}}}
+    t.on_status(payload=payload, state=state)
+    row = payload["trail"]["plans"][0]
+    ok("status 里带持仓的 ROI", abs(row["roi"] - 0.48) < 0.01, row)
+    ok("status 里带插件建议的锁定位", abs(row["lock"] - 0.1598) < 0.01, row)
+    ok("status 里带已挂的止损价", row["be_px"] == 100.0)
+
 def test_entry_gates():
     """开仓闸门可解释性：「名额还有、信号也有、却没开单」要能说清卡在哪。
 
@@ -1352,6 +1402,7 @@ def main():
     test_chase()
     test_rank()
     test_stock_guard()
+    test_trail()
     test_entry_gates()
     test_strategy()
     print("\n" + "=" * 60)

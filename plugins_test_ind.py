@@ -47,7 +47,7 @@ def test_causality():
         same = bool((M_part[:, -1] == M_full[:, cut - 1]).all())
         ok(f"前 {cut} 根算出最后一行的票与全量一致", same,
            "有指标用到了未来数据" if not same else "")
-    for k in ("ema20", "rsi", "adx", "atr", "sar", "st"):
+    for k in ("ema20", "rsi", "adx", "atr", "sar", "st", "chand"):
         a = float(F_full[k].iloc[450])
         b = float(I.build(df.iloc[:451])[k].iloc[-1])
         ok(f"{k} 第 450 根的值只依赖过去", abs(a - b) < 1e-9, f"{a} vs {b}")
@@ -63,6 +63,8 @@ def test_domains():
        and bool(np.isfinite(bb["boll_pctb"]).all()), len(bb))
     ok("ATR 为正", bool((F["atr"].dropna() > 0).all()))
     ok("超趋势只取 ±1", set(np.unique(F["st"].values)) <= {1.0, -1.0})
+    ok("Chandelier 只取 ±1", set(np.unique(F["chand"].values)) <= {1.0, -1.0})
+    ok("Chandelier 多空都出现过", set(np.unique(F["chand"].values[30:])) == {1.0, -1.0})
     ok("SAR 只取 ±1", set(np.unique(F["sar"].values)) <= {1.0, -1.0})
     ok("QQE 只取 0/1", set(np.unique(F["qqe"].values)) <= {0.0, 1.0})
     ok("票矩阵只取 -1/0/+1", set(np.unique(I.vote_frame(F)[1])) <= {-1.0, 0.0, 1.0})

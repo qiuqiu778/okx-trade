@@ -25,7 +25,7 @@ from .base import Plugin
 
 # 插件默认参数。CFG["plugins"] 里的同名子字典做浅合并覆盖。
 DEFAULT_CFG = {
-    "enabled": ["fast", "think", "sense", "radar", "analysis", "aipa"],
+    "enabled": ["fast", "think", "sense", "trail", "radar", "analysis", "aipa"],
     "fast": {
         "workers": 8,            # 并行抓 K 线的线程数（IO 密集，8 个够）
         "max_req_per_sec": 12,   # 匀速放行：OKX 行情限 40 次/2 秒，12 次/秒留足余量
@@ -56,6 +56,16 @@ DEFAULT_CFG = {
         "mild_avg24": 0.004,     # 轻度逆盘感：|平均| ≥ 0.4% 且方向相反 → 仓位打 5 折
         "mild_scale": 0.5,
         "gross_mult": 18.0,      # 敞口上限倍数（和 CFG.max_gross_hi 一致，缺省时用）
+    },
+    # 出场管理（2026-12-08 研究后加，见 plugins/trail.py 与 NOTES）：
+    # 只收紧不放宽——插件返回的锁定档位和 ROI 阶梯取较大值，关掉/炸掉都退回原规则。
+    "trail": {
+        "mode": "tier",       # tier(默认,等于不改) | hybrid(保本+棘轮+ATR) | chandelier
+        "breakeven_r": 0.5,   # 浮盈 ≥ 0.5R → 止损至少到成本
+        "ratchet_from_r": 1.0,  # 浮盈 ≥ 1R 起锁住峰值浮盈的 ratchet_frac
+        "ratchet_frac": 0.333,
+        "atr_mult": 3.0,      # Chandelier：峰值价 − 3×ATR（LeBeau 原始参数）
+        "cap_tp_frac": 0.85,  # 锁定位不超过止盈的 85%
     },
     "radar": {
         "near_miss": True,       # 记录「差 1 票」的机会

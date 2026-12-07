@@ -233,13 +233,33 @@ def _trail_stop(api, pos, meta, send, log, mc, now):
         roi = (mark - entry) * sign / entry * lev
         tp_pct = float(info.get("tp_pct") or 0)
         start = float((_tier_of_lev(mc, lev) or {}).get("trail_start_roi") or 0)
-        if start <= 0:
-            continue
+        # 持仓期最高价（多）／最低价（空）：Chandelier 追踪要用，顺手只在创新高时写盘
+        peak = float(info.get("peak_px") or 0)
+        if peak <= 0 or sign * (mark - peak) > 0:
+            peak = mark
+            st = T.load_state()
+            (st.get("pos") or {}).setdefault(iid, {})["peak_px"] = peak
+            T.save_state(st)
         cap = 0.85 * tp_pct * lev if tp_pct > 0 else start
-        if roi < start:
+        # 出场管理插件（plugins/trail.py）：保本 / 棘轮 / ATR 追踪，和 ROI 阶梯取较大值。
+        # 插件没装、没开、抛异常都退回原来的阶梯规则，行为不变。
+        tgt = None
+        if roi >= start and start > 0:
+            tgt = start + math.floor((roi - start) / step + 1e-9) * step
+        try:
+            tr = P.get("trail")
+        except Exception:
+            tr = None
+        if tr is not None:
+            atr = float(info.get("atr_pct") or 0) or (float(info.get("sl_pct") or 0) / 3.5)
+            extra = tr.lock_roi(entry, mark, peak, sign, lev,
+                                info.get("sl_pct") or 0, tp_pct, atr)
+            if extra is not None and (tgt is None or float(extra) > tgt):
+                tgt = float(extra)
+        if tgt is None:
             continue
-        tgt = start + math.floor((roi - start) / step + 1e-9) * step
-        tgt = min(tgt, cap)
+        if cap > 0:
+            tgt = min(tgt, cap)
         sl_px = T.rnd_px(entry * (1 + sign * tgt / lev), tick)
         old = float(info.get("be_px") or 0)
         if old and sign * (sl_px - old) <= 0:
@@ -891,6 +911,8 @@ def trade(api, cfg, send, log=None, now=None):
                    "lev": t["lev"], "sl_dist": t["sl_dist"], "tp_dist": t["tp_dist"],
                    # ↓ 归因用：止损金额（算 R 的分母）、信号价（算跳空/滑点）
                    "sl_loss": t["sl_loss"], "sig_price": float(price),
+                   # 出场管理插件（trail）要用：开仓时的 ATR 波动率、持仓期极值
+                   "atr_pct": ev.get("atr_pct"), "peak_px": float(price),
                    "regime": breadth["regime"], "size_mult": verdict["size_mult"]})
         pp.update(strat.entry_fields(c, ctx, verdict))
         n_key = f"{strat.name}_n"

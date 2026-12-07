@@ -1148,3 +1148,35 @@ side/sz 正好是平仓）。机器人两份日志里都没有任何平仓调用
 
 **测试**：plugins_test 206 项（新增股票名单 19 条 + 池子剔除 2 条 + 签名版本 1 条）、
 m15_smoke 15 个场景全绿。
+
+## 2026-12-08 01:10 出场管理插件 + Chandelier 指标（用户要「查策略方式做成插件」）
+
+**查到的成熟做法**（公开资料，链接见 plugins/trail.py 文件头）
+
+- **Chandelier Exit**（Chuck LeBeau）：止损 = 持仓期最高价 − 3×ATR(22)，只抬不降；
+  空头对称。原始参数 22 根 / 3 倍 ATR。
+- **SuperTrend**：ATR(10)×3 的同族波动通道（仓库里本来就有）。
+- **分批止盈 + 保本**：TP1 平一部分后剩余仓位止损移到成本，再交给追踪止损。
+- **棘轮规则**：0.5R 保本 → 1R 锁 1/3 浮盈 → 2.5R 之后回吐 1/3 让利润奔跑。
+
+**落地（三件，全部只收紧不放宽）**
+
+1. `plugins/trail.py`（新插件，`P.DEFAULT_CFG["enabled"]` 里加在 radar 前）：
+   - 纯函数 `lock_roi(entry, mark, peak_px, sign, lev, sl_pct, tp_pct, atr_pct)`，
+     返回「建议锁到多少保证金 ROI」；三档 `tier`（默认，=现规则不动）/ `hybrid`
+     （保本+棘轮+Chandelier 取最紧）/ `chandelier`。
+   - `m15_live._trail_stop` 里和 ROI 阶梯**取较大值**，仍然只抬不降、≤ 止盈 85%；
+     插件没装/没开/炸了 → 完全走原路径（默认 tier，实盘行为不变是刻意的）。
+   - 开仓 state 里补 `atr_pct` / `peak_px`，每轮按持仓期极值推进。
+   - `status` 钩子输出 `payload["trail"]`（每仓 ROI、建议锁定位、已挂止损价），手机看板用。
+2. `plugins/indicators.py`：加 `chandelier()`（22 根 / 3×ATR / 棘轮翻向）和
+   `chandelier` 投票（趋势组权重 1.0，默认 `ind.enabled` 不含它，要自己开）。
+3. `trail_bt.py`：只换出场的对比回测（6 币 15m / 720 天 / 固定 live 入场参数）。
+
+**回测结论（为什么默认还是 tier）**：6 币 8381 笔 vs 8919 笔，
+净均值 tier −0.034% / hybrid −0.036% / chandelier −0.037%，差在 0.002~0.003%，
+统计上分不出来（t −1.8~−2.1，两段都同号但都略负）。所以**不把 hybrid 设成默认**，
+先留开关：想试就改 `CFG["plugins"]["trail"]["mode"] = "hybrid"`，跑几天看实盘 R 分布。
+
+**测试**：plugins_test 220 项（新增 trail 12 条）、plugins_test_ind 41 项（Chandelier 3 条）、
+m15_smoke 15 场景全绿。

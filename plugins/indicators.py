@@ -284,6 +284,35 @@ def supertrend(h, l, c, n=10, mult=3.0):
     return pd.Series(dirn, index=c.index)
 
 
+def chandelier(h, l, c, n=22, mult=3.0):
+    """Chandelier Exit（LeBeau）：多止损 = 最高价 − mult×ATR，空止损 = 最低价 + mult×ATR。
+
+    单向棘轮：多头时止损只抬不降，空头只降不抬；收盘跌破（涨破）就翻向。
+    返回方向 1/-1，和超级趋势同结构，可直接当投票用。
+    """
+    a = atr(h, l, c, n).values
+    hh = h.rolling(n).max().values
+    ll = l.rolling(n).min().values
+    cc = c.values
+    n_ = len(cc)
+    out = np.ones(n_)
+    dirn = 1
+    lp, sp = -np.inf, np.inf
+    for i in range(1, n_):
+        ls = hh[i] - mult * a[i]
+        ss = ll[i] + mult * a[i]
+        if dirn > 0:
+            lp = ls if not np.isfinite(lp) else max(lp, ls)
+            if cc[i] < lp:
+                dirn, sp = -1, ss
+        else:
+            sp = ss if not np.isfinite(sp) else min(sp, ss)
+            if cc[i] > sp:
+                dirn, lp = 1, ls
+        out[i] = dirn
+    return pd.Series(out, index=c.index)
+
+
 def donchian(h, l, n=20):
     return h.rolling(n).max(), l.rolling(n).min()
 
@@ -315,6 +344,7 @@ def build(df, htf=None, htf4=None):
     F["don_up"], F["don_lo"] = donchian(h, l, 20)
     F["sar"] = sar(h, l)
     F["st"] = supertrend(h, l, c)
+    F["chand"] = chandelier(h, l, c)
     F["slope20"] = slope(c, 20, 5)
     F["rsi"] = rsi(c)
     F["macd_dif"], F["macd_dea"], F["macd_hist"] = macd(c)
@@ -392,6 +422,7 @@ VOTES = {
                                                 F["don_lo"].shift(1)), "唐奇安突破"),
     "sar": ("trend", 1.0, lambda F: F["sar"], "抛物转向"),
     "st": ("trend", 1.2, lambda F: F["st"], "超级趋势"),
+    "chandelier": ("trend", 1.0, lambda F: F["chand"], "Chandelier 通道"),
     "slope": ("trend", 1.0, lambda F: _sign(F["slope20"]), "EMA20 斜率"),
     "avl": ("trend", 0.5, lambda F: _sign(F["c"] - F["avl"]), "价格 vs AVL"),
     "env": ("trend", 0.6, lambda F: _break(F["c"], F["env_up"], F["env_lo"]), "包络线突破"),
