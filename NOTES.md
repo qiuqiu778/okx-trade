@@ -1014,3 +1014,21 @@ side/sz 正好是平仓）。机器人两份日志里都没有任何平仓调用
   以后要动，先按 docs 做含费回测，回测为正再说。
 
 
+
+## 2026-12-07 22:45 完整版「AI 看盘」（插件层，只建议不下单）
+
+- 需求：用户发来 B 站「80%胜率最强 AI 量化智能体」视频，要求做成插件；本版为「完整版」，
+  但 AI 只写 status、不下单（大模型输出没经过样本验证，不动真钱）。
+- bot 侧：新增 `plugins/aipa.py`（order 60）。每次 status 推送时，若有 `DEEPSEEK_API_KEY`
+  且距上次 ≥4h，取持仓 15m/1H/4H K 线批量喂 DeepSeek，要求回严格 JSON：
+  方向/概率/结构/是否见顶/关键位/失效位/理由 → 写 `status.ai`。影子记账按 4 小时后
+  真实价格判对错，算命中率一起写出去。`watch.yml` 加 `DEEPSEEK_API_KEY` 环境变量。
+- 手机侧：`$DSH_HOME/dsh-go/plugins/local-ai-desk`（「AI 看盘」）：输入框上方状态条
+  「AI 逃顶 N」+ 面板（分析龄/费用/命中率、逐仓 AI 结论、15m 收盘图、
+  「生成分析要求」按钮把深度分析要求插进输入框）。checker 校验通过、已安装。
+- 成本：每次约 ¥0.02（8k in + 0.6k out），4h 一次 ≈ ¥0.1/天；参数都在 `CFG.plugins.aipa`。
+- 验证：plugins_test 182 项全绿（新增 compact_candles、aipa 共 10 项）、
+  m15_smoke / ind 38 全绿；手机插件用 sample 数据跑过 derive/view/prompt。
+- 生效：watch 下一段接力（约 18:30Z）才带 aipa 和 status.candles；Key 要在
+  GitHub 仓库 Settings → Secrets and variables → Actions 加 `DEEPSEEK_API_KEY`；
+  不加时面板显示「AI 未运行：未配置」。
