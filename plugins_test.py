@@ -254,6 +254,43 @@ def test_think():
     ok("单币 3 笔 -1R → 该币停牌", bool(v5["veto"]) and "停盘" in v5["veto"], v5["veto"])
     ok("停牌写进 state", bool((st3.get("think") or {}).get("coin_ban")))
 
+    # 模拟盘（OKX_DEMO=1）：用户 2026-12-08 要求「取消冷静期、先多拿样本」，
+    # 自动关掉「停机 / 停币」两道只减数据的闸门；真钱（demo=False）自动恢复。
+    demo_api = FakeApi()
+    demo_api.demo = True
+    P.reset()
+    P.load({"enabled": ["think"]}, demo_api, None)
+    vd = P.decide(inst="BBB-USDT-SWAP", side=1, equity=100, pos={},
+                  state={"trades": trades})
+    ok("模拟盘：滚动 -1R 也不再停机", not vd["veto"], vd["veto"])
+    ok("模拟盘：负期望仍然仓位减半（金额风控不关）",
+       abs(vd["size_mult"] - 0.5) < 1e-6, vd["size_mult"])
+    st_demo = {"trades": [{"inst": "CCC-USDT-SWAP", "pnl": -0.05,
+                           "sl_loss": 0.05, "t": 1}] * 3}
+    vd2 = P.decide(inst="CCC-USDT-SWAP", side=1, equity=100, pos={}, state=st_demo)
+    ok("模拟盘：单币 3 连亏也不停牌", not vd2["veto"], vd2["veto"])
+    ok("模拟盘：不写单币停牌表", not ((st_demo.get("think") or {}).get("coin_ban")),
+       st_demo.get("think"))
+    payload = {}
+    P.emit("status", payload=payload, state=st_demo)
+    tk = payload.get("think") or {}
+    ok("status 里能看出模拟盘闸门已关", tk.get("demo") is True
+       and tk.get("gates_off") is True, tk)
+    # 关掉这个开关（或换真钱）就恢复原行为
+    P.reset()
+    P.load({"enabled": ["think"], "think": {"demo_gates_off": False}}, demo_api, None)
+    vd3 = P.decide(inst="BBB-USDT-SWAP", side=1, equity=100, pos={},
+                   state={"trades": trades})
+    ok("显式关掉 demo_gates_off → 模拟盘也照样停机",
+       bool(vd3["veto"]) and "暂停" in vd3["veto"], vd3["veto"])
+    P.reset()
+    P.load({"enabled": ["think"], "think": {"edge_gate": False}}, None, None)
+    vd4 = P.decide(inst="BBB-USDT-SWAP", side=1, equity=100, pos={},
+                   state={"trades": trades})
+    ok("edge_gate=False 可单独关掉（真钱也不停）", not vd4["veto"], vd4["veto"])
+    P.reset()
+    P.load({"enabled": ["think"]}, None, print)
+
 
 # ---------------- 3b) sense 插件：盘感 / 仓位指数 ----------------
 def test_sense():

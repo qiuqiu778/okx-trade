@@ -71,19 +71,34 @@ class Think(Plugin):
         return {}
 
     # ---------- 开单裁决 ----------
+    def _is_demo(self):
+        """模拟盘（OKX_DEMO=1 / Okx(demo=True)）返回 True。"""
+        try:
+            return bool(getattr(getattr(self.bus, "api", None), "demo", False))
+        except Exception:
+            return False
+
     def on_decide(self, inst="", side=0, score=0, equity=0.0, pos=None,
                   state=None, atr_pct=None, **kw):
         c = self.cfg
         state = state if state is not None else (self.bus.state if self.bus else None)
         pos = pos or {}
-        out = {"reasons": []}
+        # 模拟盘：用户 2026-12-08 要求「取消冷静期、先多拿样本」。
+        # 只关「停机 / 停币」这两道**只会减少成交**的闸门；仓位缩放、同向敞口、
+        # 当日亏损/回撤熔断照旧（那些是金额风险，不是数据闸门）。
+        # 换真钱（OKX_DEMO=0）时自动恢复，不需要改代码。
+        demo = self._is_demo()
+        gates_off = demo and bool(c.get("demo_gates_off", True))
+        out = {"reasons": [], "demo": demo, "gates_off": gates_off}
 
         # 1) 单币失效：最近 N 笔都亏 → 停一段时间
-        ban = self._coin_ban(inst, state)
-        if ban:
-            out["veto"] = f"{inst.split('-')[0]} 近期 {ban['n']} 笔平均 {ban['mean']:+.2f}R → 停盘中"
-            self.count("veto_coin")
-            return out
+        if c.get("coin_gate", True) and not gates_off:
+            ban = self._coin_ban(inst, state)
+            if ban:
+                out["veto"] = (f"{inst.split('-')[0]} 近期 {ban['n']} 笔平均 "
+                               f"{ban['mean']:+.2f}R → 停盘中")
+                self.count("veto_coin")
+                return out
 
         # 2) 同向相关：6 个多单 ≈ 1 个 BTC 多单
         same = 0
@@ -110,10 +125,17 @@ class Think(Plugin):
             out["edge_n"] = n
             halt_r = float(c.get("edge_halt_r", -0.20))
             warn_r = float(c.get("edge_warn_r", 0.0))
-            if mean < halt_r:
-                out["veto"] = f"最近 {n} 笔平均 {mean:+.2f}R < {halt_r:+.2f}R → 暂停开新仓"
-                self.count("veto_edge")
-                return out
+            if mean < halt_r and c.get("edge_gate", True):
+                if gates_off:
+                    # 模拟盘不停机：只记一笔，日志/状态里能看到「本来会被拦」。
+                    out["reasons"].append(
+                        f"模拟盘不拦：最近 {n} 笔平均 {mean:+.2f}R < {halt_r:+.2f}R")
+                    self.count("demo_skip_edge")
+                else:
+                    out["veto"] = (f"最近 {n} 笔平均 {mean:+.2f}R < {halt_r:+.2f}R "
+                                   f"→ 暂停开新仓")
+                    self.count("veto_edge")
+                    return out
             if mean < warn_r and c.get("risk_scale", True):
                 out["size_mult"] = 0.5
                 out["reasons"].append(f"最近 {n} 笔平均 {mean:+.2f}R → 仓位减半")
@@ -158,9 +180,20 @@ class Think(Plugin):
         st = state if state is not None else (self.bus.state if self.bus else None)
         think = ((st or {}).get("think") or {})
         if payload is not None:
+            trades = (st or {}).get("trades") or []
+            rs = [r_of(t) for t in trades]
+            rs = [r for r in rs if r is not None][-24:]
+            demo = self._is_demo()
             payload["think"] = {
                 "coin_ban": {k: v for k, v in (think.get("coin_ban") or {}).items()},
                 "stats": dict(self.stats),
+                # 面板要看得到「为什么没开单 / 现在是不是关着闸门」
+                "rolling_r": round(sum(rs) / len(rs), 4) if rs else None,
+                "rolling_n": len(rs),
+                "demo": demo,
+                "gates_off": demo and bool(self.cfg.get("demo_gates_off", True)),
+                "edge_gate": bool(self.cfg.get("edge_gate", True)),
+                "coin_gate": bool(self.cfg.get("coin_gate", True)),
             }
         return {}
 

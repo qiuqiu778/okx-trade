@@ -212,7 +212,10 @@ CFG = {
         "fast": {"workers": 8, "skip_legacy_scan": True},
         # 同向数量不限（用户 2026-12-07：开仓多空不可限制），方向交给 sense 按盘感裁决
         "think": {"max_same_side": 0, "chop_need": 7,
-                  "edge_min_n": 12, "edge_halt_r": -0.20},
+                  "edge_min_n": 12, "edge_halt_r": -0.20,
+                  # 2026-12-08 用户：模拟盘先要样本（OKX_DEMO=1 时自动关掉
+                  # 「滚动期望停机 / 单币停牌」两道闸门；换真钱自动恢复）
+                  "demo_gates_off": True},
         "sense": {"bull_avg24": 0.012, "bull_up": 0.60,
                   "bear_avg24": -0.012, "bear_up": 0.40,
                   "mild_avg24": 0.004, "mild_scale": 0.5},
