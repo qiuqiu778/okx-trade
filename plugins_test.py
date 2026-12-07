@@ -1593,6 +1593,102 @@ def test_entry_schedule():
         T.STATE_FILE, T.STOP_FILE = old_state, old_stop
 
 
+def test_demo_relax():
+    """模拟盘放开「同向仓数 / 同向连亏冷却」（用户 2026-12-08：先拿成交样本）。
+
+    守两件事：
+      1) OKX_DEMO=1 时这两道闸门放开，真钱（demo=False）自动恢复；
+      2) 放开只影响这两道，不改仓位规划/其他风控。
+    """
+    print("\n[6f] 模拟盘放开同向护栏（真钱自动恢复）")
+    import strategies as ST
+    from strategies.base import Strategy
+
+    ok("真钱不放宽", m15_live._demo_relax(FakeApi(), {"demo_relax": True}) is False)
+    dapi = FakeApi()
+    dapi.demo = True
+    ok("模拟盘放宽", m15_live._demo_relax(dapi, {"demo_relax": True}) is True)
+    ok("显式关掉 demo_relax 也不放宽",
+       m15_live._demo_relax(dapi, {"demo_relax": False}) is False)
+
+    class Strat(Strategy):
+        name = "fake4"
+        label = "假策略4"
+
+        def scan(self, ctx):
+            return [{"inst": iid, "bar_ts": int(ctx["now"]), "price": 100.0, "side": 1,
+                     "expired": False,
+                     "ev": {"side": 1, "score": 7, "valid": 7, "need": 6, "adx": 30,
+                            "atr_pct": 0.012, "ok": True}} for iid in ctx["ids"]]
+
+        def plan(self, cand, ctx):
+            ntl = 10.0
+            return {"sig": 1, "sz": 1, "lev": 30, "notional": ntl, "margin": ntl / 30,
+                    "sl_pct": 0.02, "tp_pct": 0.06, "sl_dist": 2.0, "tp_dist": 6.0,
+                    "sl_loss": ntl * 0.02, "kind": "m15", "price": 100.0}, ""
+
+    real_get = ST.get
+    tmp = tempfile.mkdtemp(prefix="okxgrid-demo-")
+    old_state, old_stop = T.STATE_FILE, T.STOP_FILE
+    T.STATE_FILE, T.STOP_FILE = os.path.join(tmp, "state.json"), os.path.join(tmp, "STOP")
+    try:
+        ids = ["AAA-USDT-SWAP", "BBB-USDT-SWAP", "CCC-USDT-SWAP"]
+        api = FakeApi(ids=ids)
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        cfg = {**T.CFG, "entry_mode": "m15", "strategy": "fake4", "max_pos": 10}
+        cfg["m15"] = {**T.CFG["m15"], "hours": (0, 24), "hours_skip": (),
+                      "max_gap_min": 999, "max_open_per_cycle": 0,
+                      "max_side_gross_mult": 0, "max_same_side": 1,
+                      "side_loss_stop": 3, "side_cool_hours": 2.0,
+                      "demo_relax": True}
+
+        def run(extra=None):
+            st0 = {"pool_day": today, "pool": ids, "pool_sig": T.pool_sig(cfg),
+                   "pos": {}, "hwm": 100.0, "day_start": 100.0}
+            st0.update(extra or {})
+            T.save_state(st0)
+            logs = []
+            import universe as U
+            U.invalidate_meta()
+            P.reset()
+            P.load(cfg, api, None)
+            ST.get = (lambda name, c=None: Strat(c) if name == "fake4"
+                      else real_get(name, c))
+            try:
+                return m15_live.trade(api, cfg, send=False, log=logs.append), logs
+            finally:
+                ST.get = real_get
+
+        # ① 同向仓数上限 1：真钱只开 1 笔，模拟盘放开 → 3 笔
+        api.demo = False
+        r_live, _ = run()
+        ok("真钱：同向仓数上限生效（1 笔）", r_live.get("planned") == 1,
+           r_live.get("planned"))
+        api.demo = True
+        r_demo, logs = run()
+        ok("模拟盘：同向仓数放开（3 笔）", r_demo.get("planned") == 3,
+           r_demo.get("planned"))
+        ok("模拟盘日志写明放开了", any("已放开" in x for x in logs), logs[-2:])
+
+        # ② 同向连亏冷却：3 笔刚平的多单全亏 → 真钱冷该方向，模拟盘照开
+        now = time.time()
+        losses = [{"inst": i, "side": "long", "pnl": -1.0, "t": int(now) - d}
+                  for i, d in (("AAA-USDT-SWAP", 60), ("BBB-USDT-SWAP", 40),
+                               ("CCC-USDT-SWAP", 20))]
+        api.demo = False
+        r_cool, _ = run(extra={"trades": losses})
+        e = r_cool.get("entry") or {}
+        ok("真钱：同向连亏 → 冷却挡掉", r_cool.get("planned") == 0
+           and (e.get("blocked") or {}).get("同向连亏冷却", 0) >= 1,
+           (r_cool.get("planned"), e.get("blocked")))
+        api.demo = True
+        r_cool2, _ = run(extra={"trades": losses})
+        ok("模拟盘：同向连亏冷却放开（3 笔照开）", r_cool2.get("planned") == 3,
+           r_cool2.get("planned"))
+    finally:
+        T.STATE_FILE, T.STOP_FILE = old_state, old_stop
+
+
 def main():
     t0 = time.time()
     print("=" * 60)
@@ -1623,6 +1719,7 @@ def main():
     test_entry_gates()
     test_strategy()
     test_entry_schedule()
+    test_demo_relax()
     print("\n" + "=" * 60)
     print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项，耗时 {time.time()-t0:.1f}s")
     if FAIL:

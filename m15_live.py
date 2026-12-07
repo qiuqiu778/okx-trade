@@ -432,6 +432,15 @@ def _partial_take(api, pos, meta, send, log, mc, now):
     return done
 
 
+def _demo_relax(api, mc):
+    """模拟盘（OKX_DEMO=1）时放开「同向仓数」和「同向连亏冷却」，先拿成交样本。
+
+    这两道护栏防的是真钱才会死人「相关性堆仓 / 一段行情反复送」；模拟盘要的是样本量。
+    换真钱（api.demo=False）或 mc["demo_relax"]=False 时自动恢复。
+    """
+    return bool(mc.get("demo_relax", True)) and bool(getattr(api, "demo", False))
+
+
 def _side_cool(st, side, now, mc):
     """同方向连续止损 N 笔后，该方向冷却 H 小时。返回冷却结束时间（HH:MMZ）或 None。
 
@@ -770,6 +779,10 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True):
                 "shadow": [], "entry": None}
 
     # ---- 3) 开新仓 ----
+    # 模拟盘放开「同向仓数 / 同向连亏冷却」（用户 2026-12-08：先拿样本；真钱自动恢复）
+    relax = _demo_relax(api, mc)
+    if relax:
+        _log(log, "  模拟盘：同向仓数 / 同向连亏冷却已放开（先拿样本，真钱自动恢复）")
     # 名额/日限额满了也**照常扫描**，只是不下单：
     #   1) 雷达要持续出数据（否则 status.json 里的信号会「停更」，还会误报 STALE_DATA）
     #   2) 满仓时更需要监控，知道下一根 bar 有没有更好的机会
@@ -969,12 +982,12 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True):
         #   2) 同方向最近 side_loss_stop 笔全亏 → 该方向冷却 side_cool_hours 小时
         # 只在开仓前挡，不影响已有仓位的止损/止盈；被挡的候选不标记 seen，冷却完还能上。
         max_same = int(mc.get("max_same_side") or 0)
-        if max_same and side_cnt.get(side, 0) >= max_same:
+        if max_same and not relax and side_cnt.get(side, 0) >= max_same:
             _blk("同向仓数")
             _log(log, f"  {iid:20} 跳过：同向已有 {side_cnt[side]} 仓"
                       f"（同向仓数上限 {max_same}）")
             continue
-        cool_until = _side_cool(st, side, now, mc)
+        cool_until = None if relax else _side_cool(st, side, now, mc)
         if cool_until:
             _blk("同向连亏冷却")
             _log(log, f"  {iid:20} 跳过：{'多' if side > 0 else '空'}头最近连亏 "

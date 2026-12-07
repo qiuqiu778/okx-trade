@@ -86,6 +86,9 @@ P = dict(
     max_same_side=3,      # 同方向最多同时持几个仓（0 = 不限）
     side_loss_stop=3,     # 同方向连续止损几笔 → 该方向冷却
     side_cool_hours=2.0,  # 冷却小时数
+    # 模拟盘（OKX_DEMO=1）自动放开上面两道「同向」护栏（用户 2026-12-08：
+    # 模拟盘先要成交样本，同向集中/连亏都是真钱才需要防的）。换真钱自动恢复。
+    demo_relax=True,
 )
 
 VOTE_NAMES = ["EMA12/48", "MACD", "RSI", "ADX方向", "布林位置", "1H方向", "量能"]
