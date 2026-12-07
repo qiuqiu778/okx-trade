@@ -1611,6 +1611,16 @@ def test_demo_relax():
     ok("显式关掉 demo_relax 也不放宽",
        m15_live._demo_relax(dapi, {"demo_relax": False}) is False)
 
+    # maker 追单：模拟盘 6 次 × 6 秒（先拿成交样本），真钱 3 次 × 4 秒
+    mc_mk = {"maker_chase": 3, "maker_wait_sec": 4,
+             "maker_chase_demo": 6, "maker_wait_sec_demo": 6}
+    ok("真钱 maker 追单 3 次×4 秒", m15_live._maker_params(FakeApi(), mc_mk) == (3, 4.0),
+       m15_live._maker_params(FakeApi(), mc_mk))
+    ok("模拟盘 maker 追单 6 次×6 秒", m15_live._maker_params(dapi, mc_mk) == (6, 6.0),
+       m15_live._maker_params(dapi, mc_mk))
+    ok("配置缺省时回落到 3 次×4 秒",
+       m15_live._maker_params(FakeApi(), {}) == (3, 4.0))
+
     class Strat(Strategy):
         name = "fake4"
         label = "假策略4"

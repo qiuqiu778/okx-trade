@@ -1300,3 +1300,22 @@ status 能看出 gates_off、demo_gates_off=False 与 edge_gate=False 两个开�
 **测试**：plugins_test **270 项**（新增 [6f] 7 项：真钱不放宽 / 模拟盘放宽 /
 同向仓数上限在真钱生效、模拟盘放开 / 连亏冷却在真钱生效、模拟盘放开 /
 显式关掉 demo_relax 仍拦）。
+
+## 2026-12-08 03:22 模拟盘加大 maker 追单（用户选项：6 次 × 6 秒）
+
+**背景**：19:15 那一轮 10 个候选只开 2 笔，剩下 8 个全是「下单失败」——
+只挂 maker 追 3 次 × 4 秒，追不到就放弃（为了把成本从 5bp 压到 2bp）。
+模拟盘手续费不是真钱，成交率比省手续费重要，用户选择「加大追单次数/时间」。
+
+**改法**
+- `m15_live._maker_params(api, mc)`：`api.demo` 时读 `maker_chase_demo` /
+  `maker_wait_sec_demo`（默认 6 次 × 6 秒），真钱读 `maker_chase` / `maker_wait_sec`
+  （3 次 × 4 秒）。只会加大不会转市价，仍是 post_only。
+- 新增 `order_budget_sec`（默认 180 秒）：6×6 秒一笔约 40 秒，10 个候选能把主循环
+  堵 6 分钟，所以给「单轮尝试下单」设时间预算，超了就把剩余候选放下（记 `时间预算`）。
+  代价：每轮最多试 ~4 个候选，主循环最多被占 ~3 分钟（状态推送/巡检会顺延）。
+- 配置在 `trader.CFG["m15"]` 与 `m15_sig.P`：`maker_chase`、`maker_wait_sec`、
+  `maker_chase_demo`、`maker_wait_sec_demo`、`order_budget_sec`。
+  开仓日志会打「模拟盘：maker 追单 6 次 × 6 秒」。
+
+**测试**：plugins_test **273 项**（新增 3 项：真钱 3×4 / 模拟盘 6×6 / 缺省回落 3×4）。

@@ -432,6 +432,19 @@ def _partial_take(api, pos, meta, send, log, mc, now):
     return done
 
 
+def _maker_params(api, mc):
+    """maker 追单力度：真钱 3 次 × 4 秒；模拟盘 6 次 × 6 秒（先拿成交样本）。
+
+    用户 2026-12-08 选择「加大 maker 追单次数/时间」：模拟盘里手续费不是真钱，
+    成交率比省手续费重要；换真钱（api.demo=False）自动回到 3×4。
+    """
+    demo = bool(getattr(api, "demo", False))
+    chase = int((mc.get("maker_chase_demo") if demo else mc.get("maker_chase")) or 3)
+    wait = float((mc.get("maker_wait_sec_demo") if demo
+                  else mc.get("maker_wait_sec")) or 4)
+    return max(1, chase), max(1.0, wait)
+
+
 def _demo_relax(api, mc):
     """模拟盘（OKX_DEMO=1）时放开「同向仓数」和「同向连亏冷却」，先拿成交样本。
 
@@ -783,6 +796,11 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True):
     relax = _demo_relax(api, mc)
     if relax:
         _log(log, "  模拟盘：同向仓数 / 同向连亏冷却已放开（先拿样本，真钱自动恢复）")
+    chase, wait_sec = _maker_params(api, mc)
+    budget_sec = float(mc.get("order_budget_sec") or 180)
+    if chase != 3 or wait_sec != 4:
+        _log(log, f"  模拟盘：maker 追单 {chase} 次 × {wait_sec:g} 秒"
+                  f"（真钱 3 次 × 4 秒；单轮尝试预算 {budget_sec:g} 秒）")
     # 名额/日限额满了也**照常扫描**，只是不下单：
     #   1) 雷达要持续出数据（否则 status.json 里的信号会「停更」，还会误报 STALE_DATA）
     #   2) 满仓时更需要监控，知道下一根 bar 有没有更好的机会
@@ -968,10 +986,16 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True):
         if len(tail) <= 4:
             _log(log, "    排队（名额空出来下一轮还能上）："
                       + "、".join(c['inst'].split('-')[0] for c in tail))
+    order_deadline = time.time() + budget_sec   # 6×6 秒一笔很慢，防止堵住主循环
     for c in cands:
         if slots <= 0 or left_today <= 0:
             _blk("名额")
             break                          # 名额不够：不标记 seen，下一轮名额空出来还能上
+        if time.time() > order_deadline:
+            _blk("时间预算")
+            _log(log, f"  单轮开仓预算 {budget_sec:g} 秒用完 → 剩余候选放下"
+                      f"（模拟盘追单更久，预算保护主循环）")
+            break
         iid = c["inst"]
         ev = c.get("ev") or {}
         side = int(c.get("side") or ev.get("side") or 0)
@@ -1061,11 +1085,12 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True):
             planned += 1
             continue
         try:
-            # 只做 maker：post_only 挂单，不成交就刷新盘口再挂，最多 3 次；
-            # 追不到就放弃这一笔，绝不转市价（成本从 9bp 降到 4.5bp 的关键）。
+            # 只做 maker：post_only 挂单，不成交就刷新盘口再挂；追不到就放弃这一笔，
+            # 绝不转市价（成本从 9bp 降到 4.5bp 的关键）。次数/等待由 _maker_params 给：
+            # 真钱 3×4 秒，模拟盘 6×6 秒（先拿成交样本）。
             ok = T.open_position(api, row, t, {**cfg, "maker_only": True,
-                                               "maker_chase": 3,
-                                               "maker_wait_sec": 4})
+                                               "maker_chase": chase,
+                                               "maker_wait_sec": wait_sec})
         except Exception as e:
             _log(log, f"    下单异常 {type(e).__name__}: {e}")
             try:

@@ -162,6 +162,11 @@ CFG = {
         # 2026-12-08 用户：模拟盘放开同向仓数与连亏冷却（先拿样本）。
         # OKX_DEMO=1 时生效，换真钱自动恢复；要强制在模拟盘也拦就设 False。
         "demo_relax": True,
+        # maker 追单力度：真钱 3 次 × 4 秒；模拟盘 6 次 × 6 秒（先拉成交率拿样本）。
+        # order_budget_sec = 单轮尝试下单的时间预算，防止 6×6 秒把主循环堵死。
+        "maker_chase": 3, "maker_wait_sec": 4,
+        "maker_chase_demo": 6, "maker_wait_sec_demo": 6,
+        "order_budget_sec": 180,
         # 信号引擎："m15" = 老 7 因子（有回测证据）；"ind" = 指标插件投票。
         # 换引擎只改这一个字段，开仓/止损/雷达/日志全部复用。
         "signal_set": "m15",
