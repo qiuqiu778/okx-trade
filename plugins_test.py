@@ -1213,6 +1213,95 @@ def test_trail():
     ok("status 里带插件建议的锁定位", abs(row["lock"] - 0.1598) < 0.01, row)
     ok("status 里带已挂的止损价", row["be_px"] == 100.0)
 
+
+# ---------------- 12d) 分批止盈 + AI 出场收紧 ----------------
+def test_partial_ai():
+    print("\n[12d] 分批止盈 + AI 出场收紧")
+    import plugins as P
+    from plugins.trail import Trail
+
+    pc = {"mode": "tier", "partial": {"enabled": True, "at_r": 1.0, "frac": 0.5,
+                                      "lock_roi": 0.0, "ai_conf": 0.6,
+                                      "ai_min_roi": 0.25, "ai_frac": 0.5},
+          "ai_exit": {"enabled": True, "conf": 0.6, "trail_start_cap": 0.20,
+                      "max_age_min": 90}}
+    t = Trail(pc)
+    kw = dict(entry=100.0, sign=1, lev=30.0, sl_pct=0.01)   # 1R = 30% 保证金
+    ok("浮盈 0.8R 不分批", t.partial_plan(info={}, mark=100.8, **kw) is None)
+    plan = t.partial_plan(info={}, mark=101.0, **kw)
+    ok("浮盈 1R → 平一半", plan and abs(plan["frac"] - 0.5) < 1e-9, plan)
+    ok("减仓后剩余仓止损=保本", plan and plan["lock_roi"] == 0.0, plan)
+    ok("已经减过仓就不再减", t.partial_plan(info={"partial": True}, mark=101.0, **kw) is None)
+    off = Trail({**pc, "partial": {"enabled": False}})
+    ok("分批止盈开关关掉 → 不减", off.partial_plan(info={}, mark=101.0, **kw) is None)
+
+    ai_topping = {"ok": True, "dir": "down", "topping": True, "confidence": 0.7}
+    ai_weak = {"ok": True, "dir": "down", "topping": True, "confidence": 0.5}
+    ai_short_bad = {"ok": True, "dir": "up", "confidence": 0.7}
+    ok("AI 见顶+浮盈 0.26R（不足 1R）→ 提前落袋",
+       t.partial_plan(info={}, mark=100.85, ai=ai_topping, **kw) is not None)
+    ok("AI 置信度不足 → 不落袋", t.partial_plan(info={}, mark=100.85, ai=ai_weak, **kw) is None)
+
+    ok("AI 见顶 → 移动止盈起点提前到 20%",
+       abs(t.ai_start_cap(ai_topping, 1, now=1000.0, ai_t=900.0) - 0.20) < 1e-9)
+    ok("AI 结论过期（>90 分钟）→ 不用",
+       t.ai_start_cap(ai_topping, 1, now=1000.0 + 91 * 60, ai_t=1000.0) is None)
+    ok("AI 对空单看涨 → 也收紧",
+       abs(t.ai_start_cap(ai_short_bad, -1, now=1000.0, ai_t=900.0) - 0.20) < 1e-9)
+    ok("AI 见顶对空单不算不利",
+       t.ai_start_cap(ai_topping, -1, now=1000.0, ai_t=900.0) is None)
+    ok("AI 结论空/坏 → 不收紧",
+       t.ai_start_cap({}, 1, now=1000.0, ai_t=900.0) is None)
+
+    # 接线：主循环里 _partial_take 只在插件建议时动作，且会写 partial 标记
+    import m15_live as M15
+    import trader as TR
+    old_state, old_stop = TR.STATE_FILE, TR.STOP_FILE
+    import tempfile, os
+    d = tempfile.mkdtemp()
+    try:
+        TR.STATE_FILE = os.path.join(d, "state.json")
+        TR.STOP_FILE = os.path.join(d, "STOP")
+        TR.save_state({"pos": {"AAA-USDT-SWAP": {"strategy": "m15", "lev": 30.0,
+                                                 "sl_pct": 0.01, "tp_pct": 0.03,
+                                                 "sl_dist": 1.0}}})
+
+        class PartApi:
+            def __init__(self):
+                self.orders, self.cancels, self.algos = [], [], []
+            def private(self, method, path, params=None, body=None):
+                if path == "/api/v5/trade/order":
+                    self.orders.append(dict(body)); return [{}]
+                if path == "/api/v5/trade/orders-pending":
+                    return [{"instId": "AAA-USDT-SWAP", "ordId": "1", "reduceOnly": "true"}]
+                if path == "/api/v5/trade/cancel-order":
+                    self.cancels.append(dict(body)); return [{}]
+                if path == "/api/v5/trade/order-algo":
+                    return [{}]
+                if path == "/api/v5/trade/orders-algo-pending":
+                    return []
+                return []
+
+        P.reset()
+        P.load({"enabled": ["trail"], "trail": {"mode": "tier", "partial": pc["partial"]}},
+               None, None)
+        api = PartApi()
+        meta = {"AAA-USDT-SWAP": {"ctVal": 1.0, "lotSz": 1.0, "minSz": 1.0,
+                                  "tickSz": 0.01, "maxLev": 100.0}}
+        pos = {"AAA-USDT-SWAP": {"pos": 10.0, "avg_px": 100.0, "mark": 101.0,
+                                 "side": "long", "lever": 30.0}}
+        done = M15._partial_take(api, pos, meta, True, print, {"lev_min": 10}, 1000.0)
+        ok("浮盈 1R 时主循环执行了分批止盈", done == {"AAA-USDT-SWAP"}, done)
+        ok("减仓是 reduceOnly 市价单", api.orders and api.orders[0].get("reduceOnly") == "true")
+        ok("减仓张数 = 半仓（5 张）", api.orders and float(api.orders[0]["sz"]) == 5.0)
+        st = TR.load_state()
+        info = (st.get("pos") or {}).get("AAA-USDT-SWAP") or {}
+        ok("state 写了 partial 标记与减仓张数",
+           info.get("partial") is True and float(info.get("partial_sz") or 0) == 5.0, info)
+    finally:
+        TR.STATE_FILE, TR.STOP_FILE = old_state, old_stop
+        P.reset()
+
 def test_entry_gates():
     """开仓闸门可解释性：「名额还有、信号也有、却没开单」要能说清卡在哪。
 
@@ -1403,6 +1492,7 @@ def main():
     test_rank()
     test_stock_guard()
     test_trail()
+    test_partial_ai()
     test_entry_gates()
     test_strategy()
     print("\n" + "=" * 60)

@@ -40,6 +40,10 @@ class Trail(Plugin):
         self.ratchet_frac = float(cfg.get("ratchet_frac") or 0.0)
         self.atr_mult = float(cfg.get("atr_mult") or 0.0)
         self.cap_tp_frac = float(cfg.get("cap_tp_frac") or 0.85)
+        # 分批止盈（2026-12-08 用户选定）：浮盈到 1R 平一半；AI 见顶/反向时提前落袋
+        self.partial = dict(cfg.get("partial") or {})
+        # AI 出场收紧：AI 判断见顶/反向 → 移动止盈起点提前（只收紧）
+        self.ai_exit = dict(cfg.get("ai_exit") or {})
 
     # ---------- 纯计算（测试和调用方都用它） ----------
     def lock_roi(self, entry=0.0, mark=0.0, peak_px=0.0, sign=1, lev=0.0,
@@ -83,7 +87,68 @@ class Trail(Plugin):
         return {"mode": self.mode, "breakeven_r": self.breakeven_r,
                 "ratchet_from_r": self.ratchet_from_r,
                 "ratchet_frac": round(self.ratchet_frac, 3),
-                "atr_mult": self.atr_mult, "cap_tp_frac": self.cap_tp_frac}
+                "atr_mult": self.atr_mult, "cap_tp_frac": self.cap_tp_frac,
+                "partial": self.partial, "ai_exit": self.ai_exit}
+
+    # ---------- AI 出场收紧 ----------
+    def ai_adverse(self, ai, sign, conf=None):
+        """AI 结论是否对持仓不利：多单遇「看跌 / 见顶」，空单遇「看涨」。
+
+        ai 是 aipa 写进 status.ai 的单币结论：{dir, topping, confidence, p_up, ...}
+        """
+        if not isinstance(ai, dict) or not ai or ai.get("ok") is False:
+            return False
+        conf = float(self.ai_exit.get("conf") or 0.6) if conf is None else float(conf)
+        d = str(ai.get("dir") or "").lower()
+        try:
+            c = float(ai.get("confidence") or ai.get("p_up") or 0.0)
+        except (TypeError, ValueError):
+            c = 0.0
+        if sign > 0:
+            return (d == "down" or bool(ai.get("topping"))) and c >= conf
+        return d == "up" and c >= conf
+
+    def ai_start_cap(self, ai, sign, now=0.0, ai_t=0.0):
+        """AI 不利时把移动止盈起点提前到 ai_exit.trail_start_cap；None = 不干预。"""
+        if not self.ai_exit.get("enabled"):
+            return None
+        age = float(self.ai_exit.get("max_age_min") or 0) * 60
+        if age > 0 and ai_t > 0 and now - ai_t > age:
+            return None                     # AI 结论过期（默认 90 分钟）就不再用它
+        if not self.ai_adverse(ai, sign):
+            return None
+        cap = float(self.ai_exit.get("trail_start_cap") or 0.0)
+        return cap if cap > 0 else None
+
+    # ---------- 分批止盈 ----------
+    def partial_plan(self, info=None, entry=0.0, mark=0.0, sign=1, lev=0.0,
+                     sl_pct=0.0, ai=None):
+        """浮盈到 1R（或 AI 见顶/反向）→ 建议先平掉一部分。
+
+        返回 {"frac": 0.5, "lock_roi": 0.0, "why": "浮盈 1.0R"}；None = 不减。
+        lock_roi 是减仓后剩余仓位的止损位（保证金 ROI，0 = 保本），只抬不降由调用方保证。
+        """
+        c = self.partial
+        if not c.get("enabled") or not isinstance(info, dict) or info.get("partial"):
+            return None
+        if entry <= 0 or mark <= 0 or lev <= 0:
+            return None
+        r1 = float(sl_pct or 0.0) * lev
+        if r1 <= 0:
+            return None
+        roi = (mark - entry) * sign / entry * lev
+        frac = float(c.get("frac") or 0.5)
+        at_r = float(c.get("at_r") or 0.0)
+        if at_r > 0 and roi >= at_r * r1:
+            return {"frac": frac, "lock_roi": float(c.get("lock_roi") or 0.0),
+                    "why": f"浮盈 {roi / r1:.1f}R"}
+        # AI 提前落袋：见顶/反向且已经有一点浮盈（默认 25% 保证金）
+        if ai is not None and self.ai_adverse(ai, sign, c.get("ai_conf")):
+            if roi >= float(c.get("ai_min_roi") or 0.25):
+                return {"frac": float(c.get("ai_frac") or frac),
+                        "lock_roi": float(c.get("lock_roi") or 0.0),
+                        "why": "AI 见顶/反向"}
+        return None
 
     # ---------- 钩子 ----------
     def on_status(self, payload=None, state=None, **kw):

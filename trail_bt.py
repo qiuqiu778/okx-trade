@@ -37,7 +37,7 @@ def _tier_lock(roi, lev):
     return start + np.floor((roi - start) / 0.10 + 1e-9) * 0.10
 
 
-def simulate(f, side, exit_mode, plugin, rt=0.0009):
+def simulate(f, side, exit_mode, plugin, rt=0.0009, partial=None):
     o, h, l, c = (f[k].values for k in ("o", "h", "l", "c"))
     ap = f["atr_pct"].values
     n = len(o)
@@ -64,6 +64,8 @@ def simulate(f, side, exit_mode, plugin, rt=0.0009):
         tp_roi = tp_pct * lev
         best = p0
         hit, exit_p, bars = 0, None, 0
+        part_done, part_net = False, 0.0
+        part_px = p0 * (1 + s * sl_pct)          # 1R 对应的价格
         for k in range(j, min(j + hold, n)):
             bars = k - j + 1
             if s > 0:
@@ -73,6 +75,9 @@ def simulate(f, side, exit_mode, plugin, rt=0.0009):
                 if exit_mode == "fixed" and h[k] >= tp:
                     hit, exit_p = 1, (o[k] if o[k] > tp else tp)
                     break
+                if partial and not part_done and h[k] >= part_px:
+                    part_done = True
+                    part_net = partial["frac"] * (s * (part_px / p0 - 1))
                 best = max(best, h[k])
             else:
                 if h[k] >= sl:
@@ -81,6 +86,9 @@ def simulate(f, side, exit_mode, plugin, rt=0.0009):
                 if exit_mode == "fixed" and l[k] <= tp:
                     hit, exit_p = 1, (o[k] if o[k] < tp else tp)
                     break
+                if partial and not part_done and l[k] <= part_px:
+                    part_done = True
+                    part_net = partial["frac"] * (s * (part_px / p0 - 1))
                 best = min(best, l[k])
             if exit_mode == "fixed":
                 continue
@@ -99,7 +107,8 @@ def simulate(f, side, exit_mode, plugin, rt=0.0009):
         if exit_p is None:
             k = min(j + hold, n) - 1
             exit_p, hit, bars = c[k], 0, k - j + 1
-        net = s * (exit_p / p0 - 1) - rt
+        rem = 1.0 - (partial["frac"] if part_done else 0.0)
+        net = part_net + rem * s * (exit_p / p0 - 1) - rt
         trades.append({"ts": f.index[j], "side": s, "net": net, "hit": hit,
                        "bars": bars, "lev": lev})
         free = j + bars + cool
@@ -122,6 +131,7 @@ def main():
               "cool": 2, "hold": 96}
     modes = [("fixed", None),
              ("tier", None),
+             ("tier+部分止盈", None),
              ("hybrid", Trail({"mode": "hybrid", "breakeven_r": 0.5,
                                "ratchet_from_r": 1.0, "ratchet_frac": 0.333,
                                "atr_mult": 3.0, "cap_tp_frac": 0.85})),
@@ -132,9 +142,11 @@ def main():
           f"{'前半':>8}{'后半':>8}{'去最好5笔':>10}{'平均持仓h':>10}")
     for name, plugin in modes:
         allt = []
+        part = {"frac": 0.5} if name == "tier+部分止盈" else None
+        mode = "tier" if part else name
         for sym, (f, d) in data.items():
             sd = L.make_signals(f, "mom", params)
-            allt += simulate(f, sd, name, plugin)
+            allt += simulate(f, sd, mode, plugin, partial=part)
         m = L.stats(allt, days)
         if not m:
             print(f"{name:<11} 样本不足")

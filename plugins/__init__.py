@@ -66,6 +66,23 @@ DEFAULT_CFG = {
         "ratchet_frac": 0.333,
         "atr_mult": 3.0,      # Chandelier：峰值价 − 3×ATR（LeBeau 原始参数）
         "cap_tp_frac": 0.85,  # 锁定位不超过止盈的 85%
+        # 分批止盈（2026-12-08 用户选定）：到 1R 先平 50%，剩余仓位继续用阶梯追踪
+        "partial": {
+            "enabled": True,
+            "at_r": 1.0,          # 浮盈到 1R 触发
+            "frac": 0.5,          # 平掉的比例
+            "lock_roi": 0.0,      # 减仓后剩余仓位止损（保证金 ROI，0=保本）
+            "ai_conf": 0.6,       # AI 结论置信度 ≥ 这个值才提前落袋
+            "ai_min_roi": 0.25,   # 但至少要有 25% 保证金浮盈
+            "ai_frac": 0.5,
+        },
+        # AI 出场收紧：AI 判断见顶/反向 → 移动止盈起点提前（只收紧，不放宽）
+        "ai_exit": {
+            "enabled": True,
+            "conf": 0.6,
+            "trail_start_cap": 0.20,  # 30-40x 档原本 35% 起移损 → 提前到 20%
+            "max_age_min": 90,        # AI 结果超过 90 分钟就不用了（aipa 每小时一次）
+        },
     },
     "radar": {
         "near_miss": True,       # 记录「差 1 票」的机会

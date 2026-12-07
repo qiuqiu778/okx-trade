@@ -200,7 +200,7 @@ def _cancel_sl_only(api, iid):
     return n
 
 
-def _trail_stop(api, pos, meta, send, log, mc, now):
+def _trail_stop(api, pos, meta, send, log, mc, now, skip=()):
     """按杠杆分档的移动止盈/止损（用户 2026-12-08 的规则）：
 
     1. 保证金收益率 = 价格变动% × 杠杆。达到本档 trail_start_roi 后，止损上移到该水平；
@@ -215,7 +215,15 @@ def _trail_stop(api, pos, meta, send, log, mc, now):
     st = T.load_state()
     done = 0
     step = float(mc.get("trail_step_roi") or 0.10)
+    try:
+        tr = P.get("trail")
+    except Exception:
+        tr = None
+    ai_last = st.get("ai_last") or {}
+    ai_items = ai_last.get("items") or {}
     for iid, p in list(pos.items()):
+        if iid in skip:
+            continue                       # 本轮刚分批减仓：张数已变，下一轮再算
         info = (st.get("pos") or {}).get(iid) or {}
         if info.get("strategy") != "m15":
             continue
@@ -233,6 +241,17 @@ def _trail_stop(api, pos, meta, send, log, mc, now):
         roi = (mark - entry) * sign / entry * lev
         tp_pct = float(info.get("tp_pct") or 0)
         start = float((_tier_of_lev(mc, lev) or {}).get("trail_start_roi") or 0)
+        # AI 出场收紧：AI 判断见顶/反向 → 移动止盈起点提前（只收紧，默认 35%→20%）
+        if tr is not None and start > 0:
+            ai_it = ai_items.get(iid)
+            if ai_it:
+                try:
+                    cap_ai = tr.ai_start_cap(ai_it, sign, now,
+                                             float(ai_last.get("t") or 0))
+                except Exception:
+                    cap_ai = None
+                if cap_ai:
+                    start = min(start, float(cap_ai))
         # 持仓期最高价（多）／最低价（空）：Chandelier 追踪要用，顺手只在创新高时写盘
         peak = float(info.get("peak_px") or 0)
         if peak <= 0 or sign * (mark - peak) > 0:
@@ -246,10 +265,6 @@ def _trail_stop(api, pos, meta, send, log, mc, now):
         tgt = None
         if roi >= start and start > 0:
             tgt = start + math.floor((roi - start) / step + 1e-9) * step
-        try:
-            tr = P.get("trail")
-        except Exception:
-            tr = None
         if tr is not None:
             atr = float(info.get("atr_pct") or 0) or (float(info.get("sl_pct") or 0) / 3.5)
             extra = tr.lock_roi(entry, mark, peak, sign, lev,
@@ -283,6 +298,135 @@ def _trail_stop(api, pos, meta, send, log, mc, now):
         done += 1
         _log(log, f"  {iid:20} 盈利 {roi:.0%}（{lev:g}x）→ 止损上移到 "
                   f"{tgt:.0%} 保证金（价格 {T.fs(sl_px)}）")
+    return done
+
+
+def _close_part(api, iid, p, sz):
+    """市价减仓 sz 张（reduceOnly）。只减一部分，不碰其余。"""
+    long_ = (p.get("side") == "long") if T.HEDGE["on"] else (p.get("pos", 0) > 0)
+    body = {"instId": iid, "tdMode": "cross",
+            "side": "sell" if long_ else "buy", "ordType": "market",
+            "sz": T.fs(sz), "reduceOnly": "true"}
+    if T.HEDGE["on"]:
+        body["posSide"] = "long" if long_ else "short"
+    api.private("POST", "/api/v5/trade/order", body=body)
+
+
+def _cancel_side_orders(api, iid):
+    """撤掉这个币的减仓挂单（止盈）和条件单（止损）。减仓后必须整套重挂，
+    因为交易所的挂单/条件单都按「张数」挂，张数变了旧单就对不上。"""
+    n = 0
+    try:
+        pend = api.private("GET", "/api/v5/trade/orders-pending", {"instType": "SWAP"}) or []
+    except OkxError:
+        pend = []
+    for o in pend:
+        if o.get("instId") != iid or str(o.get("reduceOnly", "")).lower() != "true":
+            continue
+        try:
+            api.private("POST", "/api/v5/trade/cancel-order",
+                        body={"instId": iid, "ordId": o.get("ordId")})
+            n += 1
+        except OkxError:
+            pass
+    try:
+        algos = T.pending_algos(api).get(iid, [])
+    except OkxError:
+        algos = []
+    for a in algos:
+        try:
+            api.private("POST", "/api/v5/trade/cancel-algos",
+                        body=[{"instId": iid, "algoId": a["algoId"]}])
+            n += 1
+        except OkxError:
+            pass
+    return n
+
+
+def _partial_take(api, pos, meta, send, log, mc, now):
+    """分批止盈（用户 2026-12-08 选定，出场管理插件给计划）：
+    浮盈到 1R（或 AI 判断见顶/反向）先平掉一部分，剩余仓位止损移到保本并继续追踪。
+
+    每个仓只做一次（state 里 partial=True 后跳过）；插件没装/关掉/异常时完全不动。
+    返回本轮减过仓的 inst 集合：这些仓本轮不再做移动止损（张数变了，下一轮按新仓算）。
+    """
+    if not send or not pos:
+        return set()
+    try:
+        tr = P.get("trail")
+    except Exception:
+        tr = None
+    if tr is None:
+        return set()
+    st = T.load_state()
+    ai_last = st.get("ai_last") or {}
+    ai_items = ai_last.get("items") or {}
+    done = set()
+    for iid, p in list(pos.items()):
+        info = (st.get("pos") or {}).get(iid) or {}
+        if info.get("strategy") != "m15" or info.get("partial"):
+            continue
+        m = meta.get(iid) or {}
+        tick = m.get("tickSz") or "0.0001"
+        lot = m.get("lotSz") or "1"
+        entry = float(p.get("avg_px") or 0)
+        mark = float(p.get("mark") or 0)
+        if entry <= 0 or mark <= 0:
+            continue
+        long_ = (p.get("side") == "long") if T.HEDGE["on"] else (p.get("pos", 0) > 0)
+        sign = 1 if long_ else -1
+        lev = float(info.get("lev") or p.get("lever") or 0) \
+            or float(mc.get("lev_min") or 10)
+        try:
+            plan = tr.partial_plan(info=info, entry=entry, mark=mark, sign=sign,
+                                   lev=lev, sl_pct=float(info.get("sl_pct") or 0),
+                                   ai=ai_items.get(iid))
+        except Exception as e:
+            _log(log, f"  {iid:20} 分批止盈计划异常 {type(e).__name__}: {e}")
+            continue
+        if not plan:
+            continue
+        sz_total = abs(float(p.get("pos") or 0))
+        close_sz = T.rnd_down(sz_total * float(plan.get("frac") or 0), lot)
+        if close_sz <= 0 or close_sz >= sz_total:
+            continue
+        rest = T.rnd_down(sz_total - close_sz, lot)
+        if rest <= 0:
+            continue
+        # 1) 市价平掉一部分（reduceOnly，只动这部分）
+        try:
+            _close_part(api, iid, p, close_sz)
+        except OkxError as e:
+            _log(log, f"  {iid:20} 分批止盈下单失败 {e} → 下轮再试")
+            continue
+        # 2) 旧止盈/止损是按全仓张数挂的，撤掉重挂
+        _cancel_side_orders(api, iid)
+        # 3) 剩余仓：止损按插件给的位置（默认保本），止盈仍按开仓时的 tp_pct
+        lock = float(plan.get("lock_roi") or 0.0)
+        sl_px = T.rnd_px(entry * (1 + sign * lock / lev), tick)
+        tp_pct = float(info.get("tp_pct") or 0)
+        tp_px = T.rnd_px(entry * (1 + sign * tp_pct), tick) if tp_pct > 0 else 0.0
+        try:
+            T.place_leg(api, iid, "sell" if long_ else "buy",
+                        ("long" if long_ else "short") if T.HEDGE["on"] else None,
+                        rest, sl_px, "sl")
+        except OkxError as e:
+            # 没挂上就交给下一轮的 _repair / 裸仓巡检补，别留裸仓
+            _log(log, f"  {iid:20} 剩余仓止损重挂失败 {e}（巡检会补）")
+        if tp_px > 0:
+            try:
+                _tp_limit(api, iid, long_, rest, tp_px)
+            except OkxError as e:
+                _log(log, f"  {iid:20} 剩余仓止盈挂单失败 {e}")
+        st = T.load_state()
+        (st.get("pos") or {}).setdefault(iid, {}).update(
+            {"partial": True, "partial_sz": close_sz, "partial_t": int(now),
+             "be_px": sl_px, "trail": True, "trail_roi": lock})
+        T.save_state(st)
+        done.add(iid)
+        _log(log, f"  {iid:20} {plan.get('why')} → 分批平掉 {close_sz:g} 张"
+                  f"（{float(plan.get('frac') or 0):.0%}），剩余 {rest:g} 张"
+                  f"止损移到 {T.fs(sl_px)}（保证金 {lock:.0%}）")
     return done
 
 
@@ -556,13 +700,26 @@ def trade(api, cfg, send, log=None, now=None):
             pos.pop(iid, None)
             closed += 1
 
+    # ---- 1.4) 分批止盈：浮盈到 1R（或 AI 见顶/反向）先平一部分 ----
+    # 放在移动止损之前：减仓后张数变了，本轮让 _trail_stop 跳过这些仓，下一轮按新仓算。
+    partialed = set()
+    try:
+        partialed = _partial_take(api, pos, meta, send, log, mc, now)
+    except Exception as e:
+        _log(log, f"  分批止盈异常 {type(e).__name__}: {e}")
+    if partialed:
+        pos = T.current_positions(api)      # 张数变了，后面的挂单/巡检都要按新仓
+        st = T.load_state()
+        P.attach_state(st)
+        held = st.get("pos") or {}
+
     # ---- 1.5) 移动止盈/止损：保证金 ROI 到档位就上移止损（只抬不降） ----
     # 放在保护巡检之前：重挂完的止损能被 _repair 当场验证；重挂失败也会被巡检补上。
     try:
-        locked = _trail_stop(api, pos, meta, send, log, mc, now)
+        locked = _trail_stop(api, pos, meta, send, log, mc, now, skip=partialed)
     except Exception as e:
         locked = 0
-        _log(log, f"  部分止盈异常 {type(e).__name__}: {e}")
+        _log(log, f"  移动止盈异常 {type(e).__name__}: {e}")
     if locked:
         # _trail_stop 自己读过并写过 state；这里必须重读，否则后面保存的旧 st
         # 会把刚写进去的 be_px/trail 标记覆盖掉（下一轮会用旧止损位判断「只抬不降」）。
