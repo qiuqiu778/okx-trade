@@ -1058,20 +1058,30 @@ def test_rank():
 def test_stock_guard():
     print("\n[12b] 股票 / ETF 代币不进候选")
     import universe as U
-    for name in ("AMGN", "SOFTBANK", "MEITUAN", "AMC", "SPCX", "NVDA", "HIMS"):
+    for name in ("AMGN", "SOFTBANK", "MEITUAN", "AMC", "SPCX", "NVDA", "HIMS",
+                 # 2026-12-08 放宽杠杆后才发现混在 10~20x 池子里的美股/ETF
+                 "DELL", "ASML", "LLY", "COST", "CSCO", "IWM", "EWJ", "US100",
+                 "HANMI", "MRVL", "CRWD", "AAOI", "CRWV", "BMNR", "KIOXIA",
+                 "NOW", "ZHONGJI", "ASTS", "CSOPSKHYNIX2L"):
         ok(f"{name} 判为 stock", U.classify(f"{name}-USDT-SWAP") == "stock",
            U.classify(f"{name}-USDT-SWAP"))
     ok("BTC 仍是 crypto", U.classify("BTC-USDT-SWAP") == "crypto")
     ok("XAU 仍是 commodity（保留大宗）", U.classify("XAU-USDT-SWAP") == "commodity")
 
     # 池子层面：allow 只给 crypto/commodity 时，股票代币必须被丢掉
-    api = FakeApi(ids=["AAA-USDT-SWAP", "AMGN-USDT-SWAP", "XAU-USDT-SWAP"], latency=0.0)
+    api = FakeApi(ids=["AAA-USDT-SWAP", "AMGN-USDT-SWAP", "DELL-USDT-SWAP",
+                       "XAU-USDT-SWAP"], latency=0.0)
     U._META["v"], U._META["t"] = None, 0
     picked, _meta, dropped = U.universe(api, 10 ** 6, ("crypto", "commodity"))
     ids = [r["instId"] for r in picked]
-    ok("股票代币被池子剔除", "AMGN-USDT-SWAP" not in ids, str(ids))
+    ok("股票代币被池子剔除", not ({"AMGN-USDT-SWAP", "DELL-USDT-SWAP"} & set(ids)), str(ids))
     ok("加密 + 大宗保留", {"AAA-USDT-SWAP", "XAU-USDT-SWAP"} <= set(ids), str(ids))
-    ok("剔除计数带 stock", dropped.get("stock") == 1, str(dropped))
+    ok("剔除计数带 stock", dropped.get("stock") == 2, str(dropped))
+
+    # 加名单后池子必须当天重建，否则新规则要等第二天才生效
+    import trader as TR
+    sig = TR.pool_sig({"scan_all": True, "n_major": 4, "n_alt": 6})
+    ok("pool_sig 带名单版本", f"|u{U.LIST_VERSION}" in sig, sig)
 
 
 # ---------------- 13) 策略插件 ----------------

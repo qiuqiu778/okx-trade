@@ -408,9 +408,10 @@ def current_positions(api):
 
 
 def pool_sig(cfg):
-    """池子缓存的签名：规则一变（类别 / 杠杆门槛）就重建池子，不能沿用老池子。"""
+    """池子缓存的签名：规则一变（类别 / 杠杆门槛 / 股票名单版本）就重建池子，不能沿用老池子。"""
     base = "all" if cfg.get("scan_all") else f"{cfg['n_major']}+{cfg['n_alt']}"
-    return base + f"|lev{float(cfg.get('pool_min_max_lev') or 0):g}"
+    return (base + f"|lev{float(cfg.get('pool_min_max_lev') or 0):g}"
+            + f"|u{U.LIST_VERSION}")
 
 
 def get_pool(api, cfg, st):

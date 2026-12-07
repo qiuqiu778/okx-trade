@@ -43,7 +43,19 @@ STOCK = {
     # 2026-12-07 13:30 体检从雷达候选里抓到的漏网：HIMS 是美股（Hims & Hers），
     # 不是加密；7/7 票、ADX 43、ATR 0.39%，和上面那批股票代币同一个画像。
     "HIMS",
+    # 2026-12-08 01:00 放宽杠杆（lev_min 30→10）前用 ops/lev_report.py 体检发现的漏网：
+    # 这一批 maxLev 只有 10~20x，之前全靠「杠杆不足」闸门挡着，一旦放开就会开单。
+    # 它们全是美股 / ETF / 日韩股 / 杠杆 ETF 代币，不是 crypto。
+    "ASML", "COST", "CSCO", "DELL", "LLY", "MRVL", "CRWD", "NOW", "AAOI",
+    "CRWV", "BMNR", "KIOXIA", "HANMI", "ZHONGJI", "ASTS",
+    "IWM", "EWJ", "US100",              # 美股 ETF / 指数
+    "CSOPSKHYNIX2L", "SKHYNIX2L", "SAMSUNG3L",
+    # 名字和美股 / ETF 代码撞车的（宁可错过，不做股票代币；确认是 crypto 再移出）
+    "ROBO", "SLX", "NES", "CAP",
 }
+
+# 名单版本：加品种后要 +1，池子缓存签名里带着它，否则当天沿用老池子、新规则不生效
+LIST_VERSION = 2
 
 
 # 主流币：市值和流动性前几档

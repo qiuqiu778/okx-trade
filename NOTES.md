@@ -1124,3 +1124,27 @@ side/sz 正好是平仓）。机器人两份日志里都没有任何平仓调用
 这是用户明确选择的「用期望换回吐」。
 
 **测试**：plugins_test 186 项、m15_smoke（新增 4 条移动止盈断言）全绿。
+
+## 2026-12-08 00:55 放宽杠杆前体检：10~20x 里混着股票/ETF 代币（已补名单）
+
+**问题**：用户问「还会不会有杠杆不足不开仓」。用新建的 `ops/lev_report.py`
+（`gh workflow run levreport.yml`，只读）查了当日池子（缓存 n=480，demo 实有 160 个合约）：
+
+- 杠杆分布：50+ 54 个 / 30–49 0 个 / 20–29 **63 个** / 10–19 6 个 / 5x **4 个** / 无数据 353。
+- `lev_min=30 → 10` 之后：4 个 5x 合约**仍会被挡**（JUP / ZRO / ZAMA / ASTS，都是 5x）；
+  其余 69 个 10~29x 会解锁。
+- **但这 69 个里混着一批股票/ETF 代币**：DELL、ASML、LLY、COST、CSCO、IWM、EWJ、
+  US100、HANMI、MRVL、CRWD、AAOI、CRWV、BMNR、KIOXIA、NOW、ZHONGJI、
+  CSOPSKHYNIX2L、ASTS…它们之前正是靠「maxLev<30」被挡住的，杠杆一放宽就会开单。
+  这条红线是「不碰股票代币」（非 24h 连续交易、跳空会打穿止损），不能靠杠杆门槛兜底。
+
+**改动**
+
+- `universe.STOCK` 补 19 个已确认的美股/ETF/杠杆 ETF 代币 + 4 个「名字和美股代码撞车、
+  宁可错过」的（ROBO / SLX / NES / CAP）。
+- `universe.LIST_VERSION = 2`，`trader.pool_sig()` 带上 `|u2`：**改名单必须当天重建池子**，
+  否则要等 UTC 换日（08:00 CST）才生效，而 relay 在 02:30 就会用新杠杆开单。
+- 新增 `ops/lev_report.py` + `levreport.yml`（手动触发、只读），以后再问「杠杆/池子」可直接跑。
+
+**测试**：plugins_test 206 项（新增股票名单 19 条 + 池子剔除 2 条 + 签名版本 1 条）、
+m15_smoke 15 个场景全绿。
