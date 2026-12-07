@@ -950,6 +950,60 @@ def test_compact_candles():
     ok("空表返回 None", T.compact_candles(df.head(0)) is None)
 
 
+# ---------------- 11d) AI 价格行为插件（只写 status，不下单） ----------------
+def test_aipa():
+    print("\n[11d] AI 价格行为插件（prompt / 解析 / 影子记账 / 没 Key 不炸）")
+    import pandas as pd
+    import plugins.aipa as A
+
+    pos = {"BTC-USDT-SWAP": {"side": "long", "avg_px": 67000.0, "mark": 67500.0}}
+    idx = pd.date_range("2026-12-07T00:00:00Z", periods=8, freq="15min")
+    df = pd.DataFrame({"open": np.arange(8.0), "high": np.arange(8.0) + 1,
+                       "low": np.arange(8.0) - 1, "close": np.arange(8.0) + 0.5,
+                       "volume": 1.0}, index=idx)
+    prompt = A.build_prompt(pos, {"BTC-USDT-SWAP": {"15m": df, "1H": df, "4H": df}},
+                            {"max_pos": 10, "bars_15m": 4, "bars_1h": 2, "bars_4h": 2})
+    ok("prompt 带币种和持仓方向", "BTC-USDT-SWAP" in prompt and "多" in prompt)
+    ok("prompt 带 K 线行", "12-07 01:00" in prompt, prompt[:80])
+
+    good = '```json\n{"regime":"下跌宽通道","items":[{"inst":"BTC","dir":"down","p_up":0.35,' \
+           '"structure":"双顶跌破颈线","topping":true,"confidence":0.62,' \
+           '"key_level":66000,"invalid":68200,"reason":"反弹缩量"}]}\n```'
+    parsed, why = A.parse_reply(good, pos)
+    ok("解析 JSON（短币种名映射回 instId）", parsed and "BTC-USDT-SWAP" in parsed["items"], why)
+    it = (parsed or {}).get("items", {}).get("BTC-USDT-SWAP", {})
+    ok("方向/概率/见顶字段正确", it.get("dir") == "down" and it.get("p_up") == 0.35
+       and it.get("topping") is True, it)
+    ok("坏 JSON 不抛异常", A.parse_reply("对不起我不会", pos) == (None, "没有 JSON"))
+    ok("空回复不抛异常", A.parse_reply("", pos)[0] is None)
+
+    # 影子记账：4 小时后涨了 → up 判对
+    idx2 = pd.date_range("2026-12-07T00:00:00Z", periods=24, freq="1h")
+    df2 = pd.DataFrame({"close": [100.0 + i for i in range(24)]}, index=idx2)
+    hist = [{"inst": "AAA-USDT-SWAP", "t": int(idx2[0].timestamp()),
+             "dir": "up", "price": 100.0}]
+    out, hit = A.eval_shadow(hist, {"AAA-USDT-SWAP": df2},
+                             idx2[10].timestamp(), 4)
+    ok("到期判断被评分", hit["n"] == 1, hit)
+    ok("涨了→up 算对", hit["correct"] == 1 and hit["rate"] == 1.0, out)
+    hist2 = [{"inst": "AAA-USDT-SWAP", "t": int(idx2[0].timestamp()),
+              "dir": "down", "price": 100.0}]
+    _o, hit2 = A.eval_shadow(hist2, {"AAA-USDT-SWAP": df2}, idx2[10].timestamp(), 4)
+    ok("涨了→down 算错", hit2["correct"] == 0 and hit2["rate"] == 0.0, hit2)
+
+    # 没配 Key：只写一条 why，不抛异常、不发请求
+    old = os.environ.pop("DEEPSEEK_API_KEY", None)
+    try:
+        p = A.Aipa({})
+        payload = {}
+        p.on_status(payload=payload, state={}, api=None, pos=pos)
+        ai = payload.get("ai") or {}
+        ok("没 Key 时 status 里写明原因", ai.get("ok") is False and "DEEPSEEK" in str(ai.get("why")), ai)
+    finally:
+        if old is not None:
+            os.environ["DEEPSEEK_API_KEY"] = old
+
+
 # ---------------- 12) 名额不足时的择优 ----------------
 def test_rank():
     print("\n[12] 名额不足时的择优顺序")
@@ -1246,6 +1300,7 @@ def main():
     test_protect_m15()
     test_breakeven_amend()
     test_compact_candles()
+    test_aipa()
     test_chase()
     test_rank()
     test_stock_guard()

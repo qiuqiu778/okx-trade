@@ -25,7 +25,7 @@ from .base import Plugin
 
 # 插件默认参数。CFG["plugins"] 里的同名子字典做浅合并覆盖。
 DEFAULT_CFG = {
-    "enabled": ["fast", "think", "sense", "radar", "analysis"],
+    "enabled": ["fast", "think", "sense", "radar", "analysis", "aipa"],
     "fast": {
         "workers": 8,            # 并行抓 K 线的线程数（IO 密集，8 个够）
         "max_req_per_sec": 12,   # 匀速放行：OKX 行情限 40 次/2 秒，12 次/秒留足余量
@@ -66,6 +66,19 @@ DEFAULT_CFG = {
     "analysis": {
         "min_n": 5,              # 样本少于这个数只显示笔数，不下结论
         "out_dir": "out",        # 日报写这里
+    },
+    # AI 价格行为分析：只写 status 给手机看，不下单（要配 DEEPSEEK_API_KEY 才跑）。
+    "aipa": {
+        "interval_h": 4,             # 每 4 小时分析一次（再密成本不划算）
+        "max_pos": 10,               # 最多分析几个持仓
+        "model": "deepseek-chat",
+        "base_url": "https://api.deepseek.com",
+        "bars_15m": 24, "bars_1h": 24, "bars_4h": 12,   # 每周期给模型几根 K 线
+        "max_tokens": 900,
+        "timeout": 30,
+        "price_in_cny": 2.0,         # 仅用于展示成本估算（元/百万 token）
+        "price_out_cny": 8.0,
+        "shadow_horizon_h": 4,       # 按 4 小时后的价格判对错（影子命中率）
     },
 }
 
