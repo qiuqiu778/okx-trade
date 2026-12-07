@@ -1598,6 +1598,17 @@ def main():
         log(f"下单自检 {iid}：post_only 买 {sz:g} 张 @ {px}（买一 {bid}，故意挂远）")
         body = {"instId": iid, "tdMode": "cross", "side": "buy",
                 "ordType": "post_only", "sz": fs(sz), "px": fs(px)}
+        # 双向(对冲)模式下 posSide 必填，不带会 51000 Parameter posSide error
+        try:
+            cfgs = api.private("GET", "/api/v5/account/config")
+            hedge = bool(cfgs) and cfgs[0].get("posMode") == "long_short_mode"
+            log(f"  账户模式 posMode={cfgs[0].get('posMode') if cfgs else '?'}"
+                f" acctLv={cfgs[0].get('acctLv') if cfgs else '?'}")
+        except OkxError as e:
+            log(f"  读账户配置失败: {e}")
+            hedge = False
+        if hedge:
+            body["posSide"] = "long"
         try:
             r = api.private("POST", "/api/v5/trade/order", body=body)
             oid = (r[0] or {}).get("ordId") if r else None
