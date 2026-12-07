@@ -32,13 +32,28 @@ P = dict(
     # "4h"     = 只要求 4H 方向一致（旧口径）
     # "either" = 1H 或 4H 有一个方向一致就放行（用户 2026-12-07 要求）
     htf_mode="either",
-    sl_mult=2.5,        # 止损 = 2.5 × ATR(14)
+    # 2026-12-07 用户反馈「止损太紧被波动扫掉」，12 币 2 年扫描（sweep_sl.py）：
+    #   2.5×ATR / 上限 1.2% → 净期望 -0.016R，止损被打 95.3%（几乎必然扫损）
+    #   3.5×ATR / 上限 2.0% → 净期望 +0.030R（t=1.95，前后两段都为正），止损率 81%
+    # 所以默认放宽到 3.5×ATR、上限 2.0%；杠杆按「止损打掉 = 保证金 30%」反推，
+    # 止损放宽 → 杠杆自然降下来（多数落在 30x），单笔权益风险不变。
+    sl_mult=3.5,        # 止损 = 3.5 × ATR(14)
     tp_r=3.0,           # 止盈 = 3R
     hold_bars=96,       # 持满 24 小时（96 根 15m）无条件平仓
     sl_lo=0.004,        # 止损下限 0.4%（再窄会被噪音扫掉）
-    sl_hi=0.012,        # 止损上限 1.2%（再宽 30~75x 下面离强平太近）
+    sl_hi=0.020,        # 止损上限 2.0%（全局兜底，分档见 lev_tiers）
     sl_margin_frac=0.30,  # 止损打掉 = 保证金的 30%（← 由它反推杠杆）
     lev_min=30, lev_max=75,
+    # 按杠杆分档的止盈止损（用户 2026-12-07：不同杠杆要不同 TP/SL）。
+    # 逻辑：先按 ATR 估一个杠杆档 → 用该档的止损上下限/止盈倍数 → 反推最终杠杆，
+    # 再夹回该档区间（最多迭代 3 次收敛）。低杠杆=宽止损+3R，高杠杆=窄止损+2.5R，
+    # 保证「止损距离 × 杠杆」不会让价格离强平太近。
+    lev_tiers=[
+        {"lo": 30, "hi": 40, "sl_lo": 0.006, "sl_hi": 0.020, "tp_r": 3.0},
+        {"lo": 41, "hi": 55, "sl_lo": 0.005, "sl_hi": 0.012, "tp_r": 3.0},
+        {"lo": 56, "hi": 70, "sl_lo": 0.005, "sl_hi": 0.009, "tp_r": 2.5},
+        {"lo": 71, "hi": 75, "sl_lo": 0.004, "sl_hi": 0.0065, "tp_r": 2.5},
+    ],
     risk_pct=0.006,     # 每笔最多亏权益的 0.6%
     max_gap_min=8.0,    # 信号 bar 收盘超过 8 分钟就不追（半根 bar 的容忍）
     hours=(0, 24),      # 全时段可开（用户 2026-12-07 要求）
@@ -222,16 +237,52 @@ def last_signal(f, cfg=None):
                                "bar_close_utc", "price", "detail", "adx", "vol_r")}
 
 
+def _lev_of(cfg, sl_pct):
+    """由止损距离反推杠杆：止损打掉 = 保证金 × sl_margin_frac。"""
+    if sl_pct <= 0:
+        return int(cfg["lev_min"])
+    lev = int(round(cfg["sl_margin_frac"] / sl_pct / 5.0) * 5)
+    return max(int(cfg["lev_min"]), min(int(cfg["lev_max"]), lev))
+
+
+def _tier_of(cfg, lev):
+    for t in (cfg.get("lev_tiers") or []):
+        if int(t.get("lo", 0)) <= lev <= int(t.get("hi", 10 ** 6)):
+            return t
+    return {}
+
+
+def sl_tp_of(atr_pct, cfg=None):
+    """按杠杆分档算止损/止盈/杠杆。返回 (sl_pct, tp_pct, lev, tier)。"""
+    cfg = {**P, **(cfg or {})}
+    tiers = cfg.get("lev_tiers") or []
+    sl0 = min(max(cfg["sl_mult"] * atr_pct, cfg["sl_lo"]), cfg["sl_hi"])
+    lev = _lev_of(cfg, sl0)
+    tier = {}
+    sl = sl0
+    tp = cfg["tp_r"] * sl
+    for _ in range(3):
+        t = _tier_of(cfg, lev) if tiers else {}
+        sl_hi = float(t.get("sl_hi", cfg["sl_hi"]))
+        sl_lo = float(t.get("sl_lo", cfg["sl_lo"]))
+        sl = min(max(cfg["sl_mult"] * atr_pct, sl_lo), sl_hi)
+        tp = float(t.get("tp_r", cfg["tp_r"])) * sl
+        new_lev = _lev_of(cfg, sl)
+        if t:
+            new_lev = max(int(t["lo"]), min(int(t["hi"]), new_lev))
+        tier = t
+        if new_lev == lev:
+            break
+        lev = new_lev
+    return sl, tp, lev, tier
+
+
 def plan(side, price, atr_pct, equity, meta, cfg=None):
     """算张数/杠杆/止盈止损。任何一项算不出来就返回 (None, 原因)，绝不下裸单。"""
     cfg = {**P, **(cfg or {})}
     if side == 0 or price <= 0 or equity <= 0:
         return None, "参数异常"
-    sl_pct = min(max(cfg["sl_mult"] * atr_pct, cfg["sl_lo"]), cfg["sl_hi"])
-    tp_pct = cfg["tp_r"] * sl_pct
-    # 杠杆：让「止损打掉 = 保证金 × sl_margin_frac」，再夹进 [30,75]
-    lev = int(round(cfg["sl_margin_frac"] / sl_pct / 5.0) * 5)
-    lev = max(cfg["lev_min"], min(cfg["lev_max"], lev))
+    sl_pct, tp_pct, lev, tier = sl_tp_of(atr_pct, cfg)
     # 币种自身杠杆上限：低于 30 就没法满足「杠杆 30~75」，直接放弃这笔
     max_lev = int(meta.get("maxLev") or 100)
     if max_lev < cfg["lev_min"]:
@@ -260,7 +311,8 @@ def plan(side, price, atr_pct, equity, meta, cfg=None):
             "margin": notional / lev, "sl_pct": sl_pct, "tp_pct": tp_pct,
             "sl_dist": price * sl_pct, "tp_dist": price * tp_pct,
             "sl_roi": sl_pct * lev, "tp_roi": tp_pct * lev,
-            "sl_loss": notional * sl_pct, "kind": "m15", "price": price}, ""
+            "sl_loss": notional * sl_pct, "kind": "m15", "price": price,
+            "lev_tier": {k: tier[k] for k in ("lo", "hi", "sl_hi", "tp_r") if k in tier}}, ""
 
 
 def T_rnd_down(x, step):

@@ -107,10 +107,19 @@ CFG = {
         "vol_min": 1.2,
         "htf4_align": True,
         "htf_mode": "either",
-        "sl_mult": 2.5,         # 止损 = 2.5 × ATR(14)
+        # 2026-12-07 放宽止损（12 币 2 年扫描：2.5×ATR/1.2% 上限 → -0.016R、止损率 95%；
+        # 3.5×ATR/2.0% 上限 → +0.030R t=1.95、前后两段都正、止损率 81%）
+        "sl_mult": 3.5,         # 止损 = 3.5 × ATR(14)
         "tp_r": 3.0,            # 止盈 = 3R
         "hold_bars": 96,        # 持满 24 小时时间止损
-        "sl_lo": 0.004, "sl_hi": 0.012,
+        "sl_lo": 0.004, "sl_hi": 0.020,
+        # 按杠杆分档的止盈止损（用户 2026-12-07：不同杠杆要不同 TP/SL）
+        "lev_tiers": [
+            {"lo": 30, "hi": 40, "sl_lo": 0.006, "sl_hi": 0.020, "tp_r": 3.0},
+            {"lo": 41, "hi": 55, "sl_lo": 0.005, "sl_hi": 0.012, "tp_r": 3.0},
+            {"lo": 56, "hi": 70, "sl_lo": 0.005, "sl_hi": 0.009, "tp_r": 2.5},
+            {"lo": 71, "hi": 75, "sl_lo": 0.004, "sl_hi": 0.0065, "tp_r": 2.5},
+        ],
         "sl_margin_frac": 0.30,  # 止损打掉 = 保证金 30% → 反推杠杆 30~75
         "lev_min": 30, "lev_max": 75,
         "risk_pct": 0.004,      # 每笔最多亏 0.4% 权益（13U → 0.05U）
@@ -169,10 +178,14 @@ CFG = {
     # 四类能力：fast=更快处理 / think=更好决策 / radar=信号监控 / analysis=分析
     # 关掉任何一个，调用方都会退回不依赖插件的原路径，不会导致不能交易。
     "plugins": {
-        "enabled": ["fast", "think", "radar", "analysis"],
+        "enabled": ["fast", "think", "sense", "radar", "analysis"],
         "fast": {"workers": 8, "skip_legacy_scan": True},
-        "think": {"max_same_side": 4, "chop_need": 7,
+        # 同向数量不限（用户 2026-12-07：开仓多空不可限制），方向交给 sense 按盘感裁决
+        "think": {"max_same_side": 0, "chop_need": 7,
                   "edge_min_n": 12, "edge_halt_r": -0.20},
+        "sense": {"bull_avg24": 0.012, "bull_up": 0.60,
+                  "bear_avg24": -0.012, "bear_up": 0.40,
+                  "mild_avg24": 0.004, "mild_scale": 0.5},
         "radar": {"near_miss": True, "followup_bars": [16, 96]},
     },
 }

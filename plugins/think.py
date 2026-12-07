@@ -91,8 +91,10 @@ class Think(Plugin):
             s = 1 if (p.get("side") == "long" or float(p.get("pos") or 0) > 0) else -1
             if s == int(side):
                 same += 1
-        cap = int(c.get("max_same_side", 4))
-        if same >= cap:
+        # 0 或负数 = 不限数量（用户 2026-12-07 要求：开仓多空不可限制，
+        # 方向交给 sense 按盘感裁决，这里只留一个可选的硬上限开关）
+        cap = int(c.get("max_same_side", 0) or 0)
+        if cap > 0 and same >= cap:
             out["veto"] = f"同方向已 {same} 仓（上限 {cap}，相关性太高）"
             self.count("veto_corr")
             return out

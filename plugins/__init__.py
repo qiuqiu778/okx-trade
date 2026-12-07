@@ -25,7 +25,7 @@ from .base import Plugin
 
 # 插件默认参数。CFG["plugins"] 里的同名子字典做浅合并覆盖。
 DEFAULT_CFG = {
-    "enabled": ["fast", "think", "radar", "analysis"],
+    "enabled": ["fast", "think", "sense", "radar", "analysis"],
     "fast": {
         "workers": 8,            # 并行抓 K 线的线程数（IO 密集，8 个够）
         "max_req_per_sec": 12,   # 匀速放行：OKX 行情限 40 次/2 秒，12 次/秒留足余量
@@ -35,7 +35,9 @@ DEFAULT_CFG = {
         "skip_legacy_scan": True,  # m15 模式下跳过老的 4H 全池扫描（省 ~60 次请求）
     },
     "think": {
-        "max_same_side": 4,      # 同方向最多几个仓（山寨高度相关，6 个多单≈1 个 BTC 多单）
+        # 同方向最多几个仓。0 = 不限（用户 2026-12-07 要求「开仓多空不可限制」）；
+        # 方向不再靠数量硬拦，改由 sense 插件按盘感裁决。
+        "max_same_side": 0,
         "chop_need": 7,          # 震荡市把门槛从 6/7 提到 7/7
         "chop_avg24": 0.006,     # 24h 平均涨跌幅低于 0.6% 且上涨占比 40%-60% 算震荡
         "edge_min_n": 12,        # 至少这么多笔才看滚动期望
@@ -45,6 +47,15 @@ DEFAULT_CFG = {
         "coin_halt_r": -0.60,    # 单币平均 < -0.6R → 该币停 24 小时
         "coin_halt_h": 24,
         "risk_scale": True,      # 允许按滚动期望缩放仓位
+    },
+    "sense": {
+        "bull_avg24": 0.012,     # 24h 平均 ≥ 1.2% 且上涨占比 ≥ 60% → 强多头，不做空
+        "bull_up": 0.60,
+        "bear_avg24": -0.012,    # 反向：≤ -1.2% 且 ≤ 40% → 强空头，不做多
+        "bear_up": 0.40,
+        "mild_avg24": 0.004,     # 轻度逆盘感：|平均| ≥ 0.4% 且方向相反 → 仓位打 5 折
+        "mild_scale": 0.5,
+        "gross_mult": 18.0,      # 敞口上限倍数（和 CFG.max_gross_hi 一致，缺省时用）
     },
     "radar": {
         "near_miss": True,       # 记录「差 1 票」的机会

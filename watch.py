@@ -458,7 +458,8 @@ def main():
                 # 插件往 status.json 里加：radar(漏斗/近失) alerts health think analysis
                 P.attach_state(stx)
                 P.emit("status", payload=payload, state=stx, api=api, pos=pos,
-                       equity=eq, max_dd=cfg["max_dd"],
+                       equity=eq, max_dd=cfg["max_dd"], cfg=cfg,
+                       need=((stx.get("radar") or {}).get("need")),
                        max_daily_loss=cfg["max_daily_loss"], rounds=rounds)
                 T.save_state(stx)
                 push_status(payload)

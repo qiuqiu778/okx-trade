@@ -220,12 +220,21 @@ def test_think():
     n2, _ = P.need(6, {"avg24": 0.03, "up_ratio": 0.8})
     ok("趋势市门槛不变", n2 == 6)
 
-    # 同向相关：已有 4 个多单
+    # 同向数量：用户 2026-12-07 要求「开仓多空不可限制」→ 默认不限（max_same_side=0）
     pos = {f"X{i}-USDT-SWAP": {"side": "long", "pos": 10} for i in range(4)}
     v = P.decide(inst="NEW-USDT-SWAP", side=1, equity=100, pos=pos, state={"trades": []})
-    ok("同向 4 仓后否决加仓", bool(v["veto"]) and "同方向" in v["veto"], v["veto"])
+    ok("同向 4 仓不再拦第 5 个（数量不限）", not v["veto"], v["veto"])
     v2 = P.decide(inst="NEW-USDT-SWAP", side=-1, equity=100, pos=pos, state={"trades": []})
-    ok("反向不受同向限制", not v2["veto"], v2["veto"])
+    ok("反向同样不受数量限制", not v2["veto"], v2["veto"])
+
+    # 想恢复旧行为：显式配 max_same_side 就还是个硬上限
+    P.reset()
+    P.load({"enabled": ["think"], "think": {"max_same_side": 4}}, None, None)
+    v3 = P.decide(inst="NEW-USDT-SWAP", side=1, equity=100, pos=pos, state={"trades": []})
+    ok("显式配置 max_same_side=4 时照旧拦", bool(v3["veto"]) and "同方向" in v3["veto"],
+       v3["veto"])
+    P.reset()
+    P.load({"enabled": ["think"]}, None, print)
 
     # 滚动期望为负 → 否决
     trades = [{"inst": "AAA-USDT-SWAP", "pnl": -0.05, "sl_loss": 0.05, "t": 1}] * 12
@@ -244,6 +253,69 @@ def test_think():
     v5 = P.decide(inst="CCC-USDT-SWAP", side=1, equity=100, pos={}, state=st3)
     ok("单币 3 笔 -1R → 该币停牌", bool(v5["veto"]) and "停盘" in v5["veto"], v5["veto"])
     ok("停牌写进 state", bool((st3.get("think") or {}).get("coin_ban")))
+
+
+# ---------------- 3b) sense 插件：盘感 / 仓位指数 ----------------
+def test_sense():
+    print("\n[3b] sense 插件：盘感指数 / 仓位指数 / 方向配合")
+    import plugins.sense as SENSE
+
+    # 指数口径
+    ok("中性 = 50", abs(SENSE.sense_score(0.0, 0.5) - 50) < 0.6, SENSE.sense_score(0.0, 0.5))
+    up = SENSE.sense_score(0.05, 0.90)
+    dn = SENSE.sense_score(-0.05, 0.10)
+    ok("普涨偏多（>85）", up > 85, up)
+    ok("普跌偏空（<15）", dn < 15, dn)
+    ok("标签：偏多 / 偏空 / 中性",
+       SENSE.sense_label(up) == "偏多" and SENSE.sense_label(dn) == "偏空"
+       and SENSE.sense_label(50) == "中性")
+    ok("仓位指数：空仓 = 0", SENSE.pos_index_of(0, 100, 18, 0, 10) == 0)
+    ok("仓位指数：敞口打满 + 名额打满 = 100",
+       SENSE.pos_index_of(1800, 100, 18, 10, 10) == 100)
+    half = SENSE.pos_index_of(900, 100, 18, 5, 10)
+    ok("仓位指数：一半是 50", abs(half - 50) < 0.6, half)
+
+    # 方向配合：强多头不做空、强空头不做多、轻度逆盘感打折
+    P.reset()
+    P.load({"enabled": ["sense"]}, None, None)
+    bull = {"avg24": 0.03, "up_ratio": 0.80, "regime": "普涨"}
+    bear = {"avg24": -0.03, "up_ratio": 0.20, "regime": "普跌"}
+    v = P.decide(inst="X-USDT-SWAP", side=-1, equity=100, pos={}, state={}, breadth=bull)
+    ok("强多头 → 不做空", bool(v["veto"]) and "不做空" in v["veto"], v["veto"])
+    v = P.decide(inst="X-USDT-SWAP", side=1, equity=100, pos={}, state={}, breadth=bull)
+    ok("强多头 → 做多放行", not v["veto"], v["veto"])
+    v = P.decide(inst="X-USDT-SWAP", side=1, equity=100, pos={}, state={}, breadth=bear)
+    ok("强空头 → 不做多", bool(v["veto"]) and "不做多" in v["veto"], v["veto"])
+    mild = {"avg24": 0.006, "up_ratio": 0.52, "regime": "中性"}
+    v = P.decide(inst="X-USDT-SWAP", side=-1, equity=100, pos={}, state={}, breadth=mild)
+    ok("轻度逆盘感 → 仓位 ×0.5 但不否决",
+       (not v["veto"]) and v["size_mult"] == 0.5, (v["veto"], v["size_mult"]))
+    v = P.decide(inst="X-USDT-SWAP", side=1, equity=100, pos={}, state={}, breadth=mild)
+    ok("顺盘感 → 不缩放", (not v["veto"]) and v["size_mult"] == 1.0, v["size_mult"])
+    ok("没有大盘数据时不乱拦", not P.decide(inst="X-USDT-SWAP", side=1, equity=100,
+                                       pos={}, state={}, breadth=None)["veto"])
+
+    # status：推 pulse（指数 + 组成指标），敞口用 ctVal 真算
+    api = FakeApi(ids=["AAA-USDT-SWAP"], latency=0.0)
+    import universe as U
+    U.invalidate_meta()
+    P.reset()
+    P.load({"enabled": ["fast", "sense"]}, api, None)
+    pos = {"AAA-USDT-SWAP": {"pos": 2, "mark": 100.0, "side": "long"}}
+    payload = {"equity": 100.0, "max_pos": 10}
+    P.emit("status", payload=payload, state={"pool": ["AAA-USDT-SWAP"]}, api=api,
+           pos=pos, equity=100.0, cfg={"max_gross_hi": 18.0, "max_pos": 10}, need=6)
+    p = payload.get("pulse") or {}
+    ok("status 里有 pulse 块", bool(p) and "pos_index" in p, list(p)[:6])
+    ok("pulse 含组成指标", all(k in p for k in ("avg24", "up_ratio", "n", "regime",
+                                               "slots", "max_pos", "longs", "shorts",
+                                               "exposure", "gross_cap", "need")), list(p))
+    ok("敞口按 ctVal 算对（2 张 × 0.1 × 100 = 20）",
+       abs(float(p.get("exposure") or 0) - 20.0) < 1e-6, p.get("exposure"))
+    ok("多空分布正确", p.get("longs") == 1 and p.get("shorts") == 0, p)
+    ok("仓位指数在 0-100", 0 <= float(p.get("pos_index") or 0) <= 100, p.get("pos_index"))
+    ok("盘感指数在 0-100", 0 <= float(p.get("sense") or 0) <= 100, p.get("sense"))
+    U.invalidate_meta()          # 别把只含一个币的 meta 缓存留给后面的用例
 
 
 # ---------------- 4) radar 插件 ----------------
@@ -366,6 +438,28 @@ def test_isolation():
     ok("同一事件里其它插件照常执行", "fast" not in (bus.errors or {}))
 
 
+# ---------------- 6b) 止损放宽 + 杠杆分档 ----------------
+def test_sl_tier():
+    print("\n[6b] 止损放宽 + 按杠杆分档的止盈止损")
+    import m15_sig as S
+
+    sl, tp, lev, t = S.sl_tp_of(0.02)
+    ok("高波动 → 止损封顶 2%", abs(sl - 0.02) < 1e-9, sl)
+    ok("高波动 → 30x 档", lev == 30 and t.get("lo") == 30, (lev, t))
+    ok("30x 档止盈 = 3R", abs(tp - 0.06) < 1e-9, tp)
+
+    sl0, _, lev0, _ = S.sl_tp_of(0.004)
+    ok("ATR 0.4% 时止损 = 3.5×ATR = 1.4%", abs(sl0 - 0.014) < 1e-6, sl0)
+
+    sl2, tp2, lev2, t2 = S.sl_tp_of(0.0014)
+    ok("低波动 → 杠杆上到 56-70 档", 56 <= lev2 <= 70 and t2.get("lo") == 56,
+       (sl2, lev2, t2))
+    ok("高杠杆档止盈 = 2.5R", abs(tp2 - 2.5 * sl2) < 1e-9, (sl2, tp2))
+    ok("止损×杠杆不越过 45% 保证金红线", sl2 * lev2 <= 0.45, sl2 * lev2)
+    ok("杠杆始终夹在 30-75", all(30 <= S.sl_tp_of(a)[2] <= 75
+                              for a in (0.001, 0.003, 0.006, 0.012, 0.03)), "ok")
+
+
 # ---------------- 7) 端到端：m15_live.trade（DRY-RUN） ----------------
 def test_e2e():
     print("\n[7] 端到端：m15_live.trade 只扫不下单")
@@ -424,8 +518,8 @@ def test_same_cycle_pos():
     pos4 = {f"X{i}": {"side": "long", "pos": 1} for i in range(4)}
     v2 = P.decide(inst="BBB-USDT-SWAP", side=1, equity=100, pos=pos4,
                   state={"trades": []})
-    ok("think 数到 4 个多单后拦第 5 个", bool(v2["veto"]) and "同方向" in v2["veto"],
-       v2["veto"])
+    # 2026-12-07：同向数量上限默认取消，方向改由 sense 按盘感裁决
+    ok("同向 4 仓后仍可加（数量不限）", not v2["veto"], v2["veto"])
 
 
 def test_status_extra():
@@ -810,6 +904,7 @@ def main():
     test_evaluate()
     test_fast()
     test_think()
+    test_sense()
     test_radar()
     test_analysis()
     test_isolation()
@@ -817,6 +912,7 @@ def main():
     test_status_extra()
     test_same_cycle_pos()
     test_full_slots_scan()
+    test_sl_tier()
     test_protect_m15()
     test_chase()
     test_rank()
