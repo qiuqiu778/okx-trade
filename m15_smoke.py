@@ -217,7 +217,7 @@ def main():
     info = st["pos"]["ARB-USDT-SWAP"]
     check("state 记了 strategy=m15", info.get("strategy") == "m15", info.get("strategy"))
     check("state 记了 sl_pct/tp_pct", info.get("sl_pct") and info.get("tp_pct"))
-    check("杠杆 30~75", 30 <= info["lev"] <= 75, info["lev"])
+    check("杠杆在 10~100（2026-12-08 放宽）", 10 <= info["lev"] <= 100, info["lev"])
     check("当日笔数 +1", st.get("m15_n") == 1, st.get("m15_n"))
 
     print("\n2) 同一根 bar 再出现 → 不重复开")
@@ -326,10 +326,11 @@ def main():
     check("没有下单", len(api12.orders) == 0, len(api12.orders))
     check("有计划输出", res12["opened"] == 0)
 
-    print("\n13) 浮盈 1R → 平掉一半 + 剩余止损移到开仓价（方案 A）")
+    print("\n13) 保证金 ROI 到档位 → 止损上移（移动止盈，只抬不降）")
     prep_state(pos={"ARB-USDT-SWAP": {"t": NOW - 3600, "strategy": "m15",
                                       "sl_pct": 0.008, "tp_pct": 0.024,
-                                      "sl_dist": PRICE * 0.008, "side": "long"}})
+                                      "sl_dist": PRICE * 0.008, "side": "long",
+                                      "lev": 40}})
     api13 = FakeOkx()
     api13.pos["ARB-USDT-SWAP"] = {"instId": "ARB-USDT-SWAP", "pos": "5", "posSide": "net",
                                   "avgPx": f"{PRICE}", "markPx": f"{PRICE * 1.009}",
@@ -340,24 +341,28 @@ def main():
                       "px": f"{PRICE * 1.024}", "sz": "5"}]
     S.evaluate = lambda f, c: canned_signal(ok=False, blocked="票数不足")
     m15_live.trade(api13, cfg, send=True, now=NOW)
-    check("平掉了 2 张（5 的一半，按 lotSz 向下取整）",
-          bool(api13.partial) and abs(api13.partial[0]["sz"] - 2) < 1e-9, api13.partial)
-    check("剩余 3 张", abs(float(api13.pos["ARB-USDT-SWAP"]["pos"]) - 3) < 1e-9,
-          api13.pos.get("ARB-USDT-SWAP"))
-    check("止损只剩 1 条且移到开仓价",
-          len(api13.algos) == 1
-          and abs(float(api13.algos[0]["slTriggerPx"]) - PRICE) < 1e-9, api13.algos)
-    check("止盈按剩余张数重挂",
-          len(api13.pending) == 1 and api13.pending[0].get("sz") == "3",
-          api13.pending)
-    check("state 标记 partial（不会重复减半）",
-          bool((T.load_state().get("pos") or {}).get("ARB-USDT-SWAP", {}).get("partial")),
-          T.load_state().get("pos"))
-    # 再跑一轮：已经 partial 的仓不应再减半
+    # 40x 档起点 35%：浮盈 = 0.9% × 40 = 36% ≥ 35% → 止损移到 35% 保证金
+    want1 = round(PRICE * (1 + 0.35 / 40) / 0.00001) * 0.00001
+    check("止损移到 35% 利润位", len(api13.algos) == 1
+          and abs(float(api13.algos[0]["slTriggerPx"]) - want1) < 1e-9, api13.algos)
+    check("仓位没被市价平一半（现在是全仓移动止盈）",
+          bool(api13.pos) and not api13.partial, api13.pos)
+    check("止盈挂单保留", len(api13.pending) == 1, api13.pending)
+    check("state 记了 trail", bool(
+        (T.load_state().get("pos") or {}).get("ARB-USDT-SWAP", {}).get("trail")))
+
+    # 继续涨到 80% ROI → 止损再上移到 75%
+    api13.pos["ARB-USDT-SWAP"]["markPx"] = f"{PRICE * 1.02}"
+    m15_live.trade(api13, cfg, send=True, now=NOW + 30)
+    want2 = round(PRICE * (1 + 0.75 / 40) / 0.00001) * 0.00001
+    check("涨到 80% → 止损上移到 75% 档", len(api13.algos) == 1
+          and abs(float(api13.algos[0]["slTriggerPx"]) - want2) < 1e-9, api13.algos)
+
+    # 回落到 40% ROI → 止损只抬不降，仍然停在 75%
+    api13.pos["ARB-USDT-SWAP"]["markPx"] = f"{PRICE * 1.01}"
     m15_live.trade(api13, cfg, send=True, now=NOW + 60)
-    check("第二轮不再减半", len(api13.partial) == 1, api13.partial)
-    check("第二轮仓位仍是 3 张",
-          abs(float(api13.pos["ARB-USDT-SWAP"]["pos"]) - 3) < 1e-9, api13.pos)
+    check("回落不降止损（只抬不降）", len(api13.algos) == 1
+          and abs(float(api13.algos[0]["slTriggerPx"]) - want2) < 1e-9, api13.algos)
 
     print("\n14) 同向已有 3 个多单 → 第 4 个多单被挡（方案 C）")
     prep_state(pool=["XRP-USDT-SWAP"],

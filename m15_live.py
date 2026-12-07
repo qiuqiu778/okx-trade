@@ -11,7 +11,8 @@
       开仓后立刻挂止盈 + 止损，**止盈用挂单（maker 0.02%，不是市价 0.05%）**，
       挂不上就立即平仓；每轮巡检缺哪条补哪条，并对已平仓的币清理残留挂单。
 
-出场：止盈 3R / 止损 3.5×ATR / 浮盈 1R 先平一半并把剩余止损移到开仓价 / 持满 24 小时无条件平仓。
+出场：止盈按杠杆档的 tp_r / 止损 3.5×ATR（保底 0.6%）/ 保证金 ROI 到档位后阶梯移动止损
+      （30–40x：35% 起，每 +10% 上移一档；回落到止损线就平仓）/ 持满 24 小时无条件平仓。
 开仓闸门：同方向最多 3 仓；同方向最近 3 笔全亏 → 该方向冷却 2 小时（2026-12-07 A+C）。
 
 插件接入点（见 plugins/）：
@@ -21,6 +22,7 @@
   - analysis 平仓后归因（在 watch.py 的推送里）
   所有插件都是**可选**的：关掉任何一个，这里的代码都会退回原来的直算路径。
 """
+import math
 import time
 
 import m15_sig as S
@@ -163,40 +165,32 @@ def _cancel_tp_algo(api, iid):
     return len(tps)
 
 
-# ---------------- 方案 A：部分止盈 + 保本（2026-12-07 用户选定） ----------------
-def _close_part(api, iid, p, sz):
-    """市价减仓 sz 张（reduceOnly）。只减半仓，不碰其余。"""
-    long_ = (p.get("side") == "long") if T.HEDGE["on"] else (p.get("pos", 0) > 0)
-    body = {"instId": iid, "tdMode": "cross",
-            "side": "sell" if long_ else "buy", "ordType": "market",
-            "sz": T.fs(sz), "reduceOnly": "true"}
-    if T.HEDGE["on"]:
-        body["posSide"] = "long" if long_ else "short"
-    api.private("POST", "/api/v5/trade/order", body=body)
-
-
-def _cancel_side_orders(api, iid):
-    """撤掉这个币的减仓挂单（止盈）和条件单（止损）。平掉一半后必须整套重挂，
-    因为交易所的挂单/条件单都按「张数」挂，张数变了旧单就对不上。"""
-    n = 0
+# ---------------- 移动止盈/止损：按杠杆分档的保证金 ROI 阶梯（2026-12-08 用户方案） ----------------
+def _tier_of_lev(mc, lev):
+    """按杠杆找分档（含 trail_start_roi / tp_r / 止损区间）。找不到返回 {}。"""
     try:
-        pend = api.private("GET", "/api/v5/trade/orders-pending", {"instType": "SWAP"}) or []
-    except OkxError:
-        pend = []
-    for o in pend:
-        if o.get("instId") != iid or str(o.get("reduceOnly", "")).lower() != "true":
-            continue
+        lev = int(round(float(lev)))
+    except (TypeError, ValueError):
+        return {}
+    for t in (mc.get("lev_tiers") or []):
         try:
-            api.private("POST", "/api/v5/trade/cancel-order",
-                        body={"instId": iid, "ordId": o.get("ordId")})
-            n += 1
-        except OkxError:
-            pass
+            if int(t.get("lo", 0)) <= lev <= int(t.get("hi", 10 ** 6)):
+                return t
+        except (TypeError, ValueError):
+            continue
+    return {}
+
+
+def _cancel_sl_only(api, iid):
+    """只撤止损条件单（止盈挂单保留）。移动止损时张数不变，只换触发价。"""
+    n = 0
     try:
         algos = T.pending_algos(api).get(iid, [])
     except OkxError:
         algos = []
     for a in algos:
+        if not a.get("slTriggerPx"):
+            continue
         try:
             api.private("POST", "/api/v5/trade/cancel-algos",
                         body=[{"instId": iid, "algoId": a["algoId"]}])
@@ -206,75 +200,69 @@ def _cancel_side_orders(api, iid):
     return n
 
 
-def _lock_in(api, pos, meta, send, log, mc, now):
-    """方案 A：浮盈 ≥ partial_r 时平掉一部分，剩余仓位止损移到开仓价。
+def _trail_stop(api, pos, meta, send, log, mc, now):
+    """按杠杆分档的移动止盈/止损（用户 2026-12-08 的规则）：
 
-    只处理本策略（m15）开的仓，每个仓只做一次（state 里 partial=True 后跳过）。
-    为什么不等交易所的止盈挂单：止盈挂单按全仓张数挂，减半后剩余张数对不上；
-    由主循环「平一半 → 撤旧单 → 按剩余张数重挂保本止损 + 3R 止盈」状态最干净。
-    返回本轮锁利润的仓数。
+    1. 保证金收益率 = 价格变动% × 杠杆。达到本档 trail_start_roi 后，止损上移到该水平；
+    2. 之后每再涨 trail_step_roi（默认 10%）就上移一档：35% → 45% → 55% …；
+    3. 只抬不降：价格回落到当前止损线 → 交易所止损单平仓（用户要的「回落到 35% 就平」）；
+    4. 锁定位最多放到止盈的 85%，避免锁定位跑到止盈之外、永远触发不了。
+    每轮主循环都会跑，所以价格继续走时止损会一档一档地跟上去。
+    返回本轮上移过止损的仓数。
     """
     if not send or not pos:
         return 0
     st = T.load_state()
     done = 0
+    step = float(mc.get("trail_step_roi") or 0.10)
     for iid, p in list(pos.items()):
         info = (st.get("pos") or {}).get(iid) or {}
-        if info.get("strategy") != "m15" or info.get("partial"):
+        if info.get("strategy") != "m15":
             continue
         m = meta.get(iid) or {}
+        tick = m.get("tickSz") or "0.0001"
+        lotsz = m.get("lotSz") or "1"
         entry = float(p.get("avg_px") or 0)
         mark = float(p.get("mark") or 0)
-        sl_dist = float(info.get("sl_dist") or 0)
-        if entry <= 0 or mark <= 0 or sl_dist <= 0:
+        if entry <= 0 or mark <= 0:
             continue
         long_ = (p.get("side") == "long") if T.HEDGE["on"] else (p.get("pos", 0) > 0)
         sign = 1 if long_ else -1
-        gain_r = (mark - entry) * sign / sl_dist
-        if gain_r < float(mc.get("partial_r") or 0):
-            continue
-        sz_total = abs(float(p.get("pos") or 0))
-        lot = m.get("lotSz") or "1"
-        close_sz = T.rnd_down(sz_total * float(mc.get("partial_frac") or 0.5), lot)
-        if close_sz <= 0 or close_sz >= sz_total:
-            continue
-        rest = T.rnd_down(sz_total - close_sz, lot)
-        if rest <= 0:
-            continue
-        # 1) 先市价平掉一半（taker 5bp，只有半仓，代价约 0.02R）
-        try:
-            _close_part(api, iid, p, close_sz)
-        except OkxError as e:
-            _log(log, f"  {iid:20} 部分止盈下单失败 {e} → 下轮再试")
-            continue
-        # 2) 旧止盈/止损按全仓张数挂的，全部撤掉重挂
-        _cancel_side_orders(api, iid)
-        # 3) 剩余仓：止损移到开仓价（保本），止盈仍按开仓时记录的 tp_pct（3R）
-        sl_px = T.rnd_px(entry, m.get("tickSz") or "0.0001")
+        lev = float(info.get("lev") or p.get("lever") or 0) \
+            or float(mc.get("lev_min") or 10)
+        roi = (mark - entry) * sign / entry * lev
         tp_pct = float(info.get("tp_pct") or 0)
-        tp_px = T.rnd_px(entry * (1 + sign * tp_pct), m.get("tickSz") or "0.0001") \
-            if tp_pct > 0 else 0.0
+        start = float((_tier_of_lev(mc, lev) or {}).get("trail_start_roi") or 0)
+        if start <= 0:
+            continue
+        cap = 0.85 * tp_pct * lev if tp_pct > 0 else start
+        if roi < start:
+            continue
+        tgt = start + math.floor((roi - start) / step + 1e-9) * step
+        tgt = min(tgt, cap)
+        sl_px = T.rnd_px(entry * (1 + sign * tgt / lev), tick)
+        old = float(info.get("be_px") or 0)
+        if old and sign * (sl_px - old) <= 0:
+            continue                      # 只抬不降
+        sz = T.rnd_down(abs(float(p.get("pos") or 0)), lotsz)
+        if sz <= 0:
+            continue
+        _cancel_sl_only(api, iid)
         try:
             T.place_leg(api, iid, "sell" if long_ else "buy",
                         ("long" if long_ else "short") if T.HEDGE["on"] else None,
-                        rest, sl_px, "sl")
+                        sz, sl_px, "sl")
         except OkxError as e:
-            # 保本止损没挂上：交给下一轮的 _repair / 裸仓巡检补，别留裸仓
-            _log(log, f"  {iid:20} 剩余仓保本止损重挂失败 {e}（巡检会补）")
-        if tp_px > 0:
-            try:
-                _tp_limit(api, iid, long_, rest, tp_px)
-            except OkxError as e:
-                _log(log, f"  {iid:20} 剩余仓止盈挂单失败 {e}")
+            _log(log, f"  {iid:20} 移动止损挂单失败 {e}（巡检会补）")
+            continue
         st = T.load_state()
-        pp = (st.get("pos") or {}).setdefault(iid, {})
-        pp.update({"partial": True, "partial_sz": close_sz, "be_px": sl_px,
-                   "partial_t": int(now)})
+        (st.get("pos") or {}).setdefault(iid, {}).update(
+            {"trail": True, "be_px": sl_px, "trail_roi": round(tgt, 4),
+             "trail_t": int(now)})
         T.save_state(st)
         done += 1
-        _log(log, f"  {iid:20} 浮盈 {gain_r:.2f}R → 平掉 {close_sz:g} 张"
-                  f"（{float(mc.get('partial_frac') or 0.5):.0%}），"
-                  f"剩余 {rest:g} 张止损移到开仓价 {T.fs(sl_px)}")
+        _log(log, f"  {iid:20} 盈利 {roi:.0%}（{lev:g}x）→ 止损上移到 "
+                  f"{tgt:.0%} 保证金（价格 {T.fs(sl_px)}）")
     return done
 
 
@@ -548,16 +536,16 @@ def trade(api, cfg, send, log=None, now=None):
             pos.pop(iid, None)
             closed += 1
 
-    # ---- 1.5) 方案 A：浮盈到 1R → 平掉一半 + 剩余止损移到开仓价 ----
-    # 放在保护巡检之前：重挂完的「剩余仓」能被 _repair 当场验证；重挂失败也会被巡检补上。
+    # ---- 1.5) 移动止盈/止损：保证金 ROI 到档位就上移止损（只抬不降） ----
+    # 放在保护巡检之前：重挂完的止损能被 _repair 当场验证；重挂失败也会被巡检补上。
     try:
-        locked = _lock_in(api, pos, meta, send, log, mc, now)
+        locked = _trail_stop(api, pos, meta, send, log, mc, now)
     except Exception as e:
         locked = 0
         _log(log, f"  部分止盈异常 {type(e).__name__}: {e}")
     if locked:
-        # _lock_in 自己读过并写过 state；这里必须重读，否则后面保存的旧 st
-        # 会把刚写进去的 partial 标记覆盖掉（第二轮会再减半一次）。
+        # _trail_stop 自己读过并写过 state；这里必须重读，否则后面保存的旧 st
+        # 会把刚写进去的 be_px/trail 标记覆盖掉（下一轮会用旧止损位判断「只抬不降」）。
         st = T.load_state()
         P.attach_state(st)
         held = st.get("pos") or {}

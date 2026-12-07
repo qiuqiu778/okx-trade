@@ -466,21 +466,29 @@ def test_sl_tier():
     print("\n[6b] 止损放宽 + 按杠杆分档的止盈止损")
     import m15_sig as S
 
+    # 2026-12-08：支持 10~100x 币种；止损有 0.6% 地板；分档带移动止盈起点
     sl, tp, lev, t = S.sl_tp_of(0.02)
-    ok("高波动 → 止损封顶 2%", abs(sl - 0.02) < 1e-9, sl)
-    ok("高波动 → 30x 档", lev == 30 and t.get("lo") == 30, (lev, t))
-    ok("30x 档止盈 = 3R", abs(tp - 0.06) < 1e-9, tp)
+    ok("高波动 → 10x 档、止损放到 3%", lev == 10 and abs(sl - 0.03) < 1e-9,
+       (sl, lev))
+    ok("10x 档止盈 = 2.5R", abs(tp - 2.5 * sl) < 1e-9, (tp, sl))
 
     sl0, _, lev0, _ = S.sl_tp_of(0.004)
     ok("ATR 0.4% 时止损 = 3.5×ATR = 1.4%", abs(sl0 - 0.014) < 1e-6, sl0)
 
     sl2, tp2, lev2, t2 = S.sl_tp_of(0.0014)
-    ok("低波动 → 杠杆上到 56-70 档", 56 <= lev2 <= 70 and t2.get("lo") == 56,
+    ok("低波动 → 止损落到 0.6% 地板、杠杆 41-55 档",
+       abs(sl2 - 0.006) < 1e-9 and 41 <= lev2 <= 55 and t2.get("lo") == 41,
        (sl2, lev2, t2))
-    ok("高杠杆档止盈 = 2.5R", abs(tp2 - 2.5 * sl2) < 1e-9, (sl2, tp2))
+    ok("低波动档止盈 = 3R（价格距离才不至于太近）",
+       abs(tp2 - 3.0 * sl2) < 1e-9, (sl2, tp2))
     ok("止损×杠杆不越过 45% 保证金红线", sl2 * lev2 <= 0.45, sl2 * lev2)
-    ok("杠杆始终夹在 30-75", all(30 <= S.sl_tp_of(a)[2] <= 75
-                              for a in (0.001, 0.003, 0.006, 0.012, 0.03)), "ok")
+    ok("每档都有移动止盈起点、且随杠杆递增",
+       all((tt.get("trail_start_roi") or 0) > 0 for tt in S.P["lev_tiers"])
+       and all(S.P["lev_tiers"][i]["trail_start_roi"]
+               <= S.P["lev_tiers"][i + 1]["trail_start_roi"]
+               for i in range(len(S.P["lev_tiers"]) - 1)), "ok")
+    ok("杠杆始终夹在 10-100", all(10 <= S.sl_tp_of(a)[2] <= 100
+                               for a in (0.001, 0.003, 0.006, 0.012, 0.03)), "ok")
 
 
 # ---------------- 6c) 同向敞口 / 单轮批次上限 ----------------

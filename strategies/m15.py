@@ -44,8 +44,10 @@ class M15Strategy(Strategy):
                 "rank": "adx_desc,atr_asc",
                 "max_side_gross_mult": mc.get("max_side_gross_mult"),
                 "max_same_side": mc.get("max_same_side"),
-                "partial_r": mc.get("partial_r"),
-                "partial_frac": mc.get("partial_frac"),
+                "lev_min": mc.get("lev_min"), "lev_max": mc.get("lev_max"),
+                "trail_start_roi": [t.get("trail_start_roi") for t in
+                                    (mc.get("lev_tiers") or [])],
+                "trail_step_roi": mc.get("trail_step_roi"),
                 "side_loss_stop": mc.get("side_loss_stop"),
                 "side_cool_hours": mc.get("side_cool_hours"),
                 "max_open_per_cycle": mc.get("max_open_per_cycle")}
