@@ -1474,6 +1474,8 @@ def main():
     ap.add_argument("--close-shorts", action="store_true", help="平掉所有空单后退出")
     ap.add_argument("--flow", action="store_true", help="探测订单流数据源（OI/多空比/主动买卖）")
     ap.add_argument("--plugins", action="store_true", help="列出已启用的插件和各自参数")
+    ap.add_argument("--ai-check", action="store_true",
+                    help="跑一次 AI 价格行为分析并打印结果（只读，不下单；需要 DEEPSEEK_API_KEY）")
     args = ap.parse_args()
 
     if args.mode:
@@ -1488,6 +1490,20 @@ def main():
 
     api = Okx(demo=args.demo)
     b = P.load(CFG, api, log)
+
+    if args.ai_check:
+        p = P.get("aipa")
+        if p is None:
+            log("aipa 插件没启用（看 CFG.plugins.enabled）")
+            return 1
+        pos = current_positions(api)
+        if not pos:
+            log("当前没有持仓，AI 没什么可分析的")
+            return 0
+        log(f"AI 分析 {len(pos)} 个持仓（只读，不下单）…")
+        res = p._run(api, pos, load_state(), p.cfg)
+        log("AI 结果：" + json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
 
     if args.plugins:
         import json as _json

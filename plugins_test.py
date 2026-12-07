@@ -977,6 +977,22 @@ def test_aipa():
     ok("坏 JSON 不抛异常", A.parse_reply("对不起我不会", pos) == (None, "没有 JSON"))
     ok("空回复不抛异常", A.parse_reply("", pos)[0] is None)
 
+    # 空 K 线：DataFrame 的真假值不能直接当布尔（2026-12-07 实测在这里崩过）
+    old_k = os.environ.get("DEEPSEEK_API_KEY")
+    os.environ["DEEPSEEK_API_KEY"] = "unit-test-not-used"
+    try:
+        class EmptyApi:
+            def candles(self, *a, **k):
+                return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+        r2 = A.Aipa({})._run(EmptyApi(), pos, {}, {})
+        ok("空 K 线不崩、写明取不到",
+           r2.get("ok") is False and "K 线" in str(r2.get("why")), r2)
+    finally:
+        if old_k is None:
+            os.environ.pop("DEEPSEEK_API_KEY", None)
+        else:
+            os.environ["DEEPSEEK_API_KEY"] = old_k
+
     # 影子记账：4 小时后涨了 → up 判对
     idx2 = pd.date_range("2026-12-07T00:00:00Z", periods=24, freq="1h")
     df2 = pd.DataFrame({"close": [100.0 + i for i in range(24)]}, index=idx2)

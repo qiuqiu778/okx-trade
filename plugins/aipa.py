@@ -194,7 +194,15 @@ class Aipa(Plugin):
                 except Exception:
                     fails += 1
             data[iid] = d
-        if not data or all(not any(v.values()) for v in data.values()):
+        got = 0
+        for d in data.values():
+            for df in d.values():
+                try:
+                    if df is not None and len(df):
+                        got += 1
+                except Exception:
+                    pass
+        if not got:
             return {"ok": False, "why": "K 线取不到", "t": int(time.time())}
 
         prompt = build_prompt(pos, data, c)
