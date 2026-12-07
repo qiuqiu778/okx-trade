@@ -70,7 +70,8 @@ def rescan_needed(primary):
     return any(k in blocked for k in RESCAN_GATES)
 
 
-def entry_due(now, scanned_bar, retried_bar, rescanned_bar, primary, stale=0):
+def entry_due(now, scanned_bar, retried_bar, rescanned_bar, primary, stale=0,
+              max_gap_sec=480.0):
     """该不该扫开仓信号：返回 ("scan"|"retry"|"rescan", bar) 或 None。
 
     scan  ：每根 15m bar 收线后 ENTRY_DELAY 秒，只主扫一次（不管有没有信号）。
@@ -82,6 +83,10 @@ def entry_due(now, scanned_bar, retried_bar, rescanned_bar, primary, stale=0):
     if age < ENTRY_DELAY:
         return None
     if scanned_bar != last_closed:
+        # 刚启动时如果上一根 bar 已经过期（迟于 max_gap），别去追它——直接等下一根
+        # 收线。否则每次接力启动都会在面板里冒一条「N 个信号过期」。
+        if scanned_bar == 0 and age > max_gap_sec:
+            return None
         return ("scan", last_closed)
     if retried_bar != last_closed and stale > 0 and age >= ENTRY_RETRY:
         return ("retry", last_closed)
@@ -576,7 +581,9 @@ def main():
             #    其余时间只做仓位管理，保证出场/分批止盈/移动止损还是 5 分钟级——
             #    不能因为「开仓改成 15 分钟一次」把止损响应也拖慢。
             act = entry_due(time.time(), scanned_bar, retried_bar, rescanned_bar,
-                            entry_primary, stale)
+                            entry_primary, stale,
+                            max_gap_sec=float((cfg.get("m15") or {})
+                                              .get("max_gap_min") or 8) * 60)
             if act:
                 kind, bar = act
                 t0 = time.time()

@@ -1491,6 +1491,9 @@ def test_entry_schedule():
     ok("收线后 30 秒内不扫", W.entry_due(1796664610, 0, 0, 0, {}) is None)
     ok("收线 30 秒后主扫一次", W.entry_due(t, 0, 0, 0, {}) == ("scan", bar),
        W.entry_due(t, 0, 0, 0, {}))
+    # 接力启动时如果上一根 bar 早就过期（>8 分钟），不追，直接等下一根
+    ok("启动时上一根 bar 已过期 → 不追（面板不冒「过期」）",
+       W.entry_due(t + 480, 0, 0, 0, {}) is None)
     ok("同一根 bar 不会被 5 分钟节奏再扫一次（不再产生过期回声）",
        W.entry_due(t, bar, 0, 0, {"cands": 0}) is None,
        W.entry_due(t, bar, 0, 0, {"cands": 0}))
