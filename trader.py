@@ -223,6 +223,38 @@ def rnd_px(x, tick):
     return float(round(x / tick) * tick)
 
 
+def compact_candles(df, n=48):
+    """把 K 线 DataFrame 压成手机插件能直接画图的紧凑格式。
+
+    为什么要压：status.json 每 5 分钟推一次，把完整 DataFrame 塞进去会让仓库
+    膨胀好几倍。这里只留 OHLC，时间戳只留第一根 + 周期秒数，手机端自己推算。
+    返回 {"t0": 首根 bar 的 unix 秒, "dt": 周期秒数, "bars": [[o,h,l,c], ...]}。
+    """
+    if df is None or len(df) == 0:
+        return None
+    d = df.tail(int(n))
+    bars = []
+    for _, row in d.iterrows():
+        try:
+            bars.append([round(float(row["open"]), 6), round(float(row["high"]), 6),
+                         round(float(row["low"]), 6), round(float(row["close"]), 6)])
+        except Exception:
+            continue
+    if not bars:
+        return None
+    try:
+        t0 = int(d.index[0].timestamp())
+    except Exception:
+        t0 = 0
+    dt = 900
+    if len(d.index) >= 2:
+        try:
+            dt = int((d.index[1] - d.index[0]).total_seconds())
+        except Exception:
+            dt = 900
+    return {"t0": t0, "dt": dt, "bars": bars}
+
+
 def load_state():
     try:
         return json.load(open(STATE_FILE))

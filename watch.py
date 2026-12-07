@@ -141,6 +141,23 @@ def status_extra(api, stx, eq, pos):
     except Exception as e:
         T.log(f"  净值曲线保存失败: {type(e).__name__}")
 
+    # 持仓 K 线：给手机插件的「AI 看盘」用（只读、只推持仓、15m 最近 48 根）。
+    # 手机连不上 OKX，K 线只能从这边带出去；压成紧凑格式控制 status.json 体积。
+    try:
+        cd, ts = {}, time.time()
+        for iid in list(pos)[:10]:
+            try:
+                rows = T.compact_candles(api.candles(iid, "15m", 60), 48)
+                if rows:
+                    cd[iid] = rows
+            except Exception:
+                continue
+        if cd:
+            out["candles"] = {"bar": "15m", "n": 48,
+                              "ms": round((time.time() - ts) * 1000), "data": cd}
+    except Exception as e:
+        T.log(f"  K 线块组装失败: {type(e).__name__}")
+
     return out
 
 

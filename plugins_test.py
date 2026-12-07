@@ -934,6 +934,22 @@ def test_breakeven_amend():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+# ---------------- 11c) 紧凑 K 线（status.json → 手机插件） ----------------
+def test_compact_candles():
+    print("\n[11c] status 里的紧凑 K 线（给手机插件画图/分析用）")
+    import pandas as pd
+    idx = pd.date_range("2026-12-07T00:00:00Z", periods=60, freq="15min")
+    base = np.arange(60, dtype=float)
+    df = pd.DataFrame({"open": base, "high": base + 1, "low": base - 1,
+                       "close": base + 0.5, "volume": 1.0}, index=idx)
+    out = T.compact_candles(df, 48)
+    ok("只留最近 48 根", out and len(out["bars"]) == 48, len(out["bars"]) if out else None)
+    ok("周期 = 900 秒", out and out["dt"] == 900, out.get("dt") if out else None)
+    ok("t0 = 首根时间", out and out["t0"] == int(idx[-48].timestamp()), out.get("t0") if out else None)
+    ok("每根 4 个价（OHLC）", out and all(len(b) == 4 for b in out["bars"]), out["bars"][0] if out else None)
+    ok("空表返回 None", T.compact_candles(df.head(0)) is None)
+
+
 # ---------------- 12) 名额不足时的择优 ----------------
 def test_rank():
     print("\n[12] 名额不足时的择优顺序")
@@ -1229,6 +1245,7 @@ def main():
     test_risk_caps()
     test_protect_m15()
     test_breakeven_amend()
+    test_compact_candles()
     test_chase()
     test_rank()
     test_stock_guard()
