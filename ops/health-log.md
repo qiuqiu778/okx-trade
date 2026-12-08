@@ -111,5 +111,5 @@
 - 不足 1（已修）：`sCode=51004` 超限单直接放弃——5.5h 里 27 次（CATI 9/HOME 7/THETA 5/NEO 4/CAT 1），如 NEO 计划 1303 张 > 1000 张上限；现按报错上限缩量重试
 - 不足 2（已修）：maker 追单成交率 ~17%（5.5h：10 成交 vs 50 放弃，137 次「6 秒未成交」）→ 新增进攻型 maker（模拟盘第 2 次起挂价差内侧一档，仍 post_only）；放弃原因埋点 maker_skip_log
 - 不足 3（已修+定位）：YB-USDT-SWAP 空 -58.35U = **-4.05R**（计划止损 14.425U，持 29 分钟，滑点/跳空打穿 4 倍）→ analysis.outliers + 体检 WARN 固定暴露
-- 验证：plugins_test **273→284** 全绿、m15_smoke 全绿、plugins_test_ind 41 全绿；已推 main，等 watch 下一段接力（约 14:00 CST）生效
+- 验证：plugins_test **273→284** 全绿、m15_smoke 全绿、plugins_test_ind 41 全绿；已推 main，等 watch 下一段接力（约 14:30–15:00 CST）生效
 - 待确认（B 档）：① 进攻型 maker 若成交率还不够，要不要 N 次后转 taker（成本 +2bp）② 满仓 10/10 时要不要「弱仓让位」给新信号 ③ 薄盘币（YB 这类）要不要加流动性过滤或滑点兜底
