@@ -96,6 +96,10 @@ P = dict(
     # 进攻型 maker：追不到时从第 maker_aggr_after 次起挂到价差内侧一档
     # （买=卖一−1tick，卖=买一+1tick），仍是 post_only。真钱默认关、模拟盘默认开。
     maker_aggr=False, maker_aggr_demo=True, maker_aggr_after=2,
+    # 满仓「弱仓让位」：真钱默认关、模拟盘默认开（用户 2026-12-08 选 B 档）
+    swap_enabled=False, swap_enabled_demo=True, swap_max_per_round=1,
+    swap_min_hold_min=15.0, swap_weak_upl_roi=0.10,
+    swap_min_score_gap=0.0, swap_cooldown_min=30.0,
     # 单轮开仓「尝试下单」的时间预算（秒）。6×6 秒一笔要 ~40 秒，
     # 不设预算 10 个候选能把主循环堵 6 分钟；预算用完就把剩余候选放下。
     order_budget_sec=180,

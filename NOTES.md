@@ -1356,3 +1356,34 @@ watch 写进 status，体检直接显示最新一条。之前只有一个 `maker
 **测试**：plugins_test **287 项**（新增 14 项：51004 缩量重试 + 仍 post_only、
 第 2 次起内侧价 + 不跨卖一、放弃埋点字段、analysis 超限单抽取/正常单不进列表）；
 `m15_smoke` 全绿、`plugins_test_ind` 41 全绿。等 watch 下一段接力（约 14:30–15:00 CST）生效。
+
+## 2026-12-08 12:35 满仓「弱仓让位」（用户选 B 档②，明确要求兼顾止盈止损与 AI 看盘）
+
+**背景**：12:19 体检发现 10/10 满仓时 `entry.cands=7、opened=0`——满仓就干等，
+平均持仓 322 分钟，新信号全被「名额已满」挡掉。用户选择「弱仓让位」，但要求
+**换仓必须考虑止盈止损和 AI 看盘信号**。
+
+**规则（`m15_live._pick_swap`）**：名额满时，拿最靠前的候选和最弱的持仓比，
+同时满足才换：
+1. 旧仓**明显不赚**：浮盈/保证金 ≤ `swap_weak_upl_roi`（默认 10%）——赚着的不动；
+2. 旧仓持够 `swap_min_hold_min`（默认 15 分钟）——刚开的不来回打脸；
+3. **AI 看盘**：AI 同向且确信（多单 up≥0.6 / 空单 up≤0.4）→ 保护，不换；
+   AI 与持仓反向、或多单见顶 → 优先换；
+4. 候选得分 ≥ 旧仓开仓时的得分 + `swap_min_score_gap`（默认 0，要求不更弱）；
+5. 被换掉的币 `swap_cooldown_min`（30 分钟）内不接回来、也不再被换（防来回）。
+
+**止盈止损约束**（执行层）：
+- 换仓前先查旧仓 `_exits_state`：**止盈和止损都得在**才允许平，缺一条就本轮不换
+  （等保护巡检补齐下一轮再说），绝不因为要换仓把保护撤了；
+- 平仓走原来的 `_close`（同时写 `mark_closed` 冷却）；先落盘再平，平完重读 state，
+  避免把 `mark_closed` 覆盖掉；
+- 新仓开完仍走 `_protect_m15`（缺什么补什么，补不上立刻平），TP+SL 不齐不开下一笔。
+
+**配置**：`swap_enabled`（真钱默认 **False**，先看模拟盘样本）、`swap_enabled_demo`
+（模拟盘默认 True）、`swap_max_per_round`（1）、`swap_min_hold_min`、`swap_weak_upl_roi`、
+`swap_min_score_gap`、`swap_cooldown_min`。`status.entry.swaps` 记录本轮换仓
+（out/in/why/t），`state.swap_log` 留最近 10 条，watch 写进 status。
+
+**测试**：plugins_test **297 项**（新增 10 项：挑最弱仓 / 赚着的不动 / AI 保护 /
+AI 反向优先 / 刚开的不换 / 候选不够强不换 / 冷却不接回 / 真钱默认关 / 模拟盘默认开）；
+m15_smoke 新增场景 16（换仓后旧仓平、新仓 TP+SL 都挂上、保护不齐就不换、AI 保护不换）。

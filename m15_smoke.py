@@ -402,6 +402,91 @@ def main():
     check("冷却中也只拦多头，空头照常",
           m15_live._side_cool(T.load_state(), -1, NOW, _mc) is None)
 
+    print("\n16) 满仓「弱仓让位」：旧仓 TP+SL 齐全才换，AI 保护的不换")
+    cfg_swap = {**cfg, "max_pos": 1}
+
+    class CheapOkx(FakeOkx):
+        """让 SOL 也报 0.115（FakeOkx 里非 ARB 都按 46000 报价，最小下单额过不了风控）。"""
+
+        def candles(self, inst_id="", bar="15m", limit=300):
+            n = {"15m": 300, "1H": 200, "4H": 120}.get(bar, 300)
+            step = {"15m": 900, "1H": 3600, "4H": 14400}.get(bar, 900)
+            end = (self.now // step) * step
+            idx = pd.date_range(end=pd.Timestamp(end, unit="s", tz="UTC"),
+                                periods=n, freq=f"{step}s")
+            px = pd.Series([PRICE * (1 + 0.0002 * i) for i in range(n)], index=idx)
+            return pd.DataFrame({"open": px, "high": px * 1.001, "low": px * 0.999,
+                                 "close": px, "volume": 1000.0})
+    prep_state(pool=["ARB-USDT-SWAP", "SOL-USDT-SWAP"],
+               pos={"ARB-USDT-SWAP": {"t": NOW - 3600, "strategy": "m15",
+                                      "sl_pct": 0.008, "tp_pct": 0.024,
+                                      "side": "long", "score": 5.0, "hits": 5}})
+    S.evaluate = lambda f, c: canned_signal(1, score=6.0)
+    api16 = CheapOkx()
+    api16.demo = True                        # 模拟盘：swap_enabled_demo 默认开
+    api16.pos["ARB-USDT-SWAP"] = {"instId": "ARB-USDT-SWAP", "pos": "5",
+                                  "posSide": "net", "side": "long",
+                                  "avgPx": f"{PRICE}", "markPx": f"{PRICE}",
+                                  "lever": "40", "margin": "0.2", "upl": "0"}
+    api16.algos = [{"instId": "ARB-USDT-SWAP", "algoId": "a1", "sz": "5",
+                    "slTriggerPx": f"{PRICE * 0.992}"}]
+    api16.pending = [{"instId": "ARB-USDT-SWAP", "ordId": "o1", "reduceOnly": "true",
+                      "px": f"{PRICE * 1.024}", "sz": "5"}]
+    res16 = m15_live.trade(api16, cfg_swap, send=True, now=NOW)
+    check("换仓 1 次", res16.get("swaps") == 1, res16.get("swaps"))
+    check("旧仓被平掉", "ARB-USDT-SWAP" not in api16.pos, list(api16.pos))
+    check("新仓已开", "SOL-USDT-SWAP" in api16.pos, list(api16.pos))
+    check("新仓止损挂上", any(a.get("instId") == "SOL-USDT-SWAP" and a.get("slTriggerPx")
+                              for a in api16.algos), api16.algos)
+    check("新仓止盈挂单挂上", any(o.get("instId") == "SOL-USDT-SWAP"
+                                  and o.get("reduceOnly") == "true"
+                                  for o in api16.pending), api16.pending)
+    check("status.entry 记了换仓", bool((res16.get("entry") or {}).get("swaps")),
+          (res16.get("entry") or {}).get("swaps"))
+    check("state 记了 swap_log", bool((T.load_state().get("swap_log") or [])),
+          T.load_state().get("swap_log"))
+
+    # 旧仓保护不齐 → 不许换（考虑止盈止损）
+    prep_state(pool=["ARB-USDT-SWAP", "SOL-USDT-SWAP"],
+               pos={"ARB-USDT-SWAP": {"t": NOW - 3600, "strategy": "m15",
+                                      "sl_pct": 0.008, "tp_pct": 0.024,
+                                      "side": "long", "score": 5.0, "hits": 5}})
+    api16b = CheapOkx()
+    api16b.demo = True
+    api16b.fail_algo = True      # 巡检补不上止损 → 换仓闸门必须拦住
+    api16b.pos["ARB-USDT-SWAP"] = {"instId": "ARB-USDT-SWAP", "pos": "5",
+                                   "posSide": "net", "side": "long",
+                                   "avgPx": f"{PRICE}", "markPx": f"{PRICE}",
+                                   "lever": "40", "margin": "0.2", "upl": "0"}
+    res16b = m15_live.trade(api16b, cfg_swap, send=True, now=NOW)
+    check("保护不齐就不换（没平旧仓）", "ARB-USDT-SWAP" in api16b.pos, list(api16b.pos))
+    check("也没开新仓", "SOL-USDT-SWAP" not in api16b.pos, list(api16b.pos))
+    check("被挡原因是换仓保护不齐",
+          (res16b.get("entry") or {}).get("blocked", {}).get("换仓保护不齐"),
+          (res16b.get("entry") or {}).get("blocked"))
+
+    # AI 看盘同向确信 → 不许换
+    prep_state(pool=["ARB-USDT-SWAP", "SOL-USDT-SWAP"],
+               ai_last={"ok": True, "t": NOW - 60,
+                        "items": {"ARB-USDT-SWAP": {"dir": "up", "p_up": 0.72,
+                                                    "topping": False}}},
+               pos={"ARB-USDT-SWAP": {"t": NOW - 3600, "strategy": "m15",
+                                      "sl_pct": 0.008, "tp_pct": 0.024,
+                                      "side": "long", "score": 5.0, "hits": 5}})
+    api16c = CheapOkx()
+    api16c.demo = True
+    api16c.pos["ARB-USDT-SWAP"] = {"instId": "ARB-USDT-SWAP", "pos": "5",
+                                   "posSide": "net", "side": "long",
+                                   "avgPx": f"{PRICE}", "markPx": f"{PRICE}",
+                                   "lever": "40", "margin": "0.2", "upl": "0"}
+    api16c.algos = [{"instId": "ARB-USDT-SWAP", "algoId": "a1", "sz": "5",
+                     "slTriggerPx": f"{PRICE * 0.992}"}]
+    api16c.pending = [{"instId": "ARB-USDT-SWAP", "ordId": "o1", "reduceOnly": "true",
+                       "px": f"{PRICE * 1.024}", "sz": "5"}]
+    res16c = m15_live.trade(api16c, cfg_swap, send=True, now=NOW)
+    check("AI 同向确信的不换", "ARB-USDT-SWAP" in api16c.pos, list(api16c.pos))
+    check("没开新仓", "SOL-USDT-SWAP" not in api16c.pos, list(api16c.pos))
+
     S.evaluate = orig_eval
     print("=" * 70)
     print("全部通过" if ok else "有失败项，先修再上实盘")

@@ -952,6 +952,52 @@ def test_chase():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_swap():
+    """满仓「弱仓让位」的判定规则（用户 2026-12-08 B 档，要兼顾 TP/SL 与 AI 看盘）。"""
+    print("\n[6g] 满仓弱仓让位（B 档）")
+    import m15_live as ML
+    now = int(time.time())
+    pos = {
+        "AAA-USDT-SWAP": {"side": "long", "pos": 10, "upl": -8.0, "margin": 100.0},
+        "BBB-USDT-SWAP": {"side": "long", "pos": 10, "upl": 30.0, "margin": 100.0},
+        "CCC-USDT-SWAP": {"side": "short", "pos": -10, "upl": -2.0, "margin": 100.0},
+    }
+    pstate = {k: {"t": now - 3600, "score": 5.0, "hits": 5} for k in pos}
+    ai = {"CCC-USDT-SWAP": {"dir": "down", "p_up": 0.2, "topping": False}}
+    mc = {"swap_min_hold_min": 15, "swap_weak_upl_roi": 0.10,
+          "swap_min_score_gap": 0.0, "swap_cooldown_min": 30}
+    cand = {"inst": "DDD-USDT-SWAP", "ev": {"score": 6.0}}
+    sw = ML._pick_swap(pos, pstate, ai, cand, mc, now)
+    ok("挑最弱的浮亏仓（AAA）", sw and sw["out"]["inst"] == "AAA-USDT-SWAP", sw)
+    ok("浮盈 30% 的仓不动", sw and sw["out"]["inst"] != "BBB-USDT-SWAP")
+    ok("AI 同向确信的仓不换",
+       ML._pick_swap({"CCC-USDT-SWAP": pos["CCC-USDT-SWAP"]},
+                     pstate, ai, cand, mc, now) is None)
+    p0 = {"AAA-USDT-SWAP": {**pos["AAA-USDT-SWAP"], "upl": 0.0}}
+    ok("AI 与持仓反向 → 更该换",
+       bool(ML._pick_swap(p0, pstate, {"AAA-USDT-SWAP": {"dir": "down", "p_up": 0.3}},
+                          cand, mc, now)))
+    ok("刚开 5 分钟的不换",
+       ML._pick_swap({"AAA-USDT-SWAP": pos["AAA-USDT-SWAP"]},
+                     {"AAA-USDT-SWAP": {"t": now - 300, "score": 5.0}},
+                     {}, cand, mc, now) is None)
+    ok("候选强不过旧仓就不换",
+       ML._pick_swap({"AAA-USDT-SWAP": pos["AAA-USDT-SWAP"]}, pstate, {}, cand,
+                     {**mc, "swap_min_score_gap": 2.0}, now) is None)
+    ok("刚被换掉的币冷却期内不接回",
+       ML._pick_swap(pos, pstate, ai, {"inst": "AAA-USDT-SWAP", "ev": {"score": 9.0}},
+                     mc, now, out_cool={"AAA-USDT-SWAP": now - 60}) is None)
+    ok("真钱默认不换仓",
+       ML._swap_params(FakeApi(), {"swap_enabled": False, "swap_enabled_demo": True})
+       == (False, 1))
+    dapi = FakeApi()
+    dapi.demo = True
+    ok("模拟盘默认换仓",
+       ML._swap_params(dapi, {"swap_enabled": False, "swap_enabled_demo": True})
+       == (True, 1))
+    ok("配置缺省时真钱不换", ML._swap_params(FakeApi(), {}) == (False, 1))
+
+
 def test_protect_m15():
     """回归：开仓后必须确认止盈+止损真的挂上，缺就补，补不上就平仓。
 
@@ -1782,6 +1828,7 @@ def main():
     test_compact_candles()
     test_aipa()
     test_chase()
+    test_swap()
     test_rank()
     test_stock_guard()
     test_trail()

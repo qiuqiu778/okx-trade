@@ -459,6 +459,121 @@ def _maker_aggr(api, mc):
     return bool(on), after
 
 
+def _swap_params(api, mc):
+    """满仓时要不要「弱仓让位」：真钱默认关，模拟盘默认开（用户 2026-12-08 选 B 档）。
+
+    返回 (开关, 单轮最多换几次)。
+    """
+    demo = bool(getattr(api, "demo", False))
+    on = mc.get("swap_enabled_demo") if demo else mc.get("swap_enabled")
+    try:
+        mx = max(0, int(mc.get("swap_max_per_round") or 1))
+    except (TypeError, ValueError):
+        mx = 1
+    return bool(on), mx
+
+
+def _ai_items(st):
+    """AI 看盘结果（只读）：{inst: {dir,p_up,topping,...}}；没跑过就是空 dict。"""
+    ai = (st or {}).get("ai_last") or {}
+    if not ai.get("ok"):
+        return {}
+    return ai.get("items") or {}
+
+
+def _weak_idx(pos, pstate, ai, now):
+    """给每个持仓算「弱」分（越大越该被换掉）。只用量能解释清楚的量：
+
+    - 浮盈/保证金越低越弱（赚着的不动）；
+    - 持越久越弱（占着名额不走的仓位）；
+    - AI 看盘：与持仓反向 / 多单见顶 → 加分；AI 同向且概率高 → 减分（保护，不许换）。
+    """
+    out = []
+    for iid, p in (pos or {}).items():
+        e = (pstate or {}).get(iid) or {}
+        sd = str(p.get("side") or "")
+        if sd in ("long", "short"):
+            side = 1 if sd == "long" else -1
+        else:                                  # OKX 原始仓位只有 pos 正负，没有 side
+            try:
+                side = 1 if float(p.get("pos") or 0) > 0 else -1
+            except (TypeError, ValueError):
+                side = 1
+        try:
+            upl = float(p.get("upl") or 0)
+            margin = float(p.get("margin") or 0)
+        except (TypeError, ValueError):
+            upl, margin = 0.0, 0.0
+        roi = upl / margin if margin > 0 else 0.0
+        held = max(0.0, (now - float(e.get("t") or now)) / 60.0)
+        it = (ai or {}).get(iid) or {}
+        ai_bad = 0.0
+        d, pu = it.get("dir"), it.get("p_up")
+        if d:
+            if d == "neutral":
+                ai_bad += 0.3
+            elif (side > 0 and d == "down") or (side < 0 and d == "up"):
+                ai_bad += 2.0                       # AI 和持仓方向相反
+            if it.get("topping") and side > 0:
+                ai_bad += 1.0                       # 多单见顶
+            pv = 0.5 if pu is None else float(pu)
+            if (side > 0 and d == "up" and pv >= 0.6) or \
+               (side < 0 and d == "down" and pv <= 0.4):
+                ai_bad -= 3.0                       # AI 同向且够确信 → 保护
+        weak = (-roi) * 2.0 + ai_bad + min(held, 600.0) / 300.0
+        out.append({"inst": iid, "weak": round(weak, 3),
+                    "upl_roi": round(roi, 3), "held_min": round(held, 0),
+                    "ai": d or None, "topping": bool(it.get("topping")),
+                    "score": float(e.get("score") or 0),
+                    "hits": int(e.get("hits") or 0)})
+    return sorted(out, key=lambda x: -x["weak"])
+
+
+def _pick_swap(pos, pstate, ai, cand, mc, now, out_cool=None):
+    """给「满仓 + 这个候选」挑一个可让位的弱仓；没有就返回 None。
+
+    约束（用户要求：换仓要考虑止盈止损和 AI 看盘）：
+      1. 旧仓必须**明显不赚**（浮盈/保证金 ≤ swap_weak_upl_roi，默认 10%），赚着的不换；
+      2. 刚开的仓不换（swap_min_hold_min，默认 15 分钟）；
+      3. AI 同向且确信的仓不换（_weak_idx 里减了 3 分，这里再兜一层 weak<0 直接排除）；
+      4. 候选得分要比旧仓开仓时高（swap_min_score_gap）；
+      5. 被换掉的币 N 分钟内不再接回来 / 不再被换（防来回打脸）。
+    """
+    try:
+        min_hold = float(mc.get("swap_min_hold_min") or 15)
+        max_roi = float(mc.get("swap_weak_upl_roi") or 0.10)
+        gap = float(mc.get("swap_min_score_gap") or 0)
+        cool = float(mc.get("swap_cooldown_min") or 30) * 60
+    except (TypeError, ValueError):
+        min_hold, max_roi, gap, cool = 15.0, 0.10, 0.0, 1800.0
+    iid = cand.get("inst")
+    if iid in (pos or {}):
+        return None
+    if out_cool and now - float((out_cool or {}).get(iid) or 0) < cool:
+        return None                                  # 刚被换掉的币，冷却期内不接回来
+    ev = cand.get("ev") or {}
+    score = float(ev.get("score") or 0)
+    for w in _weak_idx(pos, pstate, ai, now):
+        if w["inst"] == iid:
+            continue
+        if w["weak"] < 0:          # AI 强烈同向 → 保护
+            continue
+        if w["upl_roi"] > max_roi:  # 浮盈够多，不动
+            continue
+        if w["held_min"] < min_hold:  # 刚开，不动
+            continue
+        if out_cool and now - float((out_cool or {}).get(w["inst"]) or 0) < cool:
+            continue
+        if score < w["score"] + gap:
+            continue
+        return {"out": w, "cand": cand, "gap": round(score - w["score"], 2),
+                "why": (f"候选得分 {score:g} ≥ {w['inst'].split('-')[0]} 开仓 {w['score']:g}；"
+                        f"旧仓浮盈 {w['upl_roi']:+.0%} 持 {w['held_min']:.0f} 分"
+                        f" AI={w['ai'] or '无'}"
+                        + ("（见顶）" if w["topping"] else ""))}
+    return None
+
+
 def _demo_relax(api, mc):
     """模拟盘（OKX_DEMO=1）时放开「同向仓数」和「同向连亏冷却」，先拿成交样本。
 
@@ -812,6 +927,7 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True):
         _log(log, "  模拟盘：同向仓数 / 同向连亏冷却已放开（先拿样本，真钱自动恢复）")
     chase, wait_sec = _maker_params(api, mc)
     aggr, aggr_after = _maker_aggr(api, mc)
+    swap_on, swap_max = _swap_params(api, mc)
     budget_sec = float(mc.get("order_budget_sec") or 180)
     if chase != 3 or wait_sec != 4 or aggr:
         _log(log, f"  模拟盘：maker 追单 {chase} 次 × {wait_sec:g} 秒"
@@ -824,13 +940,17 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True):
     slots = int(cfg.get("max_pos", 6)) - len(pos)
     open_block = ""
     if slots <= 0:
-        open_block = f"名额已满（{len(pos)}/{cfg.get('max_pos')}），本轮只扫不开"
+        if swap_on:
+            open_block = (f"名额已满（{len(pos)}/{cfg.get('max_pos')}），"
+                          f"有更强的候选就弱仓让位")
+        else:
+            open_block = f"名额已满（{len(pos)}/{cfg.get('max_pos')}），本轮只扫不开"
         _log(log, f"  {open_block}")
 
     today = time.strftime("%Y-%m-%d", time.gmtime(now))
     cap = strat.daily_cap() if strat is not None else None
     left_today = 10 ** 9
-    can_open = bool(strat) and slots > 0
+    can_open = bool(strat) and (slots > 0 or (swap_on and swap_max > 0))
     if strat is not None:
         day_key, n_key = f"{strat.name}_day", f"{strat.name}_n"
         if st.get(day_key) != today:
@@ -947,6 +1067,7 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True):
 
     blk = {"杠杆不足": len(low_lev)}
     opened_names = []
+    swaps = []          # 本轮「弱仓让位」记录（写 status.entry，方便手机看）
     n_expired = len(expired)
 
     def _blk(k, n=1):
@@ -983,7 +1104,8 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True):
                 "sides": sides, "opened": opened_now,
                 "slots": max(0, slots), "max_pos": int(cfg.get("max_pos") or 0),
                 "blocked": {k: v for k, v in blk.items() if v},
-                "opened_names": list(opened_names), "why": why}
+                "opened_names": list(opened_names),
+                "swaps": list(swaps), "why": why}
 
     if not can_open:
         st["entry"] = _entry()
@@ -991,7 +1113,7 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True):
         return {"opened": 0, "closed": closed, "slots": max(0, slots),
                 "need": int(need), "breadth": breadth,
                 "strategy": strat.name if strat else None, "shadow": shadow_res,
-                "entry": st["entry"]}
+                "swaps": len(swaps), "entry": st["entry"]}
 
     take = max(0, min(slots, left_today))
     if take and len(cands) > take:
@@ -1004,7 +1126,10 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True):
                       + "、".join(c['inst'].split('-')[0] for c in tail))
     order_deadline = time.time() + budget_sec   # 6×6 秒一笔很慢，防止堵住主循环
     for c in cands:
-        if slots <= 0 or left_today <= 0:
+        if left_today <= 0:
+            _blk("额度")
+            break
+        if slots <= 0 and not (swap_on and len(swaps) < swap_max):
             _blk("名额")
             break                          # 名额不够：不标记 seen，下一轮名额空出来还能上
         if time.time() > order_deadline:
@@ -1072,6 +1197,48 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True):
             _blk("计划失败")
             _log(log, f"  {iid:20} 跳过：{why}")
             continue
+
+        # 满仓时「弱仓让位」（用户 2026-12-08 选择）：拿最弱的持仓跟这个候选比，
+        # 明显更强才换。换仓必须：旧仓 TP+SL 齐全才动、AI 不保护它、新仓开完必须挂上保护。
+        if slots <= 0:
+            sw = _pick_swap(pos, st.get("pos") or {}, _ai_items(st), c, mc, now,
+                            out_cool=st.get("swap_out") or {})
+            if not sw:
+                _blk("名额")
+                break
+            v = sw["out"]["inst"]
+            vp = pos.get(v) or {}
+            vx = _exits_state(api, v)
+            if not (vx["sl"] and (vx["limit_tp"] or vx["algo_tp"])):
+                _blk("换仓保护不齐")
+                _log(log, f"  {v:20} 止盈止损不齐 → 先不换（等巡检补齐，下一轮再说）")
+                break
+            _log(log, f"  换仓：{v.split('-')[0]} → {c['inst'].split('-')[0]}"
+                      f"（{sw['why']}）")
+            T.save_state(st)      # 先落盘：_close 会读改写 state（mark_closed），不能丢
+            if not _close(api, v, vp, log, f"（弱仓让位 →{c['inst'].split('-')[0]}）"):
+                _blk("换仓失败")
+                break
+            st = T.load_state()   # _close 刚写过 state（closed 标记、pos 移除），重读再改
+            pos.pop(v, None)
+            _vsd = 1 if float(vp.get("pos") or 0) > 0 else -1
+            try:
+                _vntl = (abs(float(vp.get("pos") or 0))
+                         * float((meta.get(v) or {}).get("ctVal") or 0)
+                         * float(vp.get("mark") or 0))
+            except (TypeError, ValueError):
+                _vntl = 0.0
+            side_gross[_vsd] = max(0.0, side_gross.get(_vsd, 0.0) - _vntl)
+            side_cnt[_vsd] = max(0, side_cnt.get(_vsd, 0) - 1)
+            st.setdefault("pos", {}).pop(v, None)
+            so = dict(st.get("swap_out") or {})
+            so[v] = int(now)
+            st["swap_out"] = so
+            swaps.append({"out": v, "in": c["inst"], "why": sw["why"], "t": int(now)})
+            st["swap_log"] = (list(st.get("swap_log") or []) + swaps[-1:])[-10:]
+            T.save_state(st)
+            slots += 1
+            _blk("换仓")
 
         # 单轮开仓批次：一轮开太多就是同一根 bar 的批量下单，历史证明会立刻反向被扫
         if batch_cap and (opened + planned) >= batch_cap:
@@ -1168,7 +1335,7 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True):
             "slots": max(0, slots),
             "need": need, "breadth": breadth,
             "strategy": strat.name if strat else None, "shadow": shadow_res,
-            "entry": st["entry"]}
+            "swaps": len(swaps), "entry": st["entry"]}
 
 
 def scan_signals(api, cfg, send=False, log=None):
