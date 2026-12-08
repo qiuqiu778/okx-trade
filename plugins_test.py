@@ -1675,6 +1675,11 @@ def test_demo_relax():
        m15_live._maker_params(dapi, mc_mk))
     ok("配置缺省时回落到 3 次×4 秒",
        m15_live._maker_params(FakeApi(), {}) == (3, 4.0))
+    # 进攻型 maker：模拟盘默认开（第 2 次起挂价差内侧），真钱默认关
+    mc_ag = {"maker_aggr": False, "maker_aggr_demo": True, "maker_aggr_after": 2}
+    ok("真钱默认不挂内侧", m15_live._maker_aggr(FakeApi(), mc_ag) == (False, 2))
+    ok("模拟盘默认第 2 次起挂内侧", m15_live._maker_aggr(dapi, mc_ag) == (True, 2))
+    ok("配置缺省时不开进攻型", m15_live._maker_aggr(dapi, {}) == (False, 2))
 
     class Strat(Strategy):
         name = "fake4"

@@ -1353,6 +1353,6 @@ status 能看出 gates_off、demo_gates_off=False 与 edge_gate=False 两个开�
 watch 写进 status，体检直接显示最新一条。之前只有一个 `maker_skip` 总数，没法判断
 该加次数、换挂法还是缩币池。
 
-**测试**：plugins_test **284 项**（新增 11 项：51004 缩量重试 + 仍 post_only、
+**测试**：plugins_test **287 项**（新增 14 项：51004 缩量重试 + 仍 post_only、
 第 2 次起内侧价 + 不跨卖一、放弃埋点字段、analysis 超限单抽取/正常单不进列表）；
 `m15_smoke` 全绿、`plugins_test_ind` 41 全绿。等 watch 下一段接力（约 14:30–15:00 CST）生效。
