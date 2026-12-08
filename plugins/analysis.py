@@ -124,6 +124,22 @@ def analyze(state, equity=None):
         "max_dd": max_drawdown(st.get("eq_hist")),
     })
 
+    # 超限单：|R| > 1.5 的成交。计划止损 = 1R，超出去多半是跳空/滑点打穿，
+    # 或者止损根本没挂上。YB 那笔 -58.35（-4.05R）就是这种，光躺在日志里没人看得见，
+    # 这里固定抽最近 3 笔进 status，体检脚本直接报警。
+    outs = []
+    for t in trades:
+        r = r_of(t)
+        if r is not None and abs(r) > 1.5:
+            outs.append({"inst": t.get("inst"), "side": t.get("side"),
+                         "r": round(r, 2),
+                         "pnl": round(float(t.get("pnl") or 0), 2),
+                         "sl_loss": round(float(t.get("sl_loss") or 0), 2),
+                         "held_min": round(float(t.get("held_min") or 0), 1),
+                         "t": int(t.get("t") or 0)})
+    out["outliers"] = outs[-3:]
+    out["outliers_n"] = len(outs)
+
     # 滑点/跳空：信号价 → 实际成交价（实盘是「下一根开盘进」，所以这里是跳空+滑点之和）
     gaps = []
     for t in trades:

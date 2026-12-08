@@ -93,6 +93,9 @@ P = dict(
     # （用户 2026-12-08 决定：模拟盘先把成交率拉上去拿样本，真钱自动回 3×4）。
     maker_chase=3, maker_wait_sec=4,
     maker_chase_demo=6, maker_wait_sec_demo=6,
+    # 进攻型 maker：追不到时从第 maker_aggr_after 次起挂到价差内侧一档
+    # （买=卖一−1tick，卖=买一+1tick），仍是 post_only。真钱默认关、模拟盘默认开。
+    maker_aggr=False, maker_aggr_demo=True, maker_aggr_after=2,
     # 单轮开仓「尝试下单」的时间预算（秒）。6×6 秒一笔要 ~40 秒，
     # 不设预算 10 个候选能把主循环堵 6 分钟；预算用完就把剩余候选放下。
     order_budget_sec=180,

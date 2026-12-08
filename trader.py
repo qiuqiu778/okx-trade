@@ -18,6 +18,7 @@
 import argparse
 import json
 import os
+import re
 import time
 from datetime import datetime, timezone
 
@@ -166,6 +167,11 @@ CFG = {
         # order_budget_sec = 单轮尝试下单的时间预算，防止 6×6 秒把主循环堵死。
         "maker_chase": 3, "maker_wait_sec": 4,
         "maker_chase_demo": 6, "maker_wait_sec_demo": 6,
+        # 进攻型 maker（2026-12-08）：第 N 次起挂到价差内侧一档（买=卖一−1tick /
+        # 卖=买一+1tick），仍是 post_only、仍是 maker 费，但行情朝信号方向跑时
+        # 能吃得到单。实测一直挂买一/卖一，6 次 × 6 秒的成交率只有 ~17%。
+        # 真钱默认关（先用 3×4 保守口径观察），模拟盘默认开（先拿成交样本）。
+        "maker_aggr": False, "maker_aggr_demo": True, "maker_aggr_after": 2,
         "order_budget_sec": 180,
         # 信号引擎："m15" = 老 7 因子（有回测证据）；"ind" = 指标插件投票。
         # 换引擎只改这一个字段，开仓/止损/雷达/日志全部复用。
@@ -247,6 +253,26 @@ def fs(v):
 
 def rnd_px(x, tick):
     return float(round(x / tick) * tick)
+
+
+_MAXPOS_RE = re.compile(r"more than\s+([\d,]+)\s*\(contracts\)", re.I)
+
+
+def max_pos_from_err(msg):
+    """从 OKX 51004 报错里抠出「这张合约在当前杠杆下的最大持仓（张）」。
+
+    51004 = 下单张数超过交易所允许的最大持仓。行情没问题、信号也没问题，
+    原来一律当「挂单失败」直接放弃这一笔，白丢 CATI/HOME/THETA/NEO/CAT 这些
+    合约数上限很低的币。能用报错里给的数字缩量重试就还有机会成交。
+    """
+    m = _MAXPOS_RE.search(str(msg or ""))
+    if not m:
+        return None
+    try:
+        v = float(m.group(1).replace(",", ""))
+    except ValueError:
+        return None
+    return v if v > 0 else None
 
 
 def compact_candles(df, n=48):
@@ -925,15 +951,37 @@ def open_position(api, row, t, cfg):
     filled_by_maker = False
     chase_n = max(1, int(cfg.get("maker_chase", 1) or 1))
     wait_sec = max(1, int(cfg.get("maker_wait_sec", 10) or 10))
-    for attempt in range(1, chase_n + 1):
+    # 进攻型 maker：从第 aggr_after 次起挂到价差内侧一档（买 = 卖一−1tick，
+    # 卖 = 买一+1tick）。全程仍是 post_only、仍付 maker 费，只是离成交更近。
+    aggr = bool(cfg.get("maker_aggr"))
+    aggr_after = max(2, int(cfg.get("maker_aggr_after") or 2))
+    tick = float((meta or {}).get("tickSz") or 0)
+    t0 = time.time()
+    first_px = last_px = 0.0
+    attempts = 0
+    why = "未成交"
+    size_retried = False
+    attempt = 0
+    while attempt < chase_n:
+        attempt += 1
+        attempts = attempt
         try:
             tk = api.public("/api/v5/market/ticker", {"instId": iid})
             if not tk:
+                why = "取不到盘口"
                 break
             bid, ask = float(tk[0].get("bidPx") or 0), float(tk[0].get("askPx") or 0)
             px = bid if t["sig"] > 0 else ask
+            if aggr and attempt >= aggr_after and tick > 0 and bid > 0 and ask > bid:
+                # 内侧一档：买挂在「卖一−1tick」（不跨价差，仍是 post_only），
+                # 卖挂在「买一+1tick」。买一只挂买一在行情朝上跑时永远吃不到。
+                px = max(bid, ask - tick) if t["sig"] > 0 else min(ask, bid + tick)
             if px <= 0:
+                why = "盘口异常"
                 break
+            if first_px <= 0:
+                first_px = px
+            last_px = px
             body = {"instId": iid, "tdMode": "cross", "side": side,
                     "ordType": "post_only", "sz": fs(t["sz"]), "px": fs(px)}
             if pos_side:
@@ -941,6 +989,7 @@ def open_position(api, row, t, cfg):
             r = api.private("POST", "/api/v5/trade/order", body=body)
             oid = (r[0] or {}).get("ordId") if r else None
             if not oid:
+                why = "下单无 ordId"
                 break
             for _ in range(wait_sec):
                 time.sleep(1)
@@ -962,6 +1011,24 @@ def open_position(api, row, t, cfg):
         except Exception as e:
             detail = str(e) if isinstance(e, OkxError) else f"{type(e).__name__}: {e}"
             log(f"    {iid} 第 {attempt} 次挂单失败: {detail}")
+            # 51004 = 下单张数 > 该合约当前杠杆下的最大持仓。交易所把上限写在报错里，
+            # 缩到这个上限重试一次（只减仓位、不改杠杆/风险方向），比直接放弃强。
+            if isinstance(e, OkxError) and not size_retried:
+                lim = max_pos_from_err(detail)
+                if lim and float(t.get("sz") or 0) > lim:
+                    new_sz = rnd_down(lim, meta["lotSz"])
+                    if new_sz >= float(meta.get("minSz") or 0) and new_sz > 0:
+                        ratio = new_sz / float(t["sz"])
+                        t["sz"] = new_sz
+                        for _k in ("notional", "margin", "sl_loss"):
+                            if t.get(_k) is not None:
+                                t[_k] = float(t[_k]) * ratio
+                        size_retried = True
+                        attempt -= 1          # 缩量重试不消耗追单次数
+                        log(f"    {iid} 超过交易所最大持仓 {lim:g} 张 → "
+                            f"缩到 {new_sz:g} 张重试（风险同比缩小）")
+                        continue
+            why = "报错"
             break
 
     if not filled_by_maker:
@@ -972,6 +1039,16 @@ def open_position(api, row, t, cfg):
                 try:
                     stx2 = load_state()
                     stx2["maker_skip"] = int(stx2.get("maker_skip", 0)) + 1
+                    # 放弃原因埋点：光有个总数，下一轮没法判断该加次数、换挂法还是缩币池
+                    logl = list(stx2.get("maker_skip_log") or [])
+                    logl.append({
+                        "t": int(time.time()), "inst": iid, "why": why,
+                        "attempts": attempts,
+                        "secs": round(time.time() - t0, 1),
+                        "gap_bps": (round((last_px - first_px) / first_px
+                                          * float(t["sig"]) * 1e4, 1)
+                                    if first_px and last_px and first_px > 0 else None)})
+                    stx2["maker_skip_log"] = logl[-10:]
                     save_state(stx2)
                 except Exception:
                     pass

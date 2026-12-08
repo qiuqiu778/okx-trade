@@ -445,6 +445,20 @@ def _maker_params(api, mc):
     return max(1, chase), max(1.0, wait)
 
 
+def _maker_aggr(api, mc):
+    """追不到单时是否切「价差内侧一档」挂法（仍是 post_only / maker 费）。
+
+    模拟盘默认开（先拿成交样本），真钱默认关（保持 3×4 的保守口径）。
+    """
+    demo = bool(getattr(api, "demo", False))
+    on = mc.get("maker_aggr_demo") if demo else mc.get("maker_aggr")
+    try:
+        after = max(2, int(mc.get("maker_aggr_after") or 2))
+    except (TypeError, ValueError):
+        after = 2
+    return bool(on), after
+
+
 def _demo_relax(api, mc):
     """模拟盘（OKX_DEMO=1）时放开「同向仓数」和「同向连亏冷却」，先拿成交样本。
 
@@ -797,10 +811,12 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True):
     if relax:
         _log(log, "  模拟盘：同向仓数 / 同向连亏冷却已放开（先拿样本，真钱自动恢复）")
     chase, wait_sec = _maker_params(api, mc)
+    aggr, aggr_after = _maker_aggr(api, mc)
     budget_sec = float(mc.get("order_budget_sec") or 180)
-    if chase != 3 or wait_sec != 4:
+    if chase != 3 or wait_sec != 4 or aggr:
         _log(log, f"  模拟盘：maker 追单 {chase} 次 × {wait_sec:g} 秒"
-                  f"（真钱 3 次 × 4 秒；单轮尝试预算 {budget_sec:g} 秒）")
+                  + (f"，第 {aggr_after} 次起挂价差内侧（仍是 post_only）" if aggr else "")
+                  + f"（真钱 3 次 × 4 秒；单轮尝试预算 {budget_sec:g} 秒）")
     # 名额/日限额满了也**照常扫描**，只是不下单：
     #   1) 雷达要持续出数据（否则 status.json 里的信号会「停更」，还会误报 STALE_DATA）
     #   2) 满仓时更需要监控，知道下一根 bar 有没有更好的机会
@@ -1090,7 +1106,9 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True):
             # 真钱 3×4 秒，模拟盘 6×6 秒（先拿成交样本）。
             ok = T.open_position(api, row, t, {**cfg, "maker_only": True,
                                                "maker_chase": chase,
-                                               "maker_wait_sec": wait_sec})
+                                               "maker_wait_sec": wait_sec,
+                                               "maker_aggr": aggr,
+                                               "maker_aggr_after": aggr_after})
         except Exception as e:
             _log(log, f"    下单异常 {type(e).__name__}: {e}")
             try:

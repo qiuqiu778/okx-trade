@@ -264,6 +264,25 @@ def check_trades(r, st, now):
     ms = st.get("maker_skip")
     if ms:
         r.add("INFO", "成交", f"做市挂单没成交、主动放弃 {ms} 笔")
+    msl = st.get("maker_skip_log") or []
+    if msl:
+        last = msl[-1]
+        nm = str(last.get("inst") or "?").split("-")[0]
+        r.add("INFO", "成交", f"放弃明细（最新）：{nm} 原因={last.get('why')} "
+                              f"试 {last.get('attempts')} 次/{last.get('secs')} 秒 · "
+                              f"逆向 {last.get('gap_bps')}bp（共 {len(msl)} 条）")
+    # 超限单：计划止损 = 1R，|R| > 1.5 说明滑点/跳空打穿或止损没挂上
+    an = st.get("analysis") or {}
+    outs = an.get("outliers") or []
+    if outs:
+        names = "，".join(
+            f"{str(o.get('inst') or '?').split('-')[0]} {o.get('r')}R"
+            f"（{o.get('held_min')}分）" for o in outs)
+        recent = [o for o in outs if now - float(o.get("t") or 0) <= 86400]
+        if recent:
+            r.add("WARN", "成交", f"24h 内有 {len(recent)} 笔超限成交（|R|>1.5）：{names}")
+        else:
+            r.add("INFO", "成交", f"历史超限成交（|R|>1.5，已不在 24h 内）：{names}")
     attr = st.get("attr") or {}
     if attr.get("by_kind"):
         parts = " ".join(f"{k}:{v['n']}笔/{pct(v['win'])}/{v['pnl']:+.3f}"

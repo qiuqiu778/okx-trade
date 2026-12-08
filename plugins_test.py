@@ -472,6 +472,14 @@ def test_analysis():
     ok("跳空/滑点按信号价算", a["entry_gap_bps"] is not None, a.get("entry_gap_bps"))
     ok("结论不是空话", bool(a.get("verdict")), a.get("verdict"))
     ok("Wilson 下界 < 胜率", wilson(7, 10) < 0.7)
+    # 超限单：计划止损=1R，-3R 必须被抽出来（YB 那笔 -4.05R 同类）
+    st2 = {"trades": trades + [{"inst": "CCC-USDT-SWAP", "side": "short",
+                                "pnl": -0.15, "pnl_gross": -0.148, "fee": -0.002,
+                                "sl_loss": 0.05, "held_min": 29, "t": 1796600000}]}
+    a2 = analyze(st2)
+    ok("超限单被抽出来（|R|>1.5）", a2.get("outliers_n") == 1
+       and a2["outliers"][0]["r"] == -3.0, a2.get("outliers"))
+    ok("正常单不进超限列表", analyze(st)["outliers_n"] == 0, analyze(st)["outliers"])
     md = report_md(st)
     ok("日报能生成", "# 交易复盘" in md and "按币种" in md)
     empty = analyze({})
@@ -824,10 +832,16 @@ class ProtectApi:
 
 
 class ChaseApi:
-    """只服务于「挂单追单」测试：第 fill_on 次下单才成交。"""
+    """只服务于「挂单追单」测试：第 fill_on 次下单才成交。
 
-    def __init__(self, fill_on=2):
+    reject_51004=n：第一次下单按「该合约最大持仓 n 张」拒单（sCode=51004），
+    用来测缩量重试。
+    """
+
+    def __init__(self, fill_on=2, reject_51004=None):
         self.fill_on = fill_on
+        self.reject_51004 = reject_51004
+        self.rejected = 0
         self.orders = []
         self.cancels = 0
         self.pos = {}
@@ -845,6 +859,18 @@ class ChaseApi:
             if b.get("ordType") == "market":
                 self.mkt += 1
                 return [{"ordId": "m1"}]
+            if self.reject_51004 and self.rejected == 0 and not self.orders:
+                self.rejected += 1
+                lim = self.reject_51004
+                raise T.OkxError(
+                    1,
+                    "All operations failed sCode=51004 sMsg=Order failed. For cross "
+                    "long/short mode of AAA-USDT-SWAP, the sum of current order size, "
+                    "position quantity in the long and short directions, and pending "
+                    "orders in the long and short directions can\u2019t be more than "
+                    f"{lim:,}(contracts) which is the maximum position amount under "
+                    "current leverage. /api/v5/trade/order",
+                    "/api/v5/trade/order")
             self.orders.append(dict(b))
             if len(self.orders) == self.fill_on:
                 # current_positions 被替换成直接返回这个 dict，所以用解析后的数字
@@ -892,6 +918,35 @@ def test_chase():
         ok("追了 3 次", len(api2.orders) == 3, len(api2.orders))
         st1 = T.load_state()
         ok("记了一笔 maker_skip", int(st1.get("maker_skip") or 0) > int(st0.get("maker_skip") or 0))
+        skip_log = st1.get("maker_skip_log") or []
+        ok("放弃时记下原因/次数/耗时",
+           bool(skip_log) and skip_log[-1].get("why") == "未成交"
+           and skip_log[-1].get("attempts") == 3 and skip_log[-1].get("secs") is not None,
+           skip_log[-1] if skip_log else None)
+
+        # 进攻型 maker：第 2 次起挂到价差内侧（买=卖一−1tick），仍是 post_only
+        api3 = ChaseApi(fill_on=99)
+        T.current_positions = lambda a: dict(a.pos)
+        T.open_position(api3, row, dict(t), {**cfg, "maker_aggr": True,
+                                            "maker_aggr_after": 2})
+        px = [float(o["px"]) for o in api3.orders]
+        ok("第 1 次挂买一（99.9）", abs(px[0] - 99.9) < 1e-9, px)
+        ok("第 2 次起挂到卖一内侧（100.0999）",
+           len(px) == 3 and abs(px[1] - 100.0999) < 1e-6 and abs(px[2] - 100.0999) < 1e-6, px)
+        ok("内侧价仍没跨过卖一（不会变 taker）", all(p < 100.1 for p in px), px)
+        ok("进攻型也全是 post_only", all(o.get("ordType") == "post_only"
+                                          for o in api3.orders))
+
+        # 51004：下单张数超过交易所最大持仓 → 按报错里的上限缩量重试，不该直接放弃
+        t4 = dict(t, sz=20)
+        api4 = ChaseApi(fill_on=1, reject_51004=2)
+        T.current_positions = lambda a: dict(a.pos)
+        ok("51004 后缩量重试成功", T.open_position(api4, row, t4, cfg) is True)
+        ok("缩到报错给的上限 2 张且只挂了一次",
+           abs(float(t4["sz"]) - 2.0) < 1e-9 and len(api4.orders) == 1,
+           (t4["sz"], len(api4.orders)))
+        ok("缩量后仍 post_only", api4.orders[0].get("ordType") == "post_only")
+        ok("回退失败时没人市价追单", api4.mkt == 0)
     finally:
         T.STATE_FILE, T.current_positions, T.place_leg = old_state, old_pos, old_leg
         shutil.rmtree(tmp, ignore_errors=True)

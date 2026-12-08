@@ -566,6 +566,7 @@ def main():
                     "shadow": shadow_payload(stx),
                     "strategy": strategy_block(stx, cfg),
                     "maker_skip": stx.get("maker_skip"),
+                    "maker_skip_log": (stx.get("maker_skip_log") or [])[-5:],
                     **extra,
                 }
                 # 插件往 status.json 里加：radar(漏斗/近失) alerts health think analysis
