@@ -32,13 +32,25 @@ class M15Strategy(Strategy):
     # ---------- 元信息 ----------
     def params(self):
         mc = self.mc
-        return {"need": int(mc["need"]), "min_valid": int(mc["min_valid"]),
+        sync = str(mc.get("signal_set") or "m15") == "sync15"
+        need = int(mc.get("sync15_need", 5)) if sync else int(mc["need"])
+        mvalid = int(mc.get("sync15_min_valid", 5)) if sync else int(mc["min_valid"])
+        return {"need": need, "min_valid": mvalid,
+                "signal_set": str(mc.get("signal_set") or "m15"),
+                "htf_mode": str(mc.get("htf_mode") or "either"),
+                "sync15_need": mc.get("sync15_need"),
+                "profiles": sorted((mc.get("profiles") or {}).keys()),
+                "taker_fallback": mc.get("taker_fallback"),
+                "partial_at_r": (mc.get("partial") or {}).get("at_r"),
                 "vol_min": mc.get("vol_min"), "adx_min": mc.get("adx_min"),
                 "sl_mult": mc.get("sl_mult"), "tp_r": mc.get("tp_r"),
                 "hold_h": round(float(mc.get("hold_bars") or 96) * 0.25, 1),
                 "hours_skip": list(mc.get("hours_skip") or ()),
                 "max_trades_day": int(mc.get("max_trades_day") or 0),
                 "max_pos": int((self.cfg or {}).get("max_pos") or 0),
+                # 币种准入（账户级配置，2026-12-09）——手机面板「参数摘要」直接展示
+                "min_quote_vol": (self.cfg or {}).get("min_quote_vol_24h"),
+                "min_list_days": (self.cfg or {}).get("min_list_days"),
                 "scan_all": bool((self.cfg or {}).get("scan_all")),
                 "scan_min": 5,
                 "rank": "adx_desc,atr_asc",
@@ -55,13 +67,33 @@ class M15Strategy(Strategy):
     def daily_cap(self):
         return int(self.mc.get("max_trades_day") or 0) or None
 
-    def _evaluate(self, df, h1, h4):
+    def _group(self, iid):
+        """币种分组：major / alt。profiles 就是按这个键覆盖参数的。"""
+        try:
+            import universe as U
+            return "major" if U.is_major(iid) else "alt"
+        except Exception:
+            return "alt"
+
+    def _mc_for(self, iid):
+        """取该币适用的参数：profiles 里配了该组就用覆盖值，否则原样（行为不变）。
+
+        「不同币配不同策略/参数」的落点（2026-12-09）：不写 12 套策略，先按
+        主流/山寨两组做参数覆盖；profiles 默认空，等于没改。
+        """
+        prof = self.mc.get("profiles") or {}
+        if not prof:
+            return self.mc
+        return {**self.mc, **(prof.get(self._group(iid)) or {})}
+
+    def _evaluate(self, df, h1, h4, iid=""):
+        mc = self._mc_for(iid)
         if self.kind_sig == "ind":
             import plugins.indicators as IND
             F = IND.build(df, htf=h1, htf4=h4)
-            return IND.evaluate(F, self.mc.get("ind") or IND.DEFAULT_CFG)
+            return IND.evaluate(F, mc.get("ind") or IND.DEFAULT_CFG)
         f = S.build(df, htf=h1, htf4=h4)
-        return S.evaluate(f, self.mc)
+        return S.evaluate(f, mc)
 
     # ---------- 决策点 ----------
     def scan(self, ctx):
@@ -83,7 +115,7 @@ class M15Strategy(Strategy):
                 h1, h4 = _dirs_of(row)
                 if h1 == 0 or h4 == 0:
                     continue
-                ev = self._evaluate(df, h1, h4)
+                ev = self._evaluate(df, h1, h4, iid)
             except Exception as e:
                 if self._log:
                     self._log(f"    {iid} 计算失败 {type(e).__name__}")
@@ -124,7 +156,7 @@ class M15Strategy(Strategy):
     def plan(self, cand, ctx):
         ev = cand["ev"]
         return S.plan(int(ev["side"]), cand["price"], ev["atr_pct"], ctx["equity"],
-                      ctx["meta"][cand["inst"]], self.mc)
+                      ctx["meta"][cand["inst"]], self._mc_for(cand["inst"]))
 
     def tune(self, breadth):
         import plugins as P
@@ -156,7 +188,10 @@ class M15Strategy(Strategy):
         return {"atr_pct": ev.get("atr_pct"), "bar_ts": ev.get("bar_ts"),
                 "hits": int(abs(ev.get("score") or 0)), "score": ev.get("score"),
                 "valid": int(ev.get("valid") or 0), "votes": ev.get("detail"),
-                "need": int(ev.get("need") or 0)}
+                "need": int(ev.get("need") or 0),
+                # 归因/插件展示用：引擎与分组（profiles 覆盖生效时知道是哪个组）
+                "signal_set": ev.get("signal_set") or self.mc.get("signal_set"),
+                "group": self._group(cand["inst"])}
 
     def exit_reason(self, info, ctx):
         t0 = float(info.get("t") or 0)

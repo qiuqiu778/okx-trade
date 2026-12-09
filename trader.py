@@ -66,6 +66,14 @@ CFG = {
     # 所以默认不过滤池子，改在**候选排序前**把 <30x 的踢掉（m15_live 的 low_lev 预筛），
     # 这样开单只落在能做 30~75x 的币上，雷达的全局视野也还在。
     "pool_min_max_lev": 0.0,
+    # ===== 币种准入（2026-12-09）=====
+    # 「什么币满足信号都可以开」是亏损复盘的明确问题：
+    #   * 薄盘币市价止损的滑点会吃穿计划止损（2026-12-08 NAVER 滑出 1.6%）；
+    #   * 新上市币前 30 天没有足够历史，指标都在拟合上市初期的噪音。
+    # 0 = 不过滤；顺手把长期负期望的币写进 coin_block 即可剔除。
+    "min_quote_vol_24h": 5_000_000.0,   # 24h 成交额下限（USDT）
+    "min_list_days": 30.0,              # 上市天数下限
+    "coin_block": (),                   # 币种黑名单：("BTCUSDT", "BTC") 之类
     "reentry_cool_min": 120, # 同一个币平仓后 120 分钟内不再进（手续费吃人）
     "min_hold_min": 60,     # 信号反转也要先持有 60 分钟，否则手续费吃光
     "margin_pct": 0.05,     # 每单保证金 = 权益 × 5%（用户硬上限，实际常更低）
@@ -112,7 +120,11 @@ CFG = {
         "need": 6,
         "min_valid": 6,
         # 方向过滤：1H 或 4H 有一个一致就放行（旧口径是必须 4H 一致）
-        "htf_mode": "either",
+        # 2026-12-09：htf_mode 改成 "both"（1H 和 4H 必须同时同向）——sync15 5/6
+        # 回测里这一档 R=+0.078 / t=+1.65，比 either 好一倍，4 个半年折叠全正。
+        "htf_mode": "both",
+        # 信号引擎："m15" = 旧 7 票；"sync15" = 同周期 6 票 + HTF 双闸门（2026-12-09 默认）
+        "signal_set": "sync15", "sync15_need": 5, "sync15_min_valid": 5,
         # ADX 拆开：投票仍要求 >25 才算「趋势明确」，但入场过滤降到 12。
         # 依据 ind_backtest（6 币 2 年、扣 9bp 成本）：adx>25 均值 +0.86bp/笔 t=0.24，
         # adx>12 均值 +6.07bp/笔 t=1.92，前后半段同号、6/6 币为正——是高原不是孤点。
@@ -120,7 +132,6 @@ CFG = {
         "adx_vote": 25.0,
         "vol_min": 1.2,
         "htf4_align": True,
-        "htf_mode": "either",
         # 2026-12-07 放宽止损（12 币 2 年扫描：2.5×ATR/1.2% 上限 → -0.016R、止损率 95%；
         # 3.5×ATR/2.0% 上限 → +0.030R t=1.95、前后两段都正、止损率 81%）
         "sl_mult": 3.5,         # 止损 = 3.5 × ATR(14)
@@ -175,11 +186,15 @@ CFG = {
         # 能吃得到单。实测一直挂买一/卖一，6 次 × 6 秒的成交率只有 ~17%。
         # 真钱默认关（先用 3×4 保守口径观察），模拟盘默认开（先拿成交样本）。
         "maker_aggr": False, "maker_aggr_demo": True, "maker_aggr_after": 2,
+        # taker 兜底（2026-12-09 B 档）：maker 追不到时转市价补单。
+        # 真钱默认关（成本高 3bp）；模拟盘默认开，先保证有成交样本。
+        "taker_fallback": False, "taker_fallback_demo": True,
         # 满仓时「弱仓让位」（用户 2026-12-08 选 B 档）：名额满不干等，拿最弱的持仓
         # 和候选比，明显更强才换。换仓前旧仓 TP+SL 必须齐全、AI 同向确信的不换；
         # 换完新仓必须挂上 TP+SL（走 _protect_m15 那条旧路径）。
-        # 真钱默认关（先看模拟盘样本），模拟盘默认开。
-        "swap_enabled": False, "swap_enabled_demo": True,
+        # 2026-12-09 复盘：换仓样本几乎全亏（换完的新仓不如旧仓）→ 真钱、模拟盘都默认关。
+        # 要再验证就显式打开；开启时仍有下面多道闸门兜底。
+        "swap_enabled": False, "swap_enabled_demo": False,
         "swap_max_per_round": 1,      # 一轮最多换 1 次，防止一轮把仓位洗一遍
         "swap_min_hold_min": 15.0,    # 刚开的仓不换
         "swap_weak_upl_roi": 0.10,    # 浮盈/保证金 ≤ 10% 才算弱仓（赚着的不换）
@@ -188,9 +203,7 @@ CFG = {
         "swap_max_per_hour": 1,       # 换仓节流：一小时最多 1 次（防来回洗仓）
         "swap_max_per_day": 4,
         "order_budget_sec": 180,
-        # 信号引擎："m15" = 老 7 因子（有回测证据）；"ind" = 指标插件投票。
-        # 换引擎只改这一个字段，开仓/止损/雷达/日志全部复用。
-        "signal_set": "m15",
+        # 信号引擎："ind" = 指标插件投票（signal_set 见上方，默认 sync15）。
         # 指标插件（plugins/indicators.py）的参数：哪些指标投票、门槛、权重
         "ind": {
             "enabled": ["ema_cross", "st", "donchian", "sar", "vwap", "slope",
@@ -237,7 +250,27 @@ CFG = {
     # 四类能力：fast=更快处理 / think=更好决策 / radar=信号监控 / analysis=分析
     # 关掉任何一个，调用方都会退回不依赖插件的原路径，不会导致不能交易。
     "plugins": {
-        "enabled": ["fast", "think", "sense", "radar", "analysis", "aipa"],
+        # 2026-12-09：加入 trail（出场管理）。之前只靠 ROI 阶梯止损，
+        # 结果「浮盈 20~30% 的仓位回到 -30% 才走」——正是用户说的「盈利后变亏损」。
+        # 1R 平半 + 保本 + 棘轮都能减少回吐；数据见 out/exit_lab2.log。
+        "enabled": ["fast", "think", "sense", "trail", "radar", "analysis", "aipa"],
+        "trail": {
+            # 2026-12-09 按 out/exit_lab2.log（12 币 2 年，统一 t 口径）选：
+            #   TP3R 现役        R=+0.030  回吐 33.6%
+            #   保本1R           R=+0.016  回吐 43.9%（到达保本价的单子被算成 <0）
+            #   1R平半+保本      R=+0.004  回吐 15.8%
+            #   2ATR/3ATR 追踪   R=-0.030 / -0.025  ← 收紧太狠，把利润也切了，别开
+            # 所以：mode 保持 tier（不用 hybrid/ATR 追踪），只开「1R 平半 + 剩余保本」。
+            "mode": "tier",
+            "breakeven_r": 1.0,      # 仅在 partial 之后由 _partial_take 使用
+            "ratchet_from_r": 0.0,   # 0 = 不启用棘轮（回测为负，见上）
+            "ratchet_frac": 0.0,
+            "atr_mult": 0.0,         # 0 = 不启用 ATR 追踪（回测为负）
+            "cap_tp_frac": 0.85,
+            "partial": {"enabled": True, "at_r": 1.0, "frac": 0.5,
+                        "lock_roi": 0.0, "ai_conf": 0.6,
+                        "ai_min_roi": 0.25, "ai_frac": 0.5},
+        },
         "fast": {"workers": 8, "skip_legacy_scan": True},
         # 同向数量不限（用户 2026-12-07：开仓多空不可限制），方向交给 sense 按盘感裁决
         "think": {"max_same_side": 0, "chop_need": 7,
@@ -462,8 +495,11 @@ def current_positions(api):
 def pool_sig(cfg):
     """池子缓存的签名：规则一变（类别 / 杠杆门槛 / 股票名单版本）就重建池子，不能沿用老池子。"""
     base = "all" if cfg.get("scan_all") else f"{cfg['n_major']}+{cfg['n_alt']}"
+    blk = ",".join(sorted(str(b).upper() for b in (cfg.get("coin_block") or ())))
     return (base + f"|lev{float(cfg.get('pool_min_max_lev') or 0):g}"
-            + f"|u{U.LIST_VERSION}")
+            + f"|qv{float(cfg.get('min_quote_vol_24h') or 0):g}"
+            + f"|age{float(cfg.get('min_list_days') or 0):g}"
+            + f"|blk{blk}|a{U.ADMIT_VERSION}" + f"|u{U.LIST_VERSION}")
 
 
 def get_pool(api, cfg, st):
@@ -480,10 +516,15 @@ def get_pool(api, cfg, st):
     if st.get("pool_day") == today and st.get("pool") and st.get("pool_sig") == sig:
         log(f"沿用今日池子（{today}）：{len(st['pool'])} 个")
         return st["pool"], {}
+    admit = dict(min_quote_vol=float(cfg.get("min_quote_vol_24h") or 0),
+                 min_list_days=float(cfg.get("min_list_days") or 0),
+                 block=tuple(cfg.get("coin_block") or ()))
     if cfg.get("scan_all"):
-        picked, _meta, dropped = U.universe(api, 10 ** 6, cfg["allow"], min_max_lev=min_lev)
+        picked, _meta, dropped = U.universe(api, 10 ** 6, cfg["allow"],
+                                            min_max_lev=min_lev, **admit)
     else:
-        picked, _meta, dropped = U.pick_pool(api, cfg["n_major"], cfg["n_alt"], cfg["allow"])
+        picked, _meta, dropped = U.pick_pool(api, cfg["n_major"], cfg["n_alt"],
+                                             cfg["allow"], **admit)
     ids = [r["instId"] for r in picked]
     st["pool_day"] = today
     st["pool_sig"] = sig

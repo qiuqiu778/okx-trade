@@ -1458,3 +1458,46 @@ NAVER 等股票代币判定）；m15_smoke 新增场景 17（amend 被拒 + 现�
 **测试**：plugins_test **306→315** 全绿（xsm 调仓时点/多空选择/计划/持满 24h）、
 m15_smoke 新增场景 18（xsm 端到端开 1 多 1 空 + TP/SL 都挂上，顺带修了假交易所
 algoId 重号导致撤单误伤的测试 bug）。
+
+## 2026-12-09 14:20 十二项不足逐条修复（信号引擎换代 + 准入 + 出场插件 + 统一统计口径）
+
+**背景**：用户要求「逐条给出合适的解决方案并解决并且更新相关插件」。方案与逐条状态见
+`docs/fixes-2026-12-09.md`，这里只记实现和证据。
+
+**信号引擎（对应不足 1/2/3/4）**
+- `m15_sig.py`：新增 `signal_set="sync15"`（默认）——6 票全在 15m 上算
+  （EMA12/48、MACD、ADX方向、布林位置、EMA200斜率、量能）；RSI 不再投票，
+  改「多单 RSI>72 不追 / 空单 RSI<28 不杀」；1H/4H 只做方向闸门（`htf_mode="both"` 默认）。
+- 12 币 × 2 年回测（`out/sync15_lab.log`，统一 t 口径）：现役 7 票 R=+0.040 /
+  t_daysum=+0.98；sync15 5/6 + 双闸门 R=+0.078 / t_daysum=+1.65，4 个半年折叠
+  (+0.094/+0.061/+0.135/+0.018) 全正 → 默认切换。**回退**：`signal_set="m15"`、
+  `htf_mode="either"`。
+
+**出场（对应不足 5/6）**
+- 启用 `trail` 出场插件：`partial` 1R 平半 + 剩余保本（`lock_roi=0`）；`mode="tier"`
+  不启用 hybrid/ATR 追踪。依据 `out/exit_lab.csv`（12 币 2 年，新增保本1R、2ATR/3ATR 追踪）：
+  回吐 33.6%→15.8%、胜率 33→51%，代价净期望 +0.030→+0.004R；2ATR/3ATR 追踪
+  R 分别为 -0.030/-0.025（把利润也切了）→ 不开。
+
+**选币准入（对应不足 7）**
+- `universe.admit()`：24h 成交额下限、上市天数、币种黑名单；`trader.CFG` 新增
+  `min_quote_vol_24h=5e6`、`min_list_days=30`、`coin_block=()`；`pool_sig` 带
+  `ADMIT_VERSION`（规则一变当天重建池子）。
+
+**一币一策的受控版本（对应不足 8/9）**
+- `strategies/m15.py`：`profiles` 分组参数覆盖（major/alt），默认空 = 行为不变；
+  `_mc_for()` 只在配了组时覆盖。逐币结论：差异无法用趋势效率/自相关/波动率解释
+  （秩相关≈0），不做一币一策，负期望币只从 `coin_block` 剔除。
+
+**统计口径（对应不足 11/12）**
+- 新增 `stats.py`：同时输出 t_trade / t_daysum / t_daymean。此次发现「日平均 t」和
+  「日汇总 t」会打架（同一批数据 TRUMP t=-4.1 vs +2.8），以后结论以日汇总 + 跨折同号为准。
+
+**执行层**
+- 换仓默认关（真钱/模拟盘）：`swap_enabled*` 改 False——样本几乎全亏。
+- taker 兜底：`_taker_fallback()`（真钱默认关、模拟盘默认开；兜底前先查持仓防重复下单）。
+- `m15_live.trade()`：maker 追不到 → 若允许则市价补单。
+
+**测试**：plugins_test 330 项全绿（新增 stats / 准入 / sync15 / profiles / taker 兜底）；
+m15_smoke 全场景通过（换仓场景显式打开）；两个 dsh-go 插件自测 128/50 项全过，
+`check.mjs --load` 通过。**注意**：`halt_entries` 仍为 True，本次改动不会立刻开新仓。

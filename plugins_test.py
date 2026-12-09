@@ -116,7 +116,9 @@ def test_evaluate():
     print("\n[1] 信号评估 S.evaluate")
     api = FakeApi()
     up = api.make_df("AAA-USDT-SWAP", "15m", 300, final="up")
-    cfg = {**S.P, "hours": (0, 24), "hours_skip": (), "htf4_align": False}
+    # 旧 7 票引擎的行为回归（sync15 的用例在 test_sync15_engine 里单独测）
+    OLD = {**S.P, "signal_set": "m15", "htf_mode": "either"}
+    cfg = {**OLD, "hours": (0, 24), "hours_skip": (), "htf4_align": False}
     f = S.build(up, htf=1.0, htf4=1.0)
     ev = S.evaluate(f, cfg)
     ok("强势上涨能出信号", ev["ok"] and ev["side"] == 1,
@@ -125,17 +127,17 @@ def test_evaluate():
 
     # 4H 方向不符
     ev2 = S.evaluate(S.build(up, htf=1.0, htf4=-1.0),
-                     {**S.P, "hours": (0, 24), "hours_skip": (),
+                     {**OLD, "hours": (0, 24), "hours_skip": (),
                       "htf4_align": True, "htf_mode": "4h"})
     ok("4H 反向被拦住并给出原因", (not ev2["ok"]) and ev2["blocked"] == "4H方向不符",
        ev2["blocked"])
     # 新的方向口径：1H 或 4H 有一个一致就放行
     ev2b = S.evaluate(S.build(up, htf=1.0, htf4=-1.0),
-                      {**S.P, "hours": (0, 24), "hours_skip": (), "htf_mode": "either"})
+                      {**OLD, "hours": (0, 24), "hours_skip": (), "htf_mode": "either"})
     ok("1H 同向时 4H 反向也放行（either）", ev2b["ok"] and ev2b["side"] == 1,
        ev2b["blocked"])
     ev2c = S.evaluate(S.build(up, htf=-1.0, htf4=-1.0),
-                      {**S.P, "need": 5, "min_valid": 5,
+                      {**OLD, "need": 5, "min_valid": 5,
                        "hours": (0, 24), "hours_skip": (), "htf_mode": "either"})
     ok("1H 和 4H 都反向才拦", (not ev2c["ok"]) and ev2c["blocked"] == "1H/4H都不符",
        ev2c["blocked"])
@@ -143,9 +145,9 @@ def test_evaluate():
     # 回归：cfg 里的 vol_min / adx_vote 必须真的生效。
     # 2026-12-07 之前 evaluate() 只读 P 的模块级默认值，cfg["m15"]["vol_min"] 改了对实盘没影响。
     ev_lo = S.evaluate(S.build(up, htf=1.0, htf4=1.0),
-                       {**S.P, "hours": (0, 24), "hours_skip": (), "vol_min": 0.0})
+                       {**OLD, "hours": (0, 24), "hours_skip": (), "vol_min": 0.0})
     ev_hi = S.evaluate(S.build(up, htf=1.0, htf4=1.0),
-                       {**S.P, "hours": (0, 24), "hours_skip": (), "vol_min": 99.0})
+                       {**OLD, "hours": (0, 24), "hours_skip": (), "vol_min": 99.0})
     ok("cfg 的 vol_min 真的进了投票",
        ev_lo["detail"]["量能"] != 0 and ev_hi["detail"]["量能"] == 0,
        f"lo={ev_lo['detail'].get('量能')} hi={ev_hi['detail'].get('量能')}")
@@ -155,7 +157,7 @@ def test_evaluate():
     shift = (outside.index[-1].hour - 3) % 24
     outside.index = outside.index - pd.Timedelta(hours=shift)
     ev3 = S.evaluate(S.build(outside, htf=1.0, htf4=1.0),
-                     {**S.P, "hours": (12, 22), "hours_skip": (), "htf4_align": True})
+                     {**OLD, "hours": (12, 22), "hours_skip": (), "htf4_align": True})
     ok("时段外被拦住", (not ev3["ok"]) and ev3["blocked"] == "时段外", ev3["blocked"])
 
     # 震荡：票数不足
@@ -165,7 +167,7 @@ def test_evaluate():
     for c in ("open", "high", "low"):
         flat[c] = flat["close"] * (1 + rng.normal(0, 0.0005, len(flat)))
     ev4 = S.evaluate(S.build(flat, htf=0.0, htf4=0.0),
-                     {**S.P, "hours": (0, 24), "hours_skip": ()})
+                     {**OLD, "hours": (0, 24), "hours_skip": ()})
     ok("震荡票数不足", (not ev4["ok"]) and ev4["blocked"] == "票数不足", ev4["blocked"])
     ok("last_signal 兼容旧接口", S.last_signal(f, cfg) is not None)
 
@@ -1628,7 +1630,7 @@ def test_entry_gates():
         stg._dirs_of = None
         old_dirs = M15._dirs_of
         M15._dirs_of = lambda row: (1.0, 1.0)
-        stg._evaluate = lambda df, h1, h4: {
+        stg._evaluate = lambda df, h1, h4, iid="": {
             "ok": True, "blocked": "", "side": 1, "bar_ts": int(time.time()) // 900 * 900,
             "score": 7, "valid": 7, "need": 6, "atr": 1.0, "atr_pct": 0.01,
             "price": 100.0, "adx": 30.0, "detail": {}}
@@ -1872,6 +1874,63 @@ def test_demo_relax():
         T.STATE_FILE, T.STOP_FILE = old_state, old_stop
 
 
+
+def test_sync15_engine():
+    print("\n[15] 同周期引擎 / 统计口径 / 币种准入")
+    import stats as ST_
+    import universe as U_
+    import strategies.m15 as M15
+
+    # 1) 统计三口径（统一 t 口径，2026-12-09）
+    s = ST_.stats([1.0, -1.0, 2.0, 0.0, 0.5, 0.5], [0, 0, 1, 1, 2, 2])
+    ok("stats: 三口径都有", {"t_trade", "t_daysum", "t_daymean"} <= set(s) and s["n"] == 6, s)
+    ok("stats: 日汇总均值 = 1R", abs(s["day_R"] - 1.0) < 1e-9, s.get("day_R"))
+
+    # 2) 币种准入
+    ok("准入: 黑名单", U_.admit({"instId": "BTC-USDT-SWAP", "quote_vol": 1e9}, {},
+                              block=("BTC",)) == "黑名单")
+    ok("准入: 流动性不足", U_.admit({"instId": "XYZ-USDT-SWAP", "quote_vol": 1e5}, {},
+                                min_quote_vol=5e6) == "流动性不足")
+    new = {"NEW-USDT-SWAP": {"list_ts": int(time.time() * 1000) - 5 * 86400e3}}
+    ok("准入: 上市不足 30 天", U_.admit({"instId": "NEW-USDT-SWAP", "quote_vol": 9e9},
+                                    new, min_list_days=30) == "上市不足")
+    ok("准入: 正常币通过", U_.admit({"instId": "BTC-USDT-SWAP", "quote_vol": 9e9},
+                                {"BTC-USDT-SWAP": {"list_ts": 0}}) == "")
+
+    # 3) sync15 引擎：票集 / 门槛 / HTF 双闸门
+    ok("默认引擎是 sync15", S.P["signal_set"] == "sync15")
+    api = FakeApi(latency=0.0)
+    up = api.make_df("AAA-USDT-SWAP", "15m", 300, final="up")
+    f = S.build(up, htf=1.0, htf4=1.0)
+    M, names, need, minv = S._votes_of(f, S.P)
+    ok("sync15 票集是 6 票", M.shape[0] == 6 and names == S.VOTE_NAMES_SYNC, names)
+    ok("sync15 门槛 5/6", (need, minv) == (5, 5), (need, minv))
+    cfg_htf = {**S.P, "htf_mode": "both", "sync15_rsi_max": 100.0,
+               "sync15_rsi_min": 0.0, "hours": (0, 24), "hours_skip": ()}
+    ev_bad = S.evaluate(S.build(up, htf=1.0, htf4=-1.0), cfg_htf)
+    ok("HTF 双闸门: 4H 反向被挡", ev_bad.get("blocked") == "1H/4H不同向", ev_bad.get("blocked"))
+    ev_ok = S.evaluate(f, cfg_htf)
+    ok("HTF 双闸门: 1H+4H 同向放行", ev_ok.get("ok"), ev_ok.get("blocked"))
+
+    # 4) 按币种分组覆盖（profiles 默认空 = 不改行为）
+    cfg = {"m15": {**S.P, "profiles": {"major": {"sync15_need": 6}}}}
+    st = M15.M15Strategy(cfg)
+    ok("profiles: 主流组覆盖 need", st._mc_for("BTC-USDT-SWAP")["sync15_need"] == 6)
+    ok("profiles: 山寨组不覆盖", st._mc_for("XYZ-USDT-SWAP")["sync15_need"] == S.P["sync15_need"])
+
+    # 5) taker 兜底（B 档）
+    class Demo:
+        demo = True
+
+    class Real:
+        demo = False
+
+    ok("taker 兜底: 模拟盘默认开",
+       m15_live._taker_fallback(Demo(), {"taker_fallback": False, "taker_fallback_demo": True}))
+    ok("taker 兜底: 真钱默认关",
+       not m15_live._taker_fallback(Real(), {"taker_fallback": False, "taker_fallback_demo": True}))
+
+
 def main():
     t0 = time.time()
     print("=" * 60)
@@ -1905,6 +1964,7 @@ def main():
     test_strategy()
     test_entry_schedule()
     test_demo_relax()
+    test_sync15_engine()
     print("\n" + "=" * 60)
     print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项，耗时 {time.time()-t0:.1f}s")
     if FAIL:
