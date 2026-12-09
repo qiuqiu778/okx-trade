@@ -1930,6 +1930,17 @@ def test_sync15_engine():
     ok("taker 兜底: 真钱默认关",
        not m15_live._taker_fallback(Real(), {"taker_fallback": False, "taker_fallback_demo": True}))
 
+    # 6) 异常成交剔除（2026-12-09：模拟盘 SPK 数据异常单不进统计）
+    import anomaly
+    trs = [{"inst": "SPK-USDT-SWAP", "pnl": -1348.0, "sl_loss": 27.0, "excluded": True},
+           {"inst": "BTC-USDT-SWAP", "pnl": 20.0, "sl_loss": 27.0}]
+    ok("anomaly.clean 只留正常成交", len(anomaly.clean(trs)) == 1)
+    import watch as W
+    ok("attribution 剔除异常成交", W.attribution(trs)["n"] == 1, W.attribution(trs))
+    import plugins.analysis as AN
+    an = AN.analyze({"trades": trs})
+    ok("analysis 剔除异常成交", an["n"] == 1 and an.get("excluded") == 1, an.get("excluded"))
+
 
 def main():
     t0 = time.time()
