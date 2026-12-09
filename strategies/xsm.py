@@ -56,8 +56,11 @@ class XSMStrategy(Strategy):
     def scan(self, ctx):
         now = int(ctx["now"])
         bar_ts = int(now // 900 * 900 - 900)      # 上一根已收线 15m bar 的起点
-        if time.gmtime(bar_ts).tm_hour != 0:
-            return []                             # 一天只调一次
+        # 首次启用（还没有任何 xsm 处理过的 bar）→ 立刻建一次仓，不用等下一个 00:00Z，
+        # 否则切策略后要空等最多 19 小时才拿到第一笔样本；之后恢复「一天调一次」。
+        bootstrap = not ((ctx.get("st") or {}).get(self.seen_key()) or {})
+        if time.gmtime(bar_ts).tm_hour != 0 and not bootstrap:
+            return []
         pos = ctx.get("pos") or {}
         frames = ctx.get("frames") or {}
         rows = []

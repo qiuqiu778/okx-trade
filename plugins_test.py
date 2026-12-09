@@ -1045,7 +1045,12 @@ def test_xsm():
     ok("做多最强（+5%）", longs and longs[0] == "AAA0-USDT-SWAP", longs)
     ok("做空最弱（-6%）", shorts and shorts[0] == "AAA3-USDT-SWAP", shorts)
     now1 = now0 + 3600
-    ok("非 00 点不调仓", strat.scan({**ctx, "now": now1}) == [])
+    # 已经处理过 bar（state 里 xsm_seen 非空）→ 非 00 点不调仓
+    ctx_seen = {**ctx, "st": {"xsm_seen": {"AAA0-USDT-SWAP": 123}}}
+    ok("非 00 点不调仓", strat.scan({**ctx_seen, "now": now1}) == [])
+    # 首次启用（还没有任何已处理 bar）→ 立刻建一次仓，别等下一个 00:00Z
+    ok("首次启用立刻建仓", len(strat.scan({**ctx, "now": now1})) == 2,
+       len(strat.scan({**ctx, "now": now1})))
     t, why = strat.plan(cands[0], ctx)
     ok("计划：5% 止损 / 10% 止盈 / 10x",
        t and abs(t["sl_pct"] - 0.05) < 1e-9 and abs(t["tp_pct"] - 0.10) < 1e-9

@@ -234,6 +234,9 @@ def check_strategy(r, st):
         return
     p = s.get("params") or {}
     bits = []
+    if p.get("look_h"):                      # xsm（横截面动量）
+        bits.append(f"{int(p['look_h'])}h 排名 · 多空各 {int(p.get('k') or 1)} · "
+                    f"持 {float(p.get('hold_h') or 0):g}h")
     if p.get("need"):
         bits.append(f"门槛 {p.get('min_valid')}/{p.get('need')}")
     if p.get("max_trades_day"):
