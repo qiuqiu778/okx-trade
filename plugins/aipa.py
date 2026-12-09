@@ -31,6 +31,8 @@ SYS = (
     "资金费率判断，不编造，不预测消息面。判断必须结合量能：放量突破比缩量突破可信，"
     "缩量回调是健康回调；价格新高但量能萎缩（量价背离）要降低置信度；"
     "资金费率极端说明多空拥挤，追单要更谨慎。"
+    "如果给了「大盘阶段」：启动/延续才当作趋势在走，末端意味着这段行情多半已经走完——"
+    "不要把最后的顺势当启动追，也不要把刚出现的反转当延续，置信度要降。"
     "输出必须是合法 JSON，不要 markdown 代码块，不要多余文字。"
 )
 
@@ -93,7 +95,70 @@ def _ctx_line(api, iid):
     return " · ".join(bits)
 
 
-def build_prompt(pos, data, cfg, extra=None):
+def market_snippet(data):
+    """从持仓币的 1H/4H K 线估一个「大盘阶段」，比单一 24h 窗口及时。
+
+    样本只有持仓币（≤10 个），所以措辞是「持仓币样本」，不冒充全市场宽度。
+    目的：AI 看盘以前只看单个币的 4H/1H，没有全局阶段，容易在「普涨末端」追多；
+    这里把 4H/1H/24h 三层和位置/量比一起给它。取不到就返回空字符串。
+    """
+    try:
+        from .fast import breadth_phase
+    except Exception:
+        return ""
+    r4, r1, r24, ps, vrs = [], [], [], [], []
+    for d in (data or {}).values():
+        if not isinstance(d, dict):
+            continue
+        df4, df1 = d.get("4H"), d.get("1H")
+        try:
+            if hasattr(df4, "columns") and len(df4) > 7:
+                c = df4["close"].astype(float)
+                r4.append(float(c.iloc[-1] / c.iloc[-2] - 1))
+                r24.append(float(c.iloc[-1] / c.iloc[-7] - 1))
+                hi = float(df4["high"].astype(float).iloc[-6:].max())
+                lo = float(df4["low"].astype(float).iloc[-6:].min())
+                if hi > lo:
+                    ps.append(min(1.0, max(0.0, (float(c.iloc[-1]) - lo) / (hi - lo))))
+        except Exception:
+            pass
+        try:
+            if hasattr(df1, "columns") and len(df1) > 26:
+                c1 = df1["close"].astype(float)
+                r1.append(float(c1.iloc[-1] / c1.iloc[-2] - 1))
+                v = df1["volume"].astype(float)
+                base = float(v.iloc[-25:-1].mean())
+                if base > 0:
+                    vrs.append(float(v.iloc[-1]) / base)
+        except Exception:
+            pass
+    if not r4 or not r1:
+        return ""
+    avg4 = sum(r4) / len(r4)
+    avg1 = sum(r1) / len(r1)
+    avg24 = sum(r24) / len(r24) if r24 else None
+    up4 = sum(1 for x in r4 if x > 0) / len(r4)
+    up1 = sum(1 for x in r1 if x > 0) / len(r1)
+    up24 = (sum(1 for x in r24 if x > 0) / len(r24)) if r24 else None
+    pos = (sum(ps) / len(ps)) if ps else None
+    volr = None
+    if vrs:
+        vrs.sort()
+        volr = vrs[len(vrs) // 2]
+    phase, label = breadth_phase(avg24, up24, avg4, up4, avg1, up1, pos, volr)
+    if phase == "未知":
+        return ""
+    seg = [f"{label}", f"4H {avg4:+.1%}", f"1H {avg1:+.1%}"]
+    if avg24 is not None:
+        seg.append(f"24h {avg24:+.1%}")
+    if pos is not None:
+        seg.append(f"24h区间位置 {pos:.0%}")
+    if volr is not None:
+        seg.append(f"1h量比 {volr:.2f}x")
+    return "（".join([seg[0], " / ".join(seg[1:])]) + "；样本=持仓币）"
+
+
+def build_prompt(pos, data, cfg, extra=None, market=None):
     """组装给模型的 user 消息。pos 是 {inst: 仓位}，data 是 {inst: {bar: df}}。
 
     extra 是 {inst: "24h额 … · 持仓量 … · 资金费率 …"}，由 _ctx_line 取；
@@ -105,6 +170,8 @@ def build_prompt(pos, data, cfg, extra=None):
         f"均价{p.get('avg_px'):.6g} 现价{p.get('mark') or 0:.6g}"
         for iid, p in list(pos.items())[:int(cfg.get("max_pos", 10))])]
     parts.append("K 线每行：月-日 时:分 开 高 低 收 量（量=合约张数，看相对放缩）")
+    if market:
+        parts.append("大盘阶段：" + str(market))
     n15 = int(cfg.get("bars_15m", 24))
     n1h = int(cfg.get("bars_1h", 24))
     n4h = int(cfg.get("bars_4h", 12))
@@ -228,8 +295,8 @@ def eval_shadow(hist, candles_1h, now, horizon_h):
 class Aipa(Plugin):
     name = "aipa"
     order = 60
-    version = "0.1"
-    desc = "AI 价格行为分析（方向概率/见顶），只写 status 不下单"
+    version = "0.2"
+    desc = "AI 价格行为分析（方向概率/见顶/大盘阶段），只写 status 不下单"
 
     # ---------- 单次调用 ----------
     def _run(self, api, pos, st, c):
@@ -262,7 +329,7 @@ class Aipa(Plugin):
                 extra[iid] = _ctx_line(api, iid)
             except Exception:
                 extra[iid] = ""
-        prompt = build_prompt(pos, data, c, extra)
+        prompt = build_prompt(pos, data, c, extra, market_snippet(data))
         t0 = time.time()
         try:
             j = _get(c.get("base_url", "https://api.deepseek.com").rstrip("/")

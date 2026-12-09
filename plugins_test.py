@@ -380,6 +380,84 @@ def test_sense():
     U.invalidate_meta()          # 别把只含两个币的 meta 缓存留给后面的用例
 
 
+# ---------------- 3b) 盘感阶段（24h 滞后 / 末端） ----------------
+def test_sense_phase():
+    print("\n[3b] 盘感阶段：24h 滞后与末端处理")
+    from plugins.fast import breadth_phase
+    ph, lb = breadth_phase(0.03, 0.80, 0.012, 0.85, 0.004, 0.80, 0.70, 1.1)
+    ok("阶段：24h 热 + 4H/1H 同向 → 多头延续", ph == "延续" and lb == "多头延续", (ph, lb))
+    ph, _ = breadth_phase(0.03, 0.80, 0.012, 0.70, -0.005, 0.30, 0.70, 1.0)
+    ok("阶段：24h 还亮但 1H 转跌 → 末端", ph == "末端", ph)
+    ph, _ = breadth_phase(0.03, 0.80, 0.012, 0.70, 0.0, 0.50, 0.95, 1.0)
+    ok("阶段：高位滞涨 → 末端", ph == "末端", ph)
+    ph, _ = breadth_phase(0.03, 0.80, 0.012, 0.70, 0.0, 0.50, 0.70, 0.5)
+    ok("阶段：缩量滞涨 → 末端", ph == "末端", ph)
+    ph, lb = breadth_phase(0.008, 0.55, 0.015, 0.80, 0.004, 0.80, 0.60, 1.0)
+    ok("阶段：4H 转多、24h 尚未发热 → 启动（比 24h 早）",
+       ph == "启动" and lb == "多头启动", (ph, lb))
+    ph, lb = breadth_phase(-0.03, 0.20, -0.012, 0.20, 0.005, 0.70, 0.30, 1.0)
+    ok("阶段：空头对称 → 空头末端", ph == "末端" and lb == "空头末端", (ph, lb))
+    ph, _ = breadth_phase(0.03, 0.80, None, None, None, None, None, None)
+    ok("阶段：没有 4H/1H 数据 → 未知（不猜）", ph == "未知", ph)
+
+    P.reset()
+    P.load({"enabled": ["sense"]}, None, None)
+    late_bull = {"avg24": 0.03, "up_ratio": 0.80, "avg4": 0.011,
+                 "phase": "末端", "phase_label": "多头末端"}
+    v = P.decide(inst="X-USDT-SWAP", side=-1, equity=100, pos={}, state={},
+                 breadth=late_bull)
+    ok("末端：做空不再被「盘感偏多」否决", not v["veto"], v["veto"])
+    v = P.decide(inst="X-USDT-SWAP", side=1, equity=100, pos={}, state={},
+                 breadth=late_bull)
+    ok("末端：顺势做多不追高（×0.5）", (not v["veto"]) and v["size_mult"] == 0.5,
+       (v["veto"], v["size_mult"]))
+    turn = {"avg24": 0.03, "up_ratio": 0.80, "avg4": -0.012,
+            "phase": "中段", "phase_label": "多头中段"}
+    v = P.decide(inst="X-USDT-SWAP", side=-1, equity=100, pos={}, state={},
+                 breadth=turn)
+    ok("24h 偏多但 4H 已转空 → 不拦空单", not v["veto"], v["veto"])
+    v = P.decide(inst="X-USDT-SWAP", side=-1, equity=100, pos={}, state={},
+                 breadth={"avg24": 0.03, "up_ratio": 0.80, "avg4": 0.012,
+                          "phase": "延续", "phase_label": "多头延续"})
+    ok("4H 同向偏多 → 仍拦空单", bool(v["veto"]), v["veto"])
+
+    # breadth() 用已抓好的 frames 算 4H/1H：不能为此多抓 K 线
+    api = FakeApi(ids=["AAA-USDT-SWAP", "BBB-USDT-SWAP", "CCC-USDT-SWAP"],
+                  latency=0.0)
+    P.reset()
+    P.load({"enabled": ["fast"]}, api, None)
+    fast = P.get("fast")
+    frames = fast.fetch_all(api, api.ids)
+    n_c = len([c for c in api.calls if c[0] == "candles"])
+    b = fast.breadth(api=api, ids=set(api.ids), frames=frames)
+    n_c2 = len([c for c in api.calls if c[0] == "candles"])
+    ok("宽度用已抓好的 K 线算 4H/1H（0 额外请求）",
+       b.get("avg4") is not None and b.get("avg1") is not None and n_c2 == n_c,
+       (b.get("avg4"), b.get("avg1"), n_c2 - n_c))
+    ok("宽度带阶段/位置/量比",
+       b.get("phase") in ("启动", "延续", "中段", "末端", "中性")
+       and all(k in b for k in ("pos", "volr", "phase_label")),
+       (b.get("phase"), b.get("pos"), b.get("volr")))
+
+    # pulse 要把阶段和 4H/1H 一起推出去（面板才看得到「末端」）
+    api = FakeApi(ids=["AAA-USDT-SWAP"], latency=0.0)
+    U.invalidate_meta()
+    P.reset()
+    P.load({"enabled": ["fast", "sense"]}, api, None)
+    fast = P.get("fast")
+    fast.candles(api, "AAA-USDT-SWAP", "1H", 200)
+    fast.candles(api, "AAA-USDT-SWAP", "4H", 200)
+    pay = {"equity": 100.0, "max_pos": 10}
+    P.emit("status", payload=pay, state={"pool": ["AAA-USDT-SWAP"]}, api=api,
+           pos={}, equity=100.0, cfg={"max_gross_hi": 18.0, "max_pos": 10}, need=6)
+    p = pay.get("pulse") or {}
+    ok("pulse 带阶段/4H/1H/位置/量比",
+       all(k in p for k in ("phase", "phase_label", "avg4", "avg1", "pos", "volr")),
+       list(p)[:8])
+    ok("pulse 阶段非空", bool(p.get("phase")), p.get("phase"))
+    U.invalidate_meta()          # 别把只含 1 个币的 meta 缓存留给后面的用例
+
+
 # ---------------- 4) radar 插件 ----------------
 def test_radar():
     print("\n[4] radar 插件：漏斗 / 近失 / 告警")
@@ -1221,6 +1299,32 @@ def test_aipa():
        "24h额 12.0M U" in prompt2 and "资金费率" in prompt2, prompt2[:200])
     ok("prompt 要求 reason 提量能", "必须提到量能" in prompt2)
 
+    # 2026-12-09：把「大盘阶段」喂给模型（24h 口径滞后，AI 不能在末端追最后一段）
+    def _df4(n=10):
+        c = [100.0 * (1.005 ** i) for i in range(n)]
+        idx4 = pd.date_range("2026-12-01T00:00:00Z", periods=n, freq="4h")
+        return pd.DataFrame({"open": c, "high": [x * 1.002 for x in c],
+                             "low": [x * 0.998 for x in c], "close": c,
+                             "volume": [100.0] * n}, index=idx4)
+
+    def _df1(n=30):
+        c = [100.0 + 0.01 * i for i in range(n)]
+        c[-1] = c[-2] * 1.003            # 最近 1h 还在涨
+        idx1 = pd.date_range("2026-12-01T00:00:00Z", periods=n, freq="1h")
+        return pd.DataFrame({"open": c, "high": [x * 1.001 for x in c],
+                             "low": [x * 0.999 for x in c], "close": c,
+                             "volume": [100.0] * n}, index=idx1)
+
+    snip = A.market_snippet({"BTC-USDT-SWAP": {"4H": _df4(), "1H": _df1()}})
+    ok("大盘阶段：从持仓 K 线能算出来", bool(snip) and "4H" in snip, snip)
+    ok("大盘阶段：24h 大涨 + 1h 还在涨 → 延续", "延续" in snip, snip)
+    p3 = A.build_prompt(pos, {"BTC-USDT-SWAP": {"15m": df, "1H": df, "4H": df}},
+                        {"max_pos": 10, "bars_15m": 4, "bars_1h": 2, "bars_4h": 2},
+                        None, market=snip)
+    ok("prompt 带大盘阶段行", "大盘阶段：" in p3 and "延续" in p3, p3[:200])
+    ok("没有 K 线时大盘阶段留空（不编）", A.market_snippet({}) == "")
+    ok("system 提示词要求区分启动/末端", "末端" in A.SYS)
+
     class CtxApi:
         def public(self, path, params=None):
             if "ticker" in path:
@@ -1996,6 +2100,7 @@ def main():
     test_fast()
     test_think()
     test_sense()
+    test_sense_phase()
     test_radar()
     test_analysis()
     test_isolation()

@@ -6,11 +6,19 @@
 原来的方向控制只有 think 的「同向最多 4 仓」：它只数数量，不看大盘方向——
 普跌里照样能堆 4 个多单，而普涨里做空恰恰是被反弹打爆的主因。现在拆开：
   1. 同向数量上限去掉（`think.max_same_side = 0` 表示不限）
-  2. 方向改由本插件按「盘感」裁决：
-     强多头（24h 平均 ≥ +1.2% 且上涨占比 ≥ 60%）→ 不做空
-     强空头（24h 平均 ≤ -1.2% 且上涨占比 ≤ 40%）→ 不做多
+  2. 方向改由本插件按「盘感」裁决（2026-12-09 加入阶段判断）：
+     强多头（24h 平均 ≥ +1.2% 且上涨占比 ≥ 60% 且 **4H 同向**）→ 不做空
+     强空头（24h 平均 ≤ -1.2% 且上涨占比 ≤ 40% 且 **4H 同向**）→ 不做多
      轻度逆盘感（方向与 24h 平均相反且 |平均| ≥ 0.4%）→ 仓位 ×0.5，不否决
+     阶段=末端（24h 已大涨/大跌但 1H 转弱、高位滞涨或缩量）→ 收回 24h 的方向否决权：
+       顺势单不追高（×0.5），逆势单放行（可能是反转起点）
      其余 → 1.0
+
+  **为什么加阶段**：24h 是固定回溯窗口，行情走完还要亮很久。回测 data/ 12 币 2 年
+  1H 数据（phase_lab.py）：老口径报「普涨」的时段里 65% 的时间 4H 动能已不在普涨；
+  4H 动能结束后老口径还亮中位 6h / P75 14h / 最长 48h；老口径首次点亮时价格已在
+  24h 区间 80% 位置。指标本身对未来 6h 收益几乎没预测力（普涨时 +0.04%、上涨占比 47%），
+  所以它只当「别逆势重仓」的护栏，不当择时。
   3. `status.pulse` 推送两个指数和它们的组成指标，手机「盘感面板」直接显示
 
 两个指数的口径（都能用已有数据算出来，不额外加请求）：
@@ -37,10 +45,20 @@ def _tanh(x):
         return 0.0
 
 
-def sense_score(avg24=0.0, up_ratio=0.5, scale=0.015):
-    """0-100 盘感指数：50 中性。两个分量各占一半，避免单指标极端值主导。"""
-    drift = _tanh(float(avg24 or 0.0) / float(scale or 0.015))
-    breadth = 2.0 * float(up_ratio or 0.5) - 1.0
+def sense_score(avg24=0.0, up_ratio=0.5, scale=0.015, avg4=None, up4=None):
+    """0-100 盘感指数：50 中性。
+
+    2026-12-09 起主方向改用 4H（占 65%），24h 只做背景（35%）：24h 是固定回溯窗口，
+    行情走完后还要亮很久，单用它指数会「慢半拍」。没有 4H 数据时退回老公式，
+    保证数据缺失时行为不变。
+    """
+    drift24 = _tanh(float(avg24 or 0.0) / float(scale or 0.015))
+    breadth24 = 2.0 * float(up_ratio or 0.5) - 1.0
+    if avg4 is None:
+        return round(50.0 + 50.0 * (0.5 * drift24 + 0.5 * breadth24), 1)
+    drift = 0.65 * _tanh(float(avg4 or 0.0) / float(scale or 0.015)) + 0.35 * drift24
+    breadth = (0.6 * (2.0 * float(up4 if up4 is not None else up_ratio) - 1.0)
+               + 0.4 * breadth24)
     return round(50.0 + 50.0 * (0.5 * drift + 0.5 * breadth), 1)
 
 
@@ -72,8 +90,8 @@ def pos_index_of(exposure, equity, gross_mult=18.0, slots=0, max_pos=10,
 class Sense(Plugin):
     name = "sense"
     order = 25
-    version = "1.0"
-    desc = "盘感指数 / 仓位指数（0-100）+ 多空方向跟大盘配合"
+    version = "1.1"
+    desc = "盘感指数 / 仓位指数（0-100）+ 阶段感知的多空配合"
 
     def __init__(self, cfg=None):
         super().__init__(cfg)
@@ -82,6 +100,15 @@ class Sense(Plugin):
 
     # ---------- 开单裁决：方向跟盘感 ----------
     def on_decide(self, side=0, breadth=None, **kw):
+        """盘感只做「别逆势重仓」的护栏，不做择时。
+
+        2026-12-09 用户报「普涨显示出来时行情已经结束」：24h 固定窗口的回溯性导致
+        标签过期（回测 2 年 12 币：老口径报普涨的时段里 65% 时间 4H 已不在普涨；
+        4H 动能结束后老口径还亮中位 6h / P75 14h / 最长 48h）。所以：
+          - 硬否决（不做逆势）只在 24h 与 4H **同向**时生效；
+          - 阶段=末端时不再否决逆势单，顺势单改为降仓（不追高）；
+          - 数据缺失（没有 4H 层）时退回老口径，行为不变。
+        """
         c = self.cfg
         if not breadth or not side:
             return {}
@@ -90,26 +117,55 @@ class Sense(Plugin):
             up = float(breadth.get("up_ratio") or 0.5)
         except (TypeError, ValueError):
             return {}
+        try:
+            avg4 = (float(breadth["avg4"])
+                    if breadth.get("avg4") is not None else None)
+        except (KeyError, TypeError, ValueError):
+            avg4 = None
         side = int(side)
+        out = {"reasons": []}
+        phase = str(breadth.get("phase") or "未知")
+        label = str(breadth.get("phase_label") or phase)
+
+        # 末端：24h 标签开始过期，收回它的方向否决权
+        if phase == "末端":
+            late_scale = float(c.get("late_trend_scale", 0.5))
+            follow = (side > 0 and avg > 0) or (side < 0 and avg < 0)
+            if follow:
+                if 0 < late_scale < 1:
+                    out["size_mult"] = late_scale
+                    out["reasons"].append(
+                        f"{label}（24h {avg:+.2%}）：顺势单不追高 → 仓位 ×{late_scale:g}")
+                    self.count("scale_late_trend")
+            else:
+                out["reasons"].append(f"{label}：不再按 24h 方向否决逆势单")
+                self.count("pass_late_counter")
+            return out
+
         bull_avg = float(c.get("bull_avg24", 0.012))
         bull_up = float(c.get("bull_up", 0.60))
         bear_avg = float(c.get("bear_avg24", -0.012))
         bear_up = float(c.get("bear_up", 0.40))
         mild_avg = float(c.get("mild_avg24", 0.004))
-        out = {"reasons": []}
+        # 4H 必须同向才算「趋势确认」；拿不到 4H 时按老口径（不因为缺数据就不拦）
+        same4_up = avg4 is None or avg4 > 0
+        same4_dn = avg4 is None or avg4 < 0
 
-        if avg >= bull_avg and up >= bull_up and side < 0:
+        if avg >= bull_avg and up >= bull_up and side < 0 and same4_up:
             self.count("veto_bull_short")
-            out["veto"] = (f"盘感偏多（24h 平均 {avg:+.2%} / 上涨 {up:.0%}）"
-                           f"→ 不做空")
+            out["veto"] = (f"盘感偏多（24h 平均 {avg:+.2%} / 上涨 {up:.0%}"
+                           + (f" / 4H {avg4:+.2%}" if avg4 is not None else "")
+                           + "）→ 不做空")
             return out
-        if avg <= bear_avg and up <= bear_up and side > 0:
+        if avg <= bear_avg and up <= bear_up and side > 0 and same4_dn:
             self.count("veto_bear_long")
-            out["veto"] = (f"盘感偏空（24h 平均 {avg:+.2%} / 上涨 {up:.0%}）"
-                           f"→ 不做多")
+            out["veto"] = (f"盘感偏空（24h 平均 {avg:+.2%} / 上涨 {up:.0%}"
+                           + (f" / 4H {avg4:+.2%}" if avg4 is not None else "")
+                           + "）→ 不做多")
             return out
-        # 轻度逆盘感：不否决，只打折
-        if (side < 0 and avg >= mild_avg) or (side > 0 and avg <= -mild_avg):
+        # 轻度逆盘感：不否决，只打折（4H 已反向时不打折，那可能是转折）
+        same4 = avg4 is None or (avg4 >= 0) == (avg >= 0)
+        if same4 and ((side < 0 and avg >= mild_avg) or (side > 0 and avg <= -mild_avg)):
             mult = float(c.get("mild_scale", 0.5))
             if 0 < mult < 1:
                 out["size_mult"] = mult
@@ -137,17 +193,38 @@ class Sense(Plugin):
         short_n = len(pos) - long_n
         long_gross, short_gross = self._gross_by_side(pos, api)
         slots = len(pos)
-        sense = sense_score(breadth.get("avg24"), breadth.get("up_ratio"))
+        sense = sense_score(breadth.get("avg24"), breadth.get("up_ratio"),
+                            avg4=breadth.get("avg4"), up4=breadth.get("up4"))
         pidx = pos_index_of(exposure, eq, gross_mult, slots, max_pos)
         cap = round(eq * gross_mult, 4)
+        phase = breadth.get("phase") or "未知"
+        phase_label = breadth.get("phase_label") or phase
+        base_label = sense_label(sense)
+        # 面板标签：方向 + 阶段（「偏多·多头末端」比单说「偏多」诚实，也解释为什么不再拦空单）
+        if phase in ("启动", "延续", "中段", "末端"):
+            dir_txt = "偏多" if phase_label.startswith("多头") else "偏空"
+            pulse_label = f"{dir_txt}·{phase}"
+        else:
+            pulse_label = base_label
+
+        def _rnd(x, nd=5):
+            return None if x is None else round(float(x), nd)
 
         pulse = {
             "sense": sense,
-            "sense_label": sense_label(sense),
+            "sense_label": pulse_label,
             "pos_index": pidx,
             "regime": breadth.get("regime") or "中性",
+            "phase": phase,
+            "phase_label": phase_label,
             "avg24": round(float(breadth.get("avg24") or 0.0), 5),
             "up_ratio": round(float(breadth.get("up_ratio") or 0.0), 4),
+            "avg4": _rnd(breadth.get("avg4")),
+            "up4": _rnd(breadth.get("up4"), 4),
+            "avg1": _rnd(breadth.get("avg1")),
+            "up1": _rnd(breadth.get("up1"), 4),
+            "pos": _rnd(breadth.get("pos"), 4),
+            "volr": _rnd(breadth.get("volr"), 3),
             "n": int(breadth.get("n") or 0),
             "exposure": round(exposure, 4) if exp_ok else None,
             "exposure_pct": (round(exposure / eq, 4) if exp_ok and eq > 0 else None),

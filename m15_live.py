@@ -60,6 +60,14 @@ def _log(log, msg):
     (log or T.log)(msg)
 
 
+def _pct(x, nd=1):
+    """日志里的百分比：缺数据显示「—」，不写 0.00% 冒充数据。"""
+    try:
+        return f"{float(x):+.{nd}%}"
+    except (TypeError, ValueError):
+        return "—"
+
+
 # ---------------- 更高周期方向 ----------------
 def _dirs(api, iid):
     d1 = api.candles(iid, "1H", 200)
@@ -98,12 +106,21 @@ def _dirs_of(frames_row):
 
 
 # ---------------- 大盘宽度 ----------------
-def _breadth(api, ids, fast=None):
-    """一次 tickers 请求算大盘状态；fast 没加载时也走同一条路（只是多 1 次请求）。"""
+def _breadth(api, ids, fast=None, frames=None):
+    """一次 tickers 请求算大盘状态；fast 没加载时也走同一条路（只是多 1 次请求）。
+
+    frames 是已经抓好（或命中缓存）的 15m/1H/4H K 线：传进来后盘感会顺带算
+    4H/1H 两层和「启动/延续/末端」阶段，**不发额外请求**；没传就只给 24h 老口径，
+    阶段标「未知」（调用方会退回老规则，不猜）。
+    """
     if fast is not None:
-        return fast.breadth(ids=ids)
+        try:
+            return fast.breadth(ids=ids, frames=frames)
+        except TypeError:                     # 老版本 fast：没有 frames 参数
+            return fast.breadth(ids=ids)
     rows = api.public("/api/v5/market/tickers", {"instType": "SWAP"}) or []
     rets = {}
+    poss = []
     for t in rows:
         iid = t.get("instId", "")
         if iid not in ids:
@@ -114,8 +131,17 @@ def _breadth(api, ids, fast=None):
             continue
         if last > 0 and op > 0:
             rets[iid] = last / op - 1
+            try:
+                hi, lo = float(t.get("high24h") or 0), float(t.get("low24h") or 0)
+                if hi > lo:
+                    poss.append(min(1.0, max(0.0, (last - lo) / (hi - lo))))
+            except (TypeError, ValueError):
+                pass
+    empty = {"avg24": 0.0, "up_ratio": 0.5, "n": 0, "regime": "中性", "rets": {},
+             "avg4": None, "up4": None, "avg1": None, "up1": None,
+             "pos": None, "volr": None, "phase": "未知", "phase_label": "未知"}
     if not rets:
-        return {"avg24": 0.0, "up_ratio": 0.5, "n": 0, "regime": "中性", "rets": {}}
+        return empty
     avg = sum(rets.values()) / len(rets)
     up = sum(1 for x in rets.values() if x > 0) / len(rets)
     regime = "中性"
@@ -123,7 +149,10 @@ def _breadth(api, ids, fast=None):
         regime = "普涨"
     elif avg <= -0.025 and up <= 0.35:
         regime = "普跌"
-    return {"avg24": avg, "up_ratio": up, "n": len(rets), "regime": regime, "rets": rets}
+    return {"avg24": avg, "up_ratio": up, "n": len(rets), "regime": regime,
+            "rets": rets, "avg4": None, "up4": None, "avg1": None, "up1": None,
+            "pos": (sum(poss) / len(poss)) if poss else None, "volr": None,
+            "phase": "未知", "phase_label": "未知"}
 
 
 # ---------------- 平仓 / 挂单 ----------------
@@ -1084,8 +1113,18 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True):
         _log(log, "  池子为空")
         return {"opened": 0, "closed": closed, "slots": slots}
 
-    # 大盘宽度：1 次 tickers。既给决策插件用（震荡市提门槛），也给日志。
-    breadth = _breadth(api, set(ids), fast)
+    # 并行抓 K 线（fast 插件）；一次拿全 15m/1H/4H
+    t0 = time.time()
+    frames = _load_frames(api, ids, fast)
+    dt = time.time() - t0
+    if fast is not None:
+        _log(log, f"  并行取数 {len(ids)} 币 × 3 周期：{dt*1000:.0f} ms"
+                  f"（缓存命中 {fast.cache.hit} / 未命中 {fast.cache.miss}）")
+
+    # 大盘宽度：1 次 tickers + 上面已经抓好、缓存里的 1H/4H（0 额外请求）。
+    # 必须放在 K 线之后：只靠 24h 是固定回溯窗口，行情走完还会亮很久
+    # （2026-12-09 用户报障；回测数据见 plugins/fast.py 的 breadth_phase 注释）。
+    breadth = _breadth(api, set(ids), fast, frames)
     need = 0
     if strat is not None:
         try:
@@ -1096,15 +1135,8 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True):
             _log(log, f"  策略调参异常 {type(e).__name__}: {e}")
         need = int(getattr(strat, "mc", {}).get("need") or 0)
     _log(log, f"  扫 {len(ids)} 个币的 {strat.label if strat else '（无策略）'} 信号"
-              f"（大盘 {breadth['regime']}）")
-
-    # 并行抓 K 线（fast 插件）；一次拿全 15m/1H/4H
-    t0 = time.time()
-    frames = _load_frames(api, ids, fast)
-    dt = time.time() - t0
-    if fast is not None:
-        _log(log, f"  并行取数 {len(ids)} 币 × 3 周期：{dt*1000:.0f} ms"
-                  f"（缓存命中 {fast.cache.hit} / 未命中 {fast.cache.miss}）")
+              f"（大盘 {breadth['regime']} / {breadth.get('phase_label') or '阶段未知'}"
+              f" 4H {_pct(breadth.get('avg4'))} 1H {_pct(breadth.get('avg1'))}）")
 
     ctx = {"ids": ids, "frames": frames, "meta": meta, "pos": pos,
            "equity": equity, "breadth": breadth, "now": now, "st": st,
@@ -1503,14 +1535,15 @@ def scan_signals(api, cfg, send=False, log=None):
     meta = fast.meta(api) if fast is not None else U.swap_meta(api)
     pool, _ = T.get_pool(api, cfg, st)
     pool = [i for i in pool if i in meta]
-    breadth = _breadth(api, set(pool), fast)
+    frames = _load_frames(api, pool, fast)
+    breadth = _breadth(api, set(pool), fast, frames)
     need, why = P.need(int(mc["need"]), breadth)
     if need != int(mc["need"]):
         _log(log, f"决策插件调整门槛：{int(mc['need'])} → {need}/7（{'；'.join(why)}）")
     mc = {**mc, "need": need}
     _log(log, f"扫描 {len(pool)} 个币的 15m 共振信号（门槛 {need}/7，"
-              f"大盘 {breadth['regime']} {breadth['avg24']:+.2%}）")
-    frames = _load_frames(api, pool, fast)
+              f"大盘 {breadth['regime']} {breadth['avg24']:+.2%} / "
+              f"{breadth.get('phase_label') or '阶段未知'}）")
     hits = 0
     for iid in pool:
         row = frames.get(iid) or {}
