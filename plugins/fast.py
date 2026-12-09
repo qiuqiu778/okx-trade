@@ -67,6 +67,26 @@ def _range_pos(df, n=24):
         return None
 
 
+def _robust_mean(xs, clip=None):
+    """跨币收益的稳健均值：先按 ±clip 截尾，再去掉两端 10%，防 1~2 个币的异常 K 线。
+
+    2026-12-09 线上实测：4H 平均涨幅一度算出 +25.9%（正常应是 0.x%）——池子里
+    有币在换合约乘数/新上市首日出现 bar 间价格跳变，单个币 +900% 就能把 37 个币的
+    算术均值拉到 +25%，盘感阶段会被直接带偏。截尾 + 切尾后单个异常币几乎不影响方向。
+    """
+    if not xs:
+        return None
+    v = sorted(float(x) for x in xs)
+    if clip is not None:
+        c = float(clip)
+        v = sorted(max(-c, min(c, x)) for x in v)
+    n = len(v)
+    k = int(n * 0.1)
+    if n - 2 * k >= 3:
+        v = v[k:n - k]
+    return sum(v) / len(v) if v else None
+
+
 def _vol_ratio(df, n=24):
     """最后一根 bar 的量 / 前 n 根均量：>1 放量，<0.65 缩量。"""
     try:
@@ -394,7 +414,7 @@ class Fast(Plugin):
                     "rets": {}, "avg4": None, "up4": None, "avg1": None,
                     "up1": None, "pos": None, "volr": None,
                     "phase": "未知", "phase_label": "未知", "short_n": 0}
-        avg = sum(rets.values()) / len(rets)
+        avg = _robust_mean(rets.values(), clip=0.5) or 0.0
         up = sum(1 for x in rets.values() if x > 0) / len(rets)
         regime = "中性"
         if avg >= 0.025 and up >= 0.65:
@@ -408,9 +428,9 @@ class Fast(Plugin):
         d4 = self._dfs(iids, "4H", 200, frames)
         r1 = [x for x in (_ret_of(df, 1) for df in d1.values()) if x is not None]
         r4 = [x for x in (_ret_of(df, 1) for df in d4.values()) if x is not None]
-        avg1 = (sum(r1) / len(r1)) if len(r1) >= need_n else None
+        avg1 = _robust_mean(r1, clip=0.10) if len(r1) >= need_n else None
         up1 = (sum(1 for x in r1 if x > 0) / len(r1)) if avg1 is not None else None
-        avg4 = (sum(r4) / len(r4)) if len(r4) >= need_n else None
+        avg4 = _robust_mean(r4, clip=0.25) if len(r4) >= need_n else None
         up4 = (sum(1 for x in r4 if x > 0) / len(r4)) if avg4 is not None else None
         vrs = [x for x in (_vol_ratio(df) for df in d1.values()) if x is not None]
         volr = None

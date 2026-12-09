@@ -434,6 +434,14 @@ def test_sense_phase():
     ok("宽度用已抓好的 K 线算 4H/1H（0 额外请求）",
        b.get("avg4") is not None and b.get("avg1") is not None and n_c2 == n_c,
        (b.get("avg4"), b.get("avg1"), n_c2 - n_c))
+    from plugins.fast import _robust_mean
+    ok("稳健均值：单个 +900% 异常币不影响方向",
+       abs(_robust_mean([0.001] * 20 + [0.002] * 16 + [9.0], 0.25) - 0.0015) < 0.002,
+       _robust_mean([0.001] * 20 + [0.002] * 16 + [9.0], 0.25))
+    ok("稳健均值：单个 -90% 分裂异常币不把大盘判成普跌",
+       abs(_robust_mean([-0.9] + [0.0] * 36, 0.5)) < 1e-9,
+       _robust_mean([-0.9] + [0.0] * 36, 0.5))
+
     ok("宽度带阶段/位置/量比",
        b.get("phase") in ("启动", "延续", "中段", "末端", "中性")
        and all(k in b for k in ("pos", "volr", "phase_label")),
