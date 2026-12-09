@@ -1,0 +1,102 @@
+name: reset-breaker
+
+# 手动清熔断 + 剔除异常成交（2026-12-09）。
+# 场景：模拟盘出现一笔信号异常成交（SPK 价格/撮合异常），亏掉 20% 权益把回撤打到
+# 30% 熔断。这类亏损不是策略证据：清掉熔断起点（hwm/day_start 重置为当前权益），
+# 同时把那笔成交标成 excluded，之后 think/归因/统计都不再把它算进去。
+#
+# 用法：Actions 页面 Run workflow（或 gh workflow run reset_breaker.yml）。
+# 注意：如果 watch 正在跑，请先取消 watch，再跑本流程，最后重新触发 watch——
+# 否则正在跑的 watch 结束时会把旧的 state 缓存写回去。
+
+on:
+  workflow_dispatch:
+    inputs:
+      exclude_inst:
+        description: 要剔除的异常成交 instId（留空 = 不剔除）
+        required: false
+        default: "SPK-USDT-SWAP"
+      note:
+        description: 写进 anomaly 的原因
+        required: false
+        default: "模拟盘信号异常（价格/撮合数据异常，非策略亏损）"
+
+permissions:
+  actions: write
+  contents: write
+
+jobs:
+  reset:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装依赖
+        run: pip install -q -r requirements.txt
+
+      - name: 恢复风控状态
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: state.json
+          key: state-reset-${{ github.run_id }}
+          restore-keys: state-
+
+      - name: 清熔断 + 剔除异常成交
+        env:
+          OKX_API_KEY: ${{ secrets.OKX_API_KEY }}
+          OKX_SECRET_KEY: ${{ secrets.OKX_SECRET_KEY }}
+          OKX_PASSPHRASE: ${{ secrets.OKX_PASSPHRASE }}
+          OKX_DEMO: ${{ vars.OKX_DEMO || '0' }}
+          EXCLUDE_INST: ${{ inputs.exclude_inst }}
+          NOTE: ${{ inputs.note }}
+        run: |
+          python - <<'PY'
+          import json, os, time
+          from datetime import datetime, timezone
+          from okx import Okx
+
+          path = "state.json"
+          st = json.load(open(path)) if os.path.exists(path) else {}
+          try:
+              eq = float(Okx().balance_usdt())
+          except Exception as e:
+              eq = float(st.get("equity_ref") or 0)
+              print(f"取权益失败({type(e).__name__}: {e})，用 state 里记的 {eq}")
+
+          old_hwm = float(st.get("hwm") or 0)
+          old_day = float(st.get("day_start") or 0)
+          st["equity_ref"] = eq
+          if eq > 0:
+              st["hwm"] = eq
+              st["day_start"] = eq
+          st["day"] = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+          st["halted"] = ""
+
+          inst = (os.getenv("EXCLUDE_INST") or "").strip()
+          n_excl = 0
+          if inst:
+              for t in st.get("trades") or []:
+                  if t.get("inst") == inst and not t.get("excluded"):
+                      t["excluded"] = True
+                      t["exclude_why"] = os.getenv("NOTE") or "模拟盘信号异常"
+                      n_excl += 1
+              st.setdefault("anomaly", []).append({
+                  "inst": inst, "why": os.getenv("NOTE") or "模拟盘信号异常",
+                  "t": int(time.time()), "equity": eq})
+
+          json.dump(st, open(path, "w"), ensure_ascii=False, indent=2)
+          print(f"清熔断：hwm {old_hwm:.2f} → {eq:.2f}，day_start {old_day:.2f} → {eq:.2f}，"
+                f"剔除异常成交 {n_excl} 笔")
+          PY
+
+      - name: 保存状态
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: state-reset-${{ github.run_id }}
