@@ -63,6 +63,41 @@ STOCK = {
 
 # 名单版本：加品种后要 +1，池子缓存签名里带着它，否则当天沿用老池子、新规则不生效
 LIST_VERSION = 3
+# 准入规则版本（流动性下限 / 上市时长 / 黑名单）：规则变了也要重建池子，
+# 否则当天继续用按老规则选的币（2026-12-09 加）。
+ADMIT_VERSION = 1
+
+
+def admit(row, meta, min_quote_vol=0.0, min_list_days=0.0, block=(), now=None):
+    """单币准入检查（2026-12-09：「什么币满足信号都开」的补丁）。
+
+    返回空字符串 = 通过；否则返回被拒原因，写进池子日志和雷达归因。
+      * block：币种黑名单（instId 或 base 都行，例如 "BTCUSDT"/"BTC"）
+      * min_quote_vol：24h 成交额下限（USDT），薄盘币市价止损会滑点吃穿止损
+      * min_list_days：上市天数下限——新币前 30 天没有足够历史，指标全在拟合初期噪音
+    拿不到 listTime 的品种（老接口）跳过上市时长检查，不误杀。
+    """
+    iid = str(row.get("instId") or "")
+    base = iid.split("-")[0].upper()
+    blocks = {str(b).upper() for b in (block or ())}
+    if iid in blocks or base in blocks:
+        return "黑名单"
+    try:
+        qv = float(row.get("quote_vol") or 0.0)
+    except (TypeError, ValueError):
+        qv = 0.0
+    if min_quote_vol and qv < float(min_quote_vol):
+        return "流动性不足"
+    if min_list_days:
+        try:
+            ts = float((meta.get(iid) or {}).get("list_ts") or 0.0)
+        except (TypeError, ValueError):
+            ts = 0.0
+        if ts > 0:
+            age_d = ((time.time() * 1000.0 if now is None else float(now)) - ts) / 86400e3
+            if age_d < float(min_list_days):
+                return "上市不足"
+    return ""
 
 
 # 主流币：市值和流动性前几档
@@ -106,6 +141,8 @@ def swap_meta(api, ttl=300):
                 "minSz": float(d["minSz"]),
                 "tickSz": float(d["tickSz"]),
                 "maxLev": float(d.get("lever") or 100),
+                # 上市时间（ms）：准入规则「上市不足 N 天」用；老接口没这个字段时给 0
+                "list_ts": int(float(d.get("listTime") or 0)),
             }
         except (KeyError, ValueError):
             continue
@@ -143,8 +180,9 @@ def rank_by_volume(api, meta):
     return rows
 
 
-def pick_pool(api, n_major=4, n_alt=6, allow=("crypto", "commodity")):
-    """按 4 主流 + 6 山寨 组池，各自取成交额最大的。"""
+def pick_pool(api, n_major=4, n_alt=6, allow=("crypto", "commodity"),
+              min_quote_vol=0.0, min_list_days=0.0, block=()):
+    """按 4 主流 + 6 山寨 组池，各自取成交额最大的（含币种准入，2026-12-09）。"""
     meta = swap_meta(api)
     ranked = rank_by_volume(api, meta)
     majors, alts, dropped = [], [], {}
@@ -153,12 +191,18 @@ def pick_pool(api, n_major=4, n_alt=6, allow=("crypto", "commodity")):
         if c not in allow:
             dropped[c] = dropped.get(c, 0) + 1
             continue
+        why = admit(r, meta, min_quote_vol=min_quote_vol,
+                    min_list_days=min_list_days, block=block)
+        if why:
+            dropped[why] = dropped.get(why, 0) + 1
+            continue
         (majors if is_major(r["instId"]) else alts).append(r)
     picked = majors[:n_major] + alts[:n_alt]
     return picked, meta, dropped
 
 
-def universe(api, n=50, allow=("crypto", "commodity"), min_max_lev=0.0):
+def universe(api, n=50, allow=("crypto", "commodity"), min_max_lev=0.0,
+             min_quote_vol=0.0, min_list_days=0.0, block=()):
     """全市场 USDT 永续，按成交额排序，只留 allow 里的类别。
 
     min_max_lev > 0 时再把「合约最大杠杆低于这个值」的品种剔掉：
@@ -177,6 +221,11 @@ def universe(api, n=50, allow=("crypto", "commodity"), min_max_lev=0.0):
         lev = float((meta.get(r["instId"]) or {}).get("maxLev") or 0)
         if min_max_lev > 0 and lev < min_max_lev:
             dropped["低杠杆"] = dropped.get("低杠杆", 0) + 1
+            continue
+        why = admit(r, meta, min_quote_vol=min_quote_vol,
+                    min_list_days=min_list_days, block=block)
+        if why:
+            dropped[why] = dropped.get(why, 0) + 1
             continue
         seen.append(r)
     return seen[:n], meta, dropped
