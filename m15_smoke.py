@@ -417,7 +417,9 @@ def main():
           m15_live._side_cool(T.load_state(), -1, NOW, _mc) is None)
 
     print("\n16) 满仓「弱仓让位」：旧仓 TP+SL 齐全才换，AI 保护的不换")
-    cfg_swap = {**cfg, "max_pos": 1}
+    # 2026-12-09：换仓默认关了（样本全亏），这个场景显式打开来测规则本身。
+    cfg_swap = {**cfg, "max_pos": 1,
+                "m15": {**cfg["m15"], "swap_enabled_demo": True}}
 
     class CheapOkx(FakeOkx):
         """让 SOL 也报 0.115（FakeOkx 里非 ARB 都按 46000 报价，最小下单额过不了风控）。"""
@@ -437,7 +439,7 @@ def main():
                                       "side": "long", "score": 5.0, "hits": 5}})
     S.evaluate = lambda f, c: canned_signal(1, score=6.0)
     api16 = CheapOkx()
-    api16.demo = True                        # 模拟盘：swap_enabled_demo 默认开
+    api16.demo = True                        # 模拟盘 + 场景内显式打开换仓
     api16.pos["ARB-USDT-SWAP"] = {"instId": "ARB-USDT-SWAP", "pos": "5",
                                   "posSide": "net", "side": "long",
                                   "avgPx": f"{PRICE}", "markPx": f"{PRICE}",
