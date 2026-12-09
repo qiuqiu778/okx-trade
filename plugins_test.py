@@ -1136,19 +1136,24 @@ def test_xsm():
     # 已经处理过 bar（state 里 xsm_seen 非空）→ 非 00 点不调仓
     ctx_seen = {**ctx, "st": {"xsm_seen": {"AAA0-USDT-SWAP": 123}}}
     ok("非 00 点不调仓", strat.scan({**ctx_seen, "now": now1}) == [])
-    # 空仓整点补位（2026-12-09 用户要求）：有空格 + 整点 bar → 补 1 多 1 空
+    # 空仓补位（2026-12-09 用户要求）：有空格 → 补 1 多 1 空
+    # 2026-12-10：补位从「整点」改成「每根 15m K 收线一次」——<15 分钟看到的是同一份
+    # 36h 排名，多扫没新信息；每小时一次太慢（空窗最多 60 分钟）。
     now_fill = int(pd.Timestamp("2026-12-09T01:16:00Z").timestamp())   # bar 01:00 已收线
     ctx_fill = {**ctx_seen, "cfg": {"m15": {"risk_pct": 0.004}, "max_pos": 10}}
     cf = strat.scan({**ctx_fill, "now": now_fill})
-    ok("有空格、整点 → 补 1 多 1 空",
+    ok("有空格 → 补 1 多 1 空",
        len(cf) == 2 and sorted(int(c["side"]) for c in cf) == [-1, 1],
        [int(c["side"]) for c in cf])
     ok("补位也带 24h 止损止盈",
        all(c.get("ev", {}).get("valid") == 1 for c in cf), cf[:1])
-    now_off = int(pd.Timestamp("2026-12-09T01:31:00Z").timestamp())    # bar 01:15，非整点
-    ok("非整点不补位", strat.scan({**ctx_fill, "now": now_off}) == [])
+    ok("补位间隔默认 15 分钟（每根 15m K 一次）",
+       int(strat.params().get("refill_min") or 0) == 15, strat.params())
+    now_next = int(pd.Timestamp("2026-12-09T01:31:00Z").timestamp())    # bar 01:15 收线
+    ok("下一根 15m K 收线也补位（不再等整点）",
+       len(strat.scan({**ctx_fill, "now": now_next})) == 2)
     ctx_off = {**ctx_fill, "cfg": {**ctx_fill["cfg"], "xsm": {"refill": False}}}
-    ok("XSM_REFILL=0 时整点也不补", strat.scan({**ctx_off, "now": now_fill}) == [])
+    ok("XSM_REFILL=0 时不补位", strat.scan({**ctx_off, "now": now_fill}) == [])
     ctx_full = {**ctx_fill, "pos": {f"ZZZ{i}-USDT-SWAP": {"pos": 1} for i in range(10)}}
     ok("名额已满不扫", strat.scan({**ctx_full, "now": now_fill}) == [])
     # 只剩 1 个名额：补「多空张数少」的那边（9 个多单 → 只补空）

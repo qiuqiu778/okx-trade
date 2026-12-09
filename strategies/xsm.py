@@ -47,8 +47,14 @@ HOLD_BARS = 96       # 96 × 15m = 24h
 SL_PCT = 0.05        # 价格止损 5%（10x 下 = 50% 保证金）
 TP_R = 2.0           # 止盈 = 2R
 LEV = 10
-REFILL = True        # 有空格时整点补位（用户 2026-12-09 要求；XSM_REFILL=0 关掉）
-REFILL_MIN = 60      # 补位检查间隔（分钟，按 15m bar 对齐）
+REFILL = True        # 有空格时补位（用户 2026-12-09 要求；XSM_REFILL=0 关掉）
+# 补位检查间隔（分钟，按 15m bar 对齐，最小 15）。
+# 2026-12-10 用户问「空了 5 分钟扫一次、3 次一根 15m K 怎么样」：信号（36h 排名、
+# 1H/15m 收盘数据）每根 15m K 才更新一次，同一根 K 内多扫两次看到的是同一份排名，
+# 只多出「挂单失败重试 / 止损中途平掉后补位」这点收益，却要多承担重复进场风险。
+# 真正卡补位速度的是「只看整点」= 最多等 60 分钟；改成每根 15m K 收线看一次
+# （REFILL_MIN=15）后空窗最多 15 分钟，且一根 K 只进一次，不会重复开。
+REFILL_MIN = 15
 
 
 def _rnd_down(x, step):
@@ -85,7 +91,7 @@ class XSMStrategy(Strategy):
         # 否则切策略后要空等最多 19 小时才拿到第一笔样本；之后恢复「一天调一次」。
         bootstrap = not (st.get(self.seen_key()) or {})
         daily = time.gmtime(bar_ts).tm_hour == 0
-        # 空仓补位：整点 bar 上、还有空名额时才扫，每次最多 1 多 1 空。
+        # 空仓补位：每根 15m K 收线看一次，还有空名额才扫，每次最多 1 多 1 空。
         refill = bool(rc.get("refill", REFILL))
         every = int(rc.get("refill_min") or REFILL_MIN) * 60
         every = max(900, (every // 900) * 900)     # 对齐 15m bar，防止配出半根
@@ -135,7 +141,7 @@ class XSMStrategy(Strategy):
             log = ctx.get("log")
             if callable(log):
                 log(f"  空仓补位：剩余名额 {slots}，补 {len(out)} 个"
-                    f"（整点 {time.strftime('%H:%M', time.gmtime(bar_ts))}Z）")
+                    f"（bar {time.strftime('%H:%M', time.gmtime(bar_ts))}Z）")
         return out
 
     def _cand(self, r, side, bar_ts):
