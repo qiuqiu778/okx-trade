@@ -1015,6 +1015,48 @@ def test_swap():
     ok("_recent_skip_map 也带换仓失败冷却", "GGG-USDT-SWAP" in m, list(m))
 
 
+def test_xsm():
+    """横截面动量策略：日频调仓、多最强 1 空最弱 1。"""
+    print("\n[6h] 横截面动量策略（xsm）")
+    import pandas as pd
+    import strategies as ST
+
+    def frame(ret):
+        idx = pd.date_range(end="2026-12-09 00:00", periods=60, freq="1h", tz="UTC")
+        px = pd.Series([1.0] * 59 + [1.0 + ret], index=idx)
+        return pd.DataFrame({"open": px, "high": px * 1.001, "low": px * 0.999,
+                             "close": px, "volume": 1.0}, index=idx)
+
+    rets = [0.05, 0.03, -0.04, -0.06, 0.0]
+    frames = {f"AAA{i}-USDT-SWAP": {"1H": frame(r), "15m": frame(r)}
+              for i, r in enumerate(rets)}
+    meta = {iid: {"ctVal": 1.0, "lotSz": 1.0, "minSz": 1.0, "maxLev": 20.0}
+            for iid in frames}
+    strat = ST.get("xsm", {})
+    now0 = int(pd.Timestamp("2026-12-09T00:16:00Z").timestamp())   # bar 00:00 已收线
+    ctx = {"ids": list(frames), "frames": frames, "pos": {}, "now": now0,
+           "meta": meta, "equity": 1000.0, "cfg": {"m15": {"risk_pct": 0.004}},
+           "st": {}, "log": None}
+    cands = strat.scan(ctx)
+    sides = sorted(int(c["side"]) for c in cands)
+    ok("调仓时给出 1 多 1 空", len(cands) == 2 and sides == [-1, 1], sides)
+    longs = [c["inst"] for c in cands if int(c["side"]) > 0]
+    shorts = [c["inst"] for c in cands if int(c["side"]) < 0]
+    ok("做多最强（+5%）", longs and longs[0] == "AAA0-USDT-SWAP", longs)
+    ok("做空最弱（-6%）", shorts and shorts[0] == "AAA3-USDT-SWAP", shorts)
+    now1 = now0 + 3600
+    ok("非 00 点不调仓", strat.scan({**ctx, "now": now1}) == [])
+    t, why = strat.plan(cands[0], ctx)
+    ok("计划：5% 止损 / 10% 止盈 / 10x",
+       t and abs(t["sl_pct"] - 0.05) < 1e-9 and abs(t["tp_pct"] - 0.10) < 1e-9
+       and t["lev"] == 10, t)
+    ok("手数 > 0 且带止损金额", t and t["sz"] > 0 and t["sl_loss"] > 0)
+    ok("持满 24h 触发调仓平仓",
+       strat.exit_reason({"t": now0 - 24 * 3600}, {"now": now0}) is not None)
+    ok("持 1h 不动", strat.exit_reason({"t": now0 - 3600}, {"now": now0}) is None)
+    ok("注册表里有 xsm", "xsm" in ST.names(), ST.names())
+
+
 def test_protect_m15():
     """回归：开仓后必须确认止盈+止损真的挂上，缺就补，补不上就平仓。
 
@@ -1849,6 +1891,7 @@ def main():
     test_aipa()
     test_chase()
     test_swap()
+    test_xsm()
     test_rank()
     test_stock_guard()
     test_trail()

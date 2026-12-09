@@ -51,6 +51,7 @@ class FakeOkx:
         self.pending = []          # 普通挂单（止盈）
         self.partial = []          # 市价减仓（部分止盈）
         self.orders = []
+        self.algo_seq = 0          # 单调递增：撤单后再造也会重号，测试会互相误伤
         self.fail_algo = False
         self.fail_amend = False
         self.now = int(time.time())
@@ -127,9 +128,11 @@ class FakeOkx:
         if path == "/api/v5/trade/order-algo":
             if self.fail_algo:
                 raise OkxError("50000", "模拟挂止损失败")
+            self.algo_seq += 1
+            aid = f"a{self.algo_seq}"
             self.algos.append({"instId": body["instId"], "sz": body.get("sz", "1"),
-                               "algoId": f"a{len(self.algos) + 1}", **dict(body)})
-            return [{"algoId": f"a{len(self.algos)}"}]
+                               "algoId": aid, **dict(body)})
+            return [{"algoId": aid}]
         if path == "/api/v5/trade/amend-algos":
             if self.fail_amend:
                 raise OkxError("51280", "SL trigger price must be less than the last price")
@@ -522,6 +525,19 @@ def main():
         print(f"  （抛异常 {type(e).__name__}: {e}）")
     check("amend 被拒 + 现价越过 → 已市价平仓", "ARB-USDT-SWAP" not in api17.pos,
           list(api17.pos))
+
+    print("\n18) 新策略 xsm（横截面动量）端到端：日频调仓开 1 多 1 空")
+    cfg_x = {**cfg, "strategy": "xsm", "max_pos": 5}
+    NOW_X = int(pd.Timestamp("2026-12-09T00:16:00Z").timestamp())
+    prep_state(pool=["ARB-USDT-SWAP", "SOL-USDT-SWAP", "BTC-USDT-SWAP"], m15_seen={})
+    api18 = CheapOkx()
+    res18 = m15_live.trade(api18, cfg_x, send=True, now=NOW_X)
+    check("开了 1 多 1 空", res18["opened"] == 2, res18)
+    check("两个仓位都有止损条件单",
+          len([a for a in api18.algos if a.get("slTriggerPx")]) >= 2, api18.algos)
+    check("两个仓位都有止盈挂单",
+          len([o for o in api18.pending if o.get("reduceOnly") == "true"]) >= 2,
+          api18.pending)
 
     S.evaluate = orig_eval
     print("=" * 70)

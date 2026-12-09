@@ -31,7 +31,7 @@ def reset():
 
 
 def _load_builtin():
-    from . import m15, ema  # noqa: F401  内置策略在这里注册
+    from . import m15, ema, xsm  # noqa: F401  内置策略在这里注册
 
 
 _load_builtin()
