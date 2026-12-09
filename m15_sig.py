@@ -31,7 +31,8 @@ P = dict(
     htf4_align=True,    # 4H 方向必须一致（htf_mode="4h" 时）
     # "4h"     = 只要求 4H 方向一致（旧口径）
     # "either" = 1H 或 4H 有一个方向一致就放行（用户 2026-12-07 要求）
-    htf_mode="either",
+    # 2026-12-09 默认 both：1H 和 4H 必须同时同向（sync15 5/6 回测最佳档）
+    htf_mode="both",
     # 2026-12-07 用户反馈「止损太紧被波动扫掉」，12 币 2 年扫描（sweep_sl.py）：
     #   2.5×ATR / 上限 1.2% → 净期望 -0.016R、胜率 28.3%、止损出场 70.7%
     #   3.5×ATR / 上限 2.0% → 净期望 +0.030R（t=1.95，前后两段同号 +0.029/+0.031），
@@ -89,6 +90,10 @@ P = dict(
     # 模拟盘（OKX_DEMO=1）自动放开上面两道「同向」护栏（用户 2026-12-08：
     # 模拟盘先要成交样本，同向集中/连亏都是真钱才需要防的）。换真钱自动恢复。
     demo_relax=True,
+    # taker 兜底（2026-12-09 B 档）：maker 追不到时是否允许转市价单补上。
+    # 真钱默认关（taker 5bp vs maker 2bp，成本更高）；模拟盘默认开——先把成交率
+    # 拉满、拿到足够样本，否则「信号准不准」永远被「没成交」污染。
+    taker_fallback=False, taker_fallback_demo=True,
     # maker 追单力度：真钱 3 次 × 4 秒（快、省请求）；模拟盘 6 次 × 6 秒
     # （用户 2026-12-08 决定：模拟盘先把成交率拉上去拿样本，真钱自动回 3×4）。
     maker_chase=3, maker_wait_sec=4,
@@ -96,17 +101,41 @@ P = dict(
     # 进攻型 maker：追不到时从第 maker_aggr_after 次起挂到价差内侧一档
     # （买=卖一−1tick，卖=买一+1tick），仍是 post_only。真钱默认关、模拟盘默认开。
     maker_aggr=False, maker_aggr_demo=True, maker_aggr_after=2,
-    # 满仓「弱仓让位」：真钱默认关、模拟盘默认开（用户 2026-12-08 选 B 档）
-    swap_enabled=False, swap_enabled_demo=True, swap_max_per_round=1,
+    # 满仓「弱仓让位」：2026-12-09 复盘发现换仓样本几乎全亏（换完不如旧仓），
+    # 真钱、模拟盘都默认关；要再验证就显式打开。
+    swap_enabled=False, swap_enabled_demo=False, swap_max_per_round=1,
     swap_min_hold_min=15.0, swap_weak_upl_roi=0.10,
     swap_min_score_gap=0.0, swap_cooldown_min=30.0,
     swap_max_per_hour=1, swap_max_per_day=4,
     # 单轮开仓「尝试下单」的时间预算（秒）。6×6 秒一笔要 ~40 秒，
     # 不设预算 10 个候选能把主循环堵 6 分钟；预算用完就把剩余候选放下。
     order_budget_sec=180,
+    # ===== 2026-12-09 信号引擎切换 =====
+    # "m15"    = 现役 7 票（含 1H 方向票）——回测无显著边际，但留作对照
+    # "sync15" = 同周期 6 票：所有票都在 15m 上算，1H/4H 只做「方向放行」闸门，
+    #            不再计入票数；RSI 不再投票，只做「不追高/不杀低」门。
+    #            依据：v 7 票里 4 票同质（趋势），RSI 是回归口径混在趋势票里，
+    #            且 1H 方向参与票数会把入场拖到行情后段（2026-12-09 用户指出）。
+    # 2026-12-09 用 12 币 2 年回测选定（out/sync15_lab.log，统一 t 口径）：
+    #   现役 7 票 6/6        n=105643  R=+0.040  t_daysum=+0.98  半年折叠 +0.107/+0.009/+0.041/+0.003
+    #   sync15 5/6           n= 90893  R=+0.028  t_daysum=+0.75
+    #   sync15 5/6 +HTF双向  n= 59139  R=+0.078  t_daysum=+1.65  半年折叠 +0.094/+0.061/+0.135/+0.018
+    # 半仓换两倍单笔期望、四段同号 → 默认切 sync15；想回退改回 "m15" 即可（引擎不变，只换投票集）。
+    signal_set="sync15",
+    sync15_need=5,          # sync15 的票数门槛（6 票制）
+    sync15_min_valid=5,     # sync15 至少几票有方向
+    sync15_rsi_max=72.0,    # 多单：RSI 高于这里不追（不追高）
+    sync15_rsi_min=28.0,    # 空单：RSI 低于这里不追（不杀低）
+    # 每币/每组的参数覆盖（空 = 不启用）：{"major": {...}, "alt": {...}, "meme": {...}}
+    # 键由 strategies/m15.py 按 universe.classify/is_major 选，覆盖 need/vol_min/adx_min 等。
+    profiles={},
 )
 
 VOTE_NAMES = ["EMA12/48", "MACD", "RSI", "ADX方向", "布林位置", "1H方向", "量能"]
+
+# sync15（同周期 6 票）：RSI 不投票（换成门），1H 方向不投票（换成放行闸门），
+# 空出来的两票用 15m 自己的结构：EMA200 斜率。
+VOTE_NAMES_SYNC = ["EMA12/48", "MACD", "ADX方向", "布林位置", "EMA200斜率", "量能"]
 
 
 def ema(s, n):
@@ -136,6 +165,9 @@ def build(df, htf=None, htf4=None):
     f["atr"] = tr.ewm(alpha=1 / 14, adjust=False).mean()
     f["atr_pct"] = f["atr"] / c
     f["ema12"], f["ema48"] = ema(c, 12), ema(c, 48)
+    # 2026-12-09 同周期信号（sync15）用：15m EMA200 + 斜率，替代「1H 方向票」
+    f["ema200"] = ema(c, 200)
+    f["slope200"] = f["ema200"].diff(10)
     macd = ema(c, 12) - ema(c, 26)
     f["hist"] = macd - ema(macd, 9)
     f["rsi"] = rsi(c, 14)
@@ -193,6 +225,40 @@ def vote_matrix(f, vol_min=None, adx_vote=None):
     return np.nan_to_num(M, nan=0.0)
 
 
+def vote_matrix_sync15(f, vol_min=None, adx_vote=None):
+    """同周期 6 票（2026-12-09）：全部在 15m 上算，1H/4H 只做闸门、不投票。
+
+    - EMA12/48、MACD、ADX 方向、布林位置：趋势票
+    - EMA200 斜率（10 根）：15m 自己的大结构，替代「1H 方向」那一票
+    - 量能：有量才追
+    RSI 不在这里投票（旧版 RSI 52/48 是均值回归口径，混在趋势票里自相矛盾），
+    改由 evaluate() 做「不追高 / 不杀低」的门。
+    """
+    vm = P["vol_min"] if vol_min is None else float(vol_min)
+    av = P.get("adx_vote", 25.0) if adx_vote is None else float(adx_vote)
+    M = np.vstack([
+        np.sign((f["ema12"] - f["ema48"]).values),
+        np.sign((f["hist"].values)),
+        np.where(f["adx"].values > av,
+                 np.sign((f["pdi"] - f["mdi"]).values), 0.0),
+        np.sign(f["bb_pos"].values - 0.5),
+        np.sign(f["slope200"].values),
+        np.where(f["vol_r"].values > vm, np.sign(f["ret1"].values), 0.0),
+    ])
+    return np.nan_to_num(M, nan=0.0)
+
+
+def _votes_of(f, cfg):
+    """按 signal_set 选投票集合，返回 (矩阵, 名字, need, min_valid)。"""
+    if str(cfg.get("signal_set") or "m15") == "sync15":
+        M = vote_matrix_sync15(f, vol_min=cfg.get("vol_min"),
+                               adx_vote=cfg.get("adx_vote"))
+        return M, VOTE_NAMES_SYNC, int(cfg.get("sync15_need", 4)), \
+            int(cfg.get("sync15_min_valid", 4))
+    M = vote_matrix(f, vol_min=cfg.get("vol_min"), adx_vote=cfg.get("adx_vote"))
+    return M, VOTE_NAMES, int(cfg["need"]), int(cfg["min_valid"])
+
+
 def evaluate(f, cfg=None):
     """对最后一根已收线 bar 做完整判定，**并且把「被哪一道闸挡住」也说出来**。
 
@@ -207,39 +273,58 @@ def evaluate(f, cfg=None):
     ev = {"ok": False, "blocked": "", "side": 0, "score": 0.0, "valid": 0,
           "need": need, "detail": {}, "adx": None, "vol_r": None,
           "atr": None, "atr_pct": None, "bar_ts": None, "price": None,
-          "bar_close_utc": ""}
+          "bar_close_utc": "", "signal_set": str(cfg.get("signal_set") or "m15")}
     if f is None or len(f) < 250:
         ev["blocked"] = "数据不足"
         return ev
-    M = vote_matrix(f, vol_min=cfg.get("vol_min"), adx_vote=cfg.get("adx_vote"))
+    M, names, need, minv = _votes_of(f, cfg)
     i = -1
     score = float(M[:, i].sum())
     valid = int((M[:, i] != 0).sum())
     side = 0
-    if score >= need and valid >= cfg["min_valid"]:
+    if score >= need and valid >= minv:
         side = 1
-    elif score <= -need and valid >= cfg["min_valid"]:
+    elif score <= -need and valid >= minv:
         side = -1
-    ev.update({"score": score, "valid": valid, "side": side,
-               "detail": {VOTE_NAMES[k]: int(M[k, i]) for k in range(len(VOTE_NAMES))},
+    ev.update({"score": score, "valid": valid, "side": side, "need": need,
+               "detail": {names[k]: int(M[k, i]) for k in range(len(names))},
                "adx": float(f["adx"].iloc[i]), "vol_r": float(f["vol_r"].iloc[i]),
                "atr": float(f["atr"].iloc[i]), "atr_pct": float(f["atr_pct"].iloc[i]),
                "bar_ts": int(f.index[i].timestamp()),
                "bar_close_utc": f.index[i].strftime("%Y-%m-%d %H:%M"),
-               "price": float(f["c"].iloc[i])})
+               "price": float(f["c"].iloc[i]),
+               "rsi": float(f["rsi"].iloc[i])})
     if side == 0:
         ev["blocked"] = "票数不足"
         return ev
+    # sync15：RSI 不投票，但当「不追高 / 不杀低」的门（旧版 RSI 52/48 是回归口径，
+    # 混在趋势票里自相矛盾——2026-12-09 复盘）。
+    if ev["signal_set"] == "sync15":
+        rsi_last = float(f["rsi"].iloc[i])
+        ev["rsi"] = rsi_last
+        if side > 0 and rsi_last > float(cfg.get("sync15_rsi_max") or 100.0):
+            ev["blocked"] = "RSI追高"
+            return ev
+        if side < 0 and rsi_last < float(cfg.get("sync15_rsi_min") or 0.0):
+            ev["blocked"] = "RSI杀低"
+            return ev
     # 闸门顺序 = 历史回测验证过的顺序，改顺序不影响结果，只影响「归因归到哪一条」
     if ev["adx"] <= cfg["adx_min"]:
         ev["blocked"] = "ADX<25"
         return ev
-    if cfg.get("htf_mode") == "either":
+    if cfg.get("htf_mode") in ("either", "both"):
         h1, h4 = float(f["htf"].iloc[i]), float(f["htf4"].iloc[i])
-        if side > 0 and not (h1 > 0 or h4 > 0):
+        if cfg["htf_mode"] == "both":
+            # 2026-12-09 回测：sync15 5/6 + 1H&4H 同时同向，R 从 +0.028 → +0.078，
+            # 且 4 个半年折叠全为正（out/sync15_lab.log）。
+            if (side > 0 and not (h1 > 0 and h4 > 0)) or \
+               (side < 0 and not (h1 < 0 and h4 < 0)):
+                ev["blocked"] = "1H/4H不同向"
+                return ev
+        elif side > 0 and not (h1 > 0 or h4 > 0):
             ev["blocked"] = "1H/4H都不符"
             return ev
-        if side < 0 and not (h1 < 0 or h4 < 0):
+        elif side < 0 and not (h1 < 0 or h4 < 0):
             ev["blocked"] = "1H/4H都不符"
             return ev
     elif cfg["htf4_align"]:
