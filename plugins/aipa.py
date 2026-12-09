@@ -27,45 +27,95 @@ import urllib.request
 from .base import Plugin
 
 SYS = (
-    "你是价格行为（price action）交易分析员，只根据给定的 K 线数据判断，"
-    "不编造，不预测消息面。输出必须是合法 JSON，不要 markdown 代码块，不要多余文字。"
+    "你是价格行为（price action）交易分析员，只根据给定的 K 线、成交量、持仓量、"
+    "资金费率判断，不编造，不预测消息面。判断必须结合量能：放量突破比缩量突破可信，"
+    "缩量回调是健康回调；价格新高但量能萎缩（量价背离）要降低置信度；"
+    "资金费率极端说明多空拥挤，追单要更谨慎。"
+    "输出必须是合法 JSON，不要 markdown 代码块，不要多余文字。"
 )
 
 SCHEMA = (
     '{"regime":"一句话大盘结构","items":[{"inst":"币种","dir":"up|down|neutral",'
     '"p_up":0到1,"structure":"结构名（双顶/上升通道/区间震荡/下跌宽通道…）",'
-    '"topping":true或false,"confidence":0到1,"key_level":数字,"invalid":数字,'
-    '"reason":"≤40字，说依据"}]}'
+    '"vol":"放量突破|缩量回调|量价背离|常态","topping":true或false,'
+    '"confidence":0到1,"key_level":数字,"invalid":数字,'
+    '"reason":"≤40字，说依据（必须提到量能）"}]}'
 )
 
 
 def _fmt_bars(df, n):
-    """DataFrame → 紧凑文本：每行「月-日 时:分 开 高 低 收」。"""
+    """DataFrame → 紧凑文本：每行「月-日 时:分 开 高 低 收 量」。"""
     if df is None or len(df) == 0:
         return ""
     d = df.tail(int(n))
     out = []
     for ts, r in d.iterrows():
         try:
+            vol = r["volume"] if "volume" in r else 0
             out.append(f"{ts:%m-%d %H:%M} {r['open']:.6g} {r['high']:.6g} "
-                       f"{r['low']:.6g} {r['close']:.6g}")
+                       f"{r['low']:.6g} {r['close']:.6g} {float(vol):.6g}")
         except Exception:
             continue
     return "\n".join(out)
 
 
-def build_prompt(pos, data, cfg):
-    """组装给模型的 user 消息。pos 是 {inst: 仓位}，data 是 {inst: {bar: df}}。"""
+def _ctx_line(api, iid):
+    """每个持仓的盘口背景：24h 成交额 / 持仓量 / 资金费率。
+
+    K 线里的成交量只管「量能形态」，这三个给模型一个绝对规模：薄盘币的放量
+    只是几万美元的噪音，资金费率极端说明多空拥挤。取不到就少一行，不影响主流程。
+    """
+    bits = []
+    price = 0.0
+    try:
+        t = (api.public("/api/v5/market/ticker", {"instId": iid}) or [{}])[0]
+        price = float(t.get("last") or 0)
+        qv = float(t.get("volCcyQuote24h") or 0)
+        if not qv:
+            qv = float(t.get("volCcy24h") or 0) * price
+        if qv:
+            bits.append(f"24h额 {qv / 1e6:.1f}M U")
+    except Exception:
+        pass
+    try:
+        oi = (api.public("/api/v5/public/open-interest",
+                         {"instType": "SWAP", "instId": iid}) or [{}])[0]
+        v = float(oi.get("oiCcy") or 0) or float(oi.get("oi") or 0)
+        if v:
+            bits.append(f"持仓量 {v:,.0f}")
+    except Exception:
+        pass
+    try:
+        fr = (api.public("/api/v5/public/funding-rate", {"instId": iid}) or [{}])[0]
+        bits.append(f"资金费率 {float(fr.get('fundingRate') or 0) * 100:+.3f}%")
+    except Exception:
+        pass
+    return " · ".join(bits)
+
+
+def build_prompt(pos, data, cfg, extra=None):
+    """组装给模型的 user 消息。pos 是 {inst: 仓位}，data 是 {inst: {bar: df}}。
+
+    extra 是 {inst: "24h额 … · 持仓量 … · 资金费率 …"}，由 _ctx_line 取；
+    取不到就传 None，prompt 少一行盘口背景。
+    """
+    extra = extra or {}
     parts = ["持仓：" + "，".join(
         f"{iid.split('-')[0]} {'多' if str(p.get('side')) == 'long' else '空'} "
         f"均价{p.get('avg_px'):.6g} 现价{p.get('mark') or 0:.6g}"
         for iid, p in list(pos.items())[:int(cfg.get("max_pos", 10))])]
+    parts.append("K 线每行：月-日 时:分 开 高 低 收 量（量=合约张数，看相对放缩）")
     n15 = int(cfg.get("bars_15m", 24))
     n1h = int(cfg.get("bars_1h", 24))
     n4h = int(cfg.get("bars_4h", 12))
     for iid in list(pos)[:int(cfg.get("max_pos", 10))]:
         d = data.get(iid) or {}
-        parts.append(f"\n## {iid}\n15m:\n{_fmt_bars(d.get('15m'), n15)}")
+        head = f"\n## {iid}"
+        ctx_line = str(extra.get(iid) or "")
+        if ctx_line:
+            head += f"\n盘口：{ctx_line}"
+        parts.append(head)
+        parts.append(f"15m:\n{_fmt_bars(d.get('15m'), n15)}")
         parts.append(f"1H:\n{_fmt_bars(d.get('1H'), n1h)}")
         parts.append(f"4H:\n{_fmt_bars(d.get('4H'), n4h)}")
     parts.append("\n按这个 JSON 结构回答：\n" + SCHEMA)
@@ -111,6 +161,7 @@ def parse_reply(text, pos):
             "dir": d,
             "p_up": round(p_up, 3) if p_up is not None else None,
             "structure": str(it.get("structure") or "")[:24],
+            "vol": str(it.get("vol") or "")[:16],
             "topping": bool(it.get("topping")),
             "confidence": round(conf, 3) if conf is not None else None,
             "key_level": it.get("key_level"),
@@ -205,7 +256,13 @@ class Aipa(Plugin):
         if not got:
             return {"ok": False, "why": "K 线取不到", "t": int(time.time())}
 
-        prompt = build_prompt(pos, data, c)
+        extra = {}
+        for iid in list(pos)[:int(c.get("max_pos", 10))]:
+            try:
+                extra[iid] = _ctx_line(api, iid)
+            except Exception:
+                extra[iid] = ""
+        prompt = build_prompt(pos, data, c, extra)
         t0 = time.time()
         try:
             j = _get(c.get("base_url", "https://api.deepseek.com").rstrip("/")
