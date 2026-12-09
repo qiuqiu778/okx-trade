@@ -52,6 +52,7 @@ class FakeOkx:
         self.partial = []          # 市价减仓（部分止盈）
         self.orders = []
         self.fail_algo = False
+        self.fail_amend = False
         self.now = int(time.time())
 
     # ---- 公开 ----
@@ -59,7 +60,8 @@ class FakeOkx:
         if path == "/api/v5/public/instruments":
             return INSTRUMENTS
         if path == "/api/v5/market/ticker":
-            return [{"bidPx": f"{PRICE:.6g}", "askPx": f"{PRICE * 1.001:.6g}"}]
+            return [{"last": f"{PRICE:.6g}", "bidPx": f"{PRICE:.6g}",
+                     "askPx": f"{PRICE * 1.001:.6g}"}]
         return []
 
     def candles(self, inst_id="", bar="15m", limit=300):
@@ -128,6 +130,15 @@ class FakeOkx:
             self.algos.append({"instId": body["instId"], "sz": body.get("sz", "1"),
                                "algoId": f"a{len(self.algos) + 1}", **dict(body)})
             return [{"algoId": f"a{len(self.algos)}"}]
+        if path == "/api/v5/trade/amend-algos":
+            if self.fail_amend:
+                raise OkxError("51280", "SL trigger price must be less than the last price")
+            for b in ((body if isinstance(body, list) else [body]) if body else []):
+                for a in self.algos:
+                    if a.get("algoId") == b.get("algoId"):
+                        a["slTriggerPx"] = b.get("newSlTriggerPx")
+                        a["slOrdPx"] = b.get("newSlOrdPx")
+            return [{}]
         if path == "/api/v5/trade/cancel-algos":
             ids = {b.get("algoId") for b in (body or [])}
             self.algos = [a for a in self.algos if a.get("algoId") not in ids]
@@ -435,6 +446,9 @@ def main():
     res16 = m15_live.trade(api16, cfg_swap, send=True, now=NOW)
     check("换仓 1 次", res16.get("swaps") == 1, res16.get("swaps"))
     check("旧仓被平掉", "ARB-USDT-SWAP" not in api16.pos, list(api16.pos))
+    check("旧仓用 reduceOnly 市价单平（不用 close-position，避开 51115）",
+          any(o.get("instId") == "ARB-USDT-SWAP" for o in api16.partial),
+          api16.partial)
     check("新仓已开", "SOL-USDT-SWAP" in api16.pos, list(api16.pos))
     check("新仓止损挂上", any(a.get("instId") == "SOL-USDT-SWAP" and a.get("slTriggerPx")
                               for a in api16.algos), api16.algos)
@@ -486,6 +500,28 @@ def main():
     res16c = m15_live.trade(api16c, cfg_swap, send=True, now=NOW)
     check("AI 同向确信的不换", "ARB-USDT-SWAP" in api16c.pos, list(api16c.pos))
     check("没开新仓", "SOL-USDT-SWAP" not in api16c.pos, list(api16c.pos))
+
+    print("\n17) 移动止损 amend 被拒且现价已越过 → 市价平仓（不能留裸仓）")
+    prep_state(pos={"ARB-USDT-SWAP": {"t": NOW - 3600, "strategy": "m15",
+                                      "sl_pct": 0.008, "tp_pct": 0.024,
+                                      "side": "long", "lev": 40}})
+    api17 = FakeOkx()
+    api17.fail_amend = True
+    api17.pos["ARB-USDT-SWAP"] = {"instId": "ARB-USDT-SWAP", "pos": "5",
+                                  "posSide": "net", "side": "long",
+                                  "avgPx": f"{PRICE}", "markPx": f"{PRICE * 1.009}",
+                                  "lever": "40", "margin": "0.2"}
+    api17.algos = [{"instId": "ARB-USDT-SWAP", "algoId": "a1", "sz": "5",
+                    "slTriggerPx": f"{PRICE * 0.992}"}]
+    api17.pending = [{"instId": "ARB-USDT-SWAP", "ordId": "o1", "reduceOnly": "true",
+                      "px": f"{PRICE * 1.024}", "sz": "5"}]
+    S.evaluate = lambda f, c: canned_signal(ok=False, blocked="票数不足")
+    try:
+        m15_live.trade(api17, cfg, send=True, now=NOW)
+    except Exception as e:
+        print(f"  （抛异常 {type(e).__name__}: {e}）")
+    check("amend 被拒 + 现价越过 → 已市价平仓", "ARB-USDT-SWAP" not in api17.pos,
+          list(api17.pos))
 
     S.evaluate = orig_eval
     print("=" * 70)

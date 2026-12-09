@@ -142,6 +142,35 @@ def _close(api, iid, p, log, why=""):
         return False
 
 
+def _close_market(api, iid, p, log, why=""):
+    """市价 reduceOnly 平仓。
+
+    不用 close-position：有止盈挂单/止损条件单时 OKX 会回 51115
+    「Cancel all pending close-orders before liquidation」，换仓平旧仓就是这么 24 次全失败。
+    走 reduceOnly 市价单不受这条限制，也不用先撤保护（撤了就有裸仓窗口）。
+    """
+    try:
+        long_ = (p.get("side") == "long") if T.HEDGE["on"] else (float(p.get("pos") or 0) > 0)
+        sz = abs(float(p.get("pos") or 0))
+        if sz <= 0:
+            return False
+        body = {"instId": iid, "tdMode": "cross",
+                "side": "sell" if long_ else "buy", "ordType": "market",
+                "sz": T.fs(sz), "reduceOnly": "true"}
+        if T.HEDGE["on"]:
+            body["posSide"] = "long" if long_ else "short"
+        api.private("POST", "/api/v5/trade/order", body=body)
+        T.mark_closed(iid)
+        st = T.load_state()
+        (st.get("pos") or {}).pop(iid, None)
+        T.save_state(st)
+        _log(log, f"  {iid:20} 平仓完成（市价 {sz:g} 张）{why}")
+        return True
+    except Exception as e:
+        _log(log, f"  {iid:20} 平仓失败 {type(e).__name__}: {e}")
+        return False
+
+
 def _tp_limit(api, iid, long_, sz, px):
     """止盈用「挂单」而不是条件单：条件单触发后是市价（0.05%），挂单是 maker（0.02%）。"""
     body = {"instId": iid, "tdMode": "cross", "side": "sell" if long_ else "buy",
@@ -284,14 +313,56 @@ def _trail_stop(api, pos, meta, send, log, mc, now, skip=()):
         sz = T.rnd_down(abs(float(p.get("pos") or 0)), lotsz)
         if sz <= 0:
             continue
-        _cancel_sl_only(api, iid)
-        try:
-            T.place_leg(api, iid, "sell" if long_ else "buy",
-                        ("long" if long_ else "short") if T.HEDGE["on"] else None,
-                        sz, sl_px, "sl")
-        except OkxError as e:
-            _log(log, f"  {iid:20} 移动止损挂单失败 {e}（巡检会补）")
-            continue
+        # 移动止损用 amend-algos 改触发价：它是**原子**的，失败时旧止损还挂着，
+        # 不会出现「先撤后挂、挂单失败 → 裸仓」。旧代码是撤了再挂，实测会撞
+        # sCode 51280/51279（快速行情里价格已经越过目标止损价）→ 那一瞬间没保护。
+        sls = [a for a in (T.pending_algos(api).get(iid) or [])
+               if a.get("slTriggerPx")]
+        moved, err = False, None
+        for a in sls:
+            try:
+                api.private("POST", "/api/v5/trade/amend-algos", body={
+                    "instId": iid, "algoId": a["algoId"],
+                    "newSlTriggerPx": T.fs(sl_px), "newSlOrdPx": "-1",
+                    "newSlTriggerPxType": a.get("slTriggerPxType") or "last"})
+                moved = True
+                break
+            except OkxError as e:
+                err = e
+                break
+        if not moved:
+            # amend 失败先看现价：已经越过目标止损价 = 移动止损本来就该在这平仓
+            last = 0.0
+            try:
+                tk = api.public("/api/v5/market/ticker", {"instId": iid}) or []
+                if tk:
+                    last = float(tk[0].get("last") or 0)
+            except Exception:
+                last = 0.0
+            crossed = last > 0 and (
+                (sign > 0 and last <= sl_px) or (sign < 0 and last >= sl_px))
+            if crossed:
+                _log(log, f"  {iid:20} 现价已越过移动止损 {T.fs(sl_px)}"
+                          f"（目标 ROI {tgt:.0%}）→ 市价平仓")
+                if _close(api, iid, p, log, f"（移动止损回落 {tgt:.0%}）"):
+                    pos.pop(iid, None)
+                    done += 1
+                continue
+            if sls:
+                _log(log, f"  {iid:20} 移动止损 amend 失败 {err}"
+                          f"（旧止损保留，下一轮再试）")
+                continue
+            # 一个止损都没有（首次移动止损/巡检没补上）→ 直接挂；挂不上就平仓保命
+            try:
+                T.place_leg(api, iid, "sell" if long_ else "buy",
+                            ("long" if long_ else "short") if T.HEDGE["on"] else None,
+                            sz, sl_px, "sl")
+            except OkxError as e:
+                _log(log, f"  {iid:20} 移动止损挂单失败 {e} → 无止损，立即市价平仓保命")
+                if _close(api, iid, p, log, "（移动止损挂不上）"):
+                    pos.pop(iid, None)
+                    done += 1
+                continue
         st = T.load_state()
         (st.get("pos") or {}).setdefault(iid, {}).update(
             {"trail": True, "be_px": sl_px, "trail_roi": round(tgt, 4),
@@ -529,7 +600,30 @@ def _weak_idx(pos, pstate, ai, now):
     return sorted(out, key=lambda x: -x["weak"])
 
 
-def _pick_swap(pos, pstate, ai, cand, mc, now, out_cool=None):
+def _recent_skip_map(st, now, secs=3600):
+    """最近 N 分钟「做市单没成交、被放弃」的币 → {inst: 最近时间}。
+
+    换仓先把旧仓平了、再去追这个候选；如果这个候选本来就在连续追不到单的名单里，
+    等于白平一笔旧仓（2026-12-08 的 24 次失败换仓就是这么来的）。
+    """
+    out = {}
+    for e in ((st or {}).get("maker_skip_log") or []):
+        try:
+            ts = float(e.get("t") or 0)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(e, dict) and now - ts < secs:
+            out[str(e.get("inst"))] = max(ts, out.get(str(e.get("inst")), 0.0))
+    for iid, ts in ((st or {}).get("swap_fail") or {}).items():
+        try:
+            if now - float(ts) < secs:
+                out[str(iid)] = max(float(ts), out.get(str(iid), 0.0))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _pick_swap(pos, pstate, ai, cand, mc, now, out_cool=None, skip_recent=None):
     """给「满仓 + 这个候选」挑一个可让位的弱仓；没有就返回 None。
 
     约束（用户要求：换仓要考虑止盈止损和 AI 看盘）：
@@ -551,8 +645,14 @@ def _pick_swap(pos, pstate, ai, cand, mc, now, out_cool=None):
         return None
     if out_cool and now - float((out_cool or {}).get(iid) or 0) < cool:
         return None                                  # 刚被换掉的币，冷却期内不接回来
+    if skip_recent and iid in (skip_recent or {}):
+        return None                                  # 近期追不到单/换仓失败过的币，不拿旧仓去换
     ev = cand.get("ev") or {}
-    score = float(ev.get("score") or 0)
+    # 得分是「带方向」的（空单是负数），拿来比强弱会把所有空单都判成最弱；
+    # 强弱的可比口径是票数（hits = |score|），7 票制。
+    score = abs(float(ev.get("score") or 0))
+    if not score:
+        score = abs(float(ev.get("hits") or 0))
     for w in _weak_idx(pos, pstate, ai, now):
         if w["inst"] == iid:
             continue
@@ -564,10 +664,10 @@ def _pick_swap(pos, pstate, ai, cand, mc, now, out_cool=None):
             continue
         if out_cool and now - float((out_cool or {}).get(w["inst"]) or 0) < cool:
             continue
-        if score < w["score"] + gap:
+        if score < w["hits"] + gap:
             continue
-        return {"out": w, "cand": cand, "gap": round(score - w["score"], 2),
-                "why": (f"候选得分 {score:g} ≥ {w['inst'].split('-')[0]} 开仓 {w['score']:g}；"
+        return {"out": w, "cand": cand, "gap": round(score - w["hits"], 2),
+                "why": (f"候选 {score:g}/7 票 ≥ {w['inst'].split('-')[0]} 开仓 {w['hits']:g}/7；"
                         f"旧仓浮盈 {w['upl_roi']:+.0%} 持 {w['held_min']:.0f} 分"
                         f" AI={w['ai'] or '无'}"
                         + ("（见顶）" if w["topping"] else ""))}
@@ -1200,9 +1300,23 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True):
 
         # 满仓时「弱仓让位」（用户 2026-12-08 选择）：拿最弱的持仓跟这个候选比，
         # 明显更强才换。换仓必须：旧仓 TP+SL 齐全才动、AI 不保护它、新仓开完必须挂上保护。
+        swap_in = None          # 本轮为这个候选让过一次位（旧仓已平），用于失败后冷却
         if slots <= 0:
+            hist = []
+            for x in (st.get("swap_hist") or []):
+                try:
+                    hist.append(float(x))
+                except (TypeError, ValueError):
+                    continue
+            if (sum(1 for x in hist if now - x < 3600)
+                    >= int(mc.get("swap_max_per_hour") or 1)
+                    or sum(1 for x in hist if now - x < 86400)
+                    >= int(mc.get("swap_max_per_day") or 4)):
+                _blk("换仓节流")
+                break
             sw = _pick_swap(pos, st.get("pos") or {}, _ai_items(st), c, mc, now,
-                            out_cool=st.get("swap_out") or {})
+                            out_cool=st.get("swap_out") or {},
+                            skip_recent=_recent_skip_map(st, now))
             if not sw:
                 _blk("名额")
                 break
@@ -1215,11 +1329,18 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True):
                 break
             _log(log, f"  换仓：{v.split('-')[0]} → {c['inst'].split('-')[0]}"
                       f"（{sw['why']}）")
-            T.save_state(st)      # 先落盘：_close 会读改写 state（mark_closed），不能丢
-            if not _close(api, v, vp, log, f"（弱仓让位 →{c['inst'].split('-')[0]}）"):
+            T.save_state(st)      # 先落盘：平仓会读改写 state（mark_closed），不能丢
+            # 用 reduceOnly 市价单平，不用 close-position（有挂单时会 51115 拒绝）
+            if not _close_market(api, v, vp,
+                                 log, f"（弱仓让位 →{c['inst'].split('-')[0]}）"):
                 _blk("换仓失败")
                 break
-            st = T.load_state()   # _close 刚写过 state（closed 标记、pos 移除），重读再改
+            st = T.load_state()   # 平仓刚写过 state（closed 标记、pos 移除），重读再改
+            try:
+                _cancel_side_orders(api, v)   # 旧仓的止盈挂单/止损条件单一起撤掉
+            except Exception:
+                pass
+            swap_in = c["inst"]
             pos.pop(v, None)
             _vsd = 1 if float(vp.get("pos") or 0) > 0 else -1
             try:
@@ -1236,6 +1357,7 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True):
             st["swap_out"] = so
             swaps.append({"out": v, "in": c["inst"], "why": sw["why"], "t": int(now)})
             st["swap_log"] = (list(st.get("swap_log") or []) + swaps[-1:])[-10:]
+            st["swap_hist"] = (list(st.get("swap_hist") or []) + [int(now)])[-40:]
             T.save_state(st)
             slots += 1
             _blk("换仓")
@@ -1288,6 +1410,13 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True):
             _blk("下单失败")
             continue
         if not ok:
+            if swap_in:
+                # 旧仓已经平了、新仓没开成：30 分钟内别再拿旧仓换这个候选
+                sf = dict(st.get("swap_fail") or {})
+                sf[swap_in] = int(now)
+                st["swap_fail"] = sf
+                T.save_state(st)
+                _log(log, f"    换仓失败：{swap_in.split('-')[0]} 30 分钟内不再作为换仓目标")
             _blk("下单失败")
             continue
 

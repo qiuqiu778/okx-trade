@@ -100,6 +100,7 @@ P = dict(
     swap_enabled=False, swap_enabled_demo=True, swap_max_per_round=1,
     swap_min_hold_min=15.0, swap_weak_upl_roi=0.10,
     swap_min_score_gap=0.0, swap_cooldown_min=30.0,
+    swap_max_per_hour=1, swap_max_per_day=4,
     # 单轮开仓「尝试下单」的时间预算（秒）。6×6 秒一笔要 ~40 秒，
     # 不设预算 10 个候选能把主循环堵 6 分钟；预算用完就把剩余候选放下。
     order_budget_sec=180,

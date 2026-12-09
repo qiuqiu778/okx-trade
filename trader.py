@@ -180,8 +180,10 @@ CFG = {
         "swap_max_per_round": 1,      # 一轮最多换 1 次，防止一轮把仓位洗一遍
         "swap_min_hold_min": 15.0,    # 刚开的仓不换
         "swap_weak_upl_roi": 0.10,    # 浮盈/保证金 ≤ 10% 才算弱仓（赚着的不换）
-        "swap_min_score_gap": 0.0,    # 候选得分要比旧仓开仓得分高（0=不低就行）
+        "swap_min_score_gap": 0.0,    # 候选票数要比旧仓开仓时多（0=不低就行，7 票制）
         "swap_cooldown_min": 30.0,    # 被换掉的币 30 分钟内不接回来/不再被换
+        "swap_max_per_hour": 1,       # 换仓节流：一小时最多 1 次（防来回洗仓）
+        "swap_max_per_day": 4,
         "order_budget_sec": 180,
         # 信号引擎："m15" = 老 7 因子（有回测证据）；"ind" = 指标插件投票。
         # 换引擎只改这一个字段，开仓/止损/雷达/日志全部复用。

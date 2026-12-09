@@ -996,6 +996,23 @@ def test_swap():
        ML._swap_params(dapi, {"swap_enabled": False, "swap_enabled_demo": True})
        == (True, 1))
     ok("配置缺省时真钱不换", ML._swap_params(FakeApi(), {}) == (False, 1))
+    # 回归：得分带方向（空单是负数），不能把空仓全判成最弱
+    # 候选 5/7 票、旧仓空单 6/7 票 → 不该换（旧代码用带符号 score 会把 -6 当成最弱）
+    pos_s = {"EEE-USDT-SWAP": {"side": "short", "pos": -10, "upl": -1.0, "margin": 100.0}}
+    ps_s = {"EEE-USDT-SWAP": {"t": now - 3600, "score": -6.0, "hits": 6}}
+    cand5 = {"inst": "FFF-USDT-SWAP", "ev": {"score": 5.0}}
+    ok("空单按票数比强弱（5/7 换不动 6/7 的空仓）",
+       ML._pick_swap(pos_s, ps_s, {}, cand5, mc, now) is None)
+    # 近期追不到单/换仓失败的候选，不许拿旧仓去换
+    sk = {"FFF-USDT-SWAP": now - 60}
+    ok("近期追不到单的候选不换",
+       ML._pick_swap(pos, pstate, ai, {"inst": "FFF-USDT-SWAP", "ev": {"score": 7.0}},
+                     mc, now, skip_recent=sk) is None)
+    st_sk = {"maker_skip_log": [{"inst": "FFF-USDT-SWAP", "t": now - 120}],
+             "swap_fail": {"GGG-USDT-SWAP": now - 60}}
+    m = ML._recent_skip_map(st_sk, now)
+    ok("_recent_skip_map 收集最近放弃的币", "FFF-USDT-SWAP" in m, list(m))
+    ok("_recent_skip_map 也带换仓失败冷却", "GGG-USDT-SWAP" in m, list(m))
 
 
 def test_protect_m15():
@@ -1205,9 +1222,12 @@ def test_stock_guard():
                  # 2026-12-08 放宽杠杆后才发现混在 10~20x 池子里的美股/ETF
                  "DELL", "ASML", "LLY", "COST", "CSCO", "IWM", "EWJ", "US100",
                  "HANMI", "MRVL", "CRWD", "AAOI", "CRWV", "BMNR", "KIOXIA",
-                 "NOW", "ZHONGJI", "ASTS", "CSOPSKHYNIX2L"):
+                 "NOW", "ZHONGJI", "ASTS", "CSOPSKHYNIX2L",
+                 # 2026-12-09：NAVER 是韩股代币（50x / 0.6% 止损开多，亏 2.77R）
+                 "NAVER", "KAKAO", "TOYOTA", "SONY"):
         ok(f"{name} 判为 stock", U.classify(f"{name}-USDT-SWAP") == "stock",
            U.classify(f"{name}-USDT-SWAP"))
+    ok("股票池签名版本已加（改名单要生效）", U.LIST_VERSION >= 3, U.LIST_VERSION)
     ok("BTC 仍是 crypto", U.classify("BTC-USDT-SWAP") == "crypto")
     ok("XAU 仍是 commodity（保留大宗）", U.classify("XAU-USDT-SWAP") == "commodity")
 

@@ -52,10 +52,17 @@ STOCK = {
     "CSOPSKHYNIX2L", "SKHYNIX2L", "SAMSUNG3L",
     # 名字和美股 / ETF 代码撞车的（宁可错过，不做股票代币；确认是 crypto 再移出）
     "ROBO", "SLX", "NES", "CAP",
+    # 2026-12-09 08:20 复盘 12-08 亏损单抓到的漏网：NAVER（韩股，Naver 122U/股）
+    # 当时以 50x / 0.6% 止损开多，持有 12.6 小时亏 2.77R（-39.4U）——
+    # 股票代币在韩股休市时段盘口薄，市价止损直接滑出 1.6%，止损计划失效。
+    # 顺手补一批日韩/美股常见代币名（宁可错过 crypto 同名，不再踩股票代币）。
+    "NAVER", "KAKAO", "LG", "LGCHEM", "SK", "POSCO", "TOYOTA", "SONY",
+    "NINTENDO", "MITSUBISHI", "HONDA", "HOYA", "NIDEK", "ADVANTEST",
+    "KEYENCE", "FAST", "RECRUIT", "SHISEIDO", "KDDI", "NTT", "SOFTBANK2L",
 }
 
 # 名单版本：加品种后要 +1，池子缓存签名里带着它，否则当天沿用老池子、新规则不生效
-LIST_VERSION = 2
+LIST_VERSION = 3
 
 
 # 主流币：市值和流动性前几档
