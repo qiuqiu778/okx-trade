@@ -530,6 +530,16 @@ def _maker_aggr(api, mc):
     return bool(on), after
 
 
+def _taker_fallback(api, mc):
+    """maker 追不到时是否转市价兜底（2026-12-09 B 档）。
+
+    真钱默认关（taker 5bp vs maker 2bp，成本更高）；模拟盘默认开（先拿成交样本）。
+    兜底前会先查一次持仓：maker 其实已经成交/部分成交时不再市价重复下单。
+    """
+    demo = bool(getattr(api, "demo", False))
+    return bool(mc.get("taker_fallback_demo") if demo else mc.get("taker_fallback"))
+
+
 def _swap_params(api, mc):
     """满仓时要不要「弱仓让位」：真钱默认关，模拟盘默认开（用户 2026-12-08 选 B 档）。
 
@@ -1409,6 +1419,22 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True):
                 _log(log, f"    兜底平仓也失败 {type(e2).__name__}: {e2}")
             _blk("下单失败")
             continue
+        if not ok and _taker_fallback(api, mc):
+            # 先确认 maker 不是「其实成交了」——避免市价单把仓位加成两倍
+            try:
+                p_now = T.current_positions(api).get(iid)
+            except Exception:
+                p_now = None
+            if p_now and abs(float(p_now.get("pos") or 0)) > 0:
+                ok = True
+                _log(log, f"    {iid} maker 已成交（不必 taker 兜底）")
+            else:
+                _log(log, f"    {iid} maker 追不到 → taker 市价兜底")
+                try:
+                    ok = T.open_position(api, row, t, {**cfg, "maker_only": False})
+                except Exception as e:
+                    _log(log, f"    taker 兜底异常 {type(e).__name__}: {e}")
+                    ok = False
         if not ok:
             if swap_in:
                 # 旧仓已经平了、新仓没开成：30 分钟内别再拿旧仓换这个候选
