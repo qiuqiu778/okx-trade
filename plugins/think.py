@@ -21,6 +21,7 @@
 """
 import time
 
+from anomaly import clean
 from .base import Plugin, pos_is_long
 
 
@@ -115,7 +116,8 @@ class Think(Plugin):
             return out
 
         # 3) 策略衰减：最近真实成交的平均 R
-        trades = (state or {}).get("trades") or []
+        # 异常成交（模拟盘数据异常）不进滚动统计，见 anomaly.py
+        trades = clean((state or {}).get("trades"))
         rs = [r_of(t) for t in trades]
         rs = [r for r in rs if r is not None][-int(c.get("edge_min_n", 12)) * 2:]
         n = len(rs)
