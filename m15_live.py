@@ -703,7 +703,8 @@ def _side_cool(st, side, now, mc):
     if n <= 0 or hours <= 0:
         return None
     side_s = "long" if side > 0 else "short"
-    tr = [t for t in (st.get("trades") or [])
+    import anomaly
+    tr = [t for t in anomaly.clean(st.get("trades"))
           if str(t.get("side") or "") == side_s and t.get("pnl") is not None]
     if len(tr) < n:
         return None
