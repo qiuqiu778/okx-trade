@@ -91,8 +91,12 @@ def group(trades, key_fn):
 def analyze(state, equity=None):
     """纯函数：吃 state，吐一份战绩 dict。没有副作用，方便测试。"""
     st = state or {}
-    trades = list(st.get("trades") or [])
-    out = {"n": len(trades), "updated": int(time.time())}
+    # 异常成交（模拟盘数据异常）不参与归因：见 anomaly.py
+    import anomaly
+    raw = list(st.get("trades") or [])
+    trades = anomaly.clean(raw)
+    out = {"n": len(trades), "excluded": len(raw) - len(trades),
+           "updated": int(time.time())}
     if not trades:
         out["verdict"] = "还没有成交样本"
         return out

@@ -280,7 +280,14 @@ def realized(api, inst_id, since_ts):
 
 
 def attribution(trades):
-    """按类型 / maker / 条件数分组的实盘战绩。样本小就明说，不吹。"""
+    """按类型 / maker / 条件数分组的实盘战绩。样本小就明说，不吹。
+
+    异常成交（模拟盘数据异常，见 anomaly.py）不进归因；数量单列 excluded。
+    """
+    import anomaly
+    raw = list(trades or [])
+    trades = anomaly.clean(raw)
+    excluded = len(raw) - len(trades)
     def agg(key_fn):
         d = {}
         for t in trades:
@@ -298,7 +305,7 @@ def attribution(trades):
     gross = sum(float(t.get("pnl_gross") if t.get("pnl_gross") is not None
                        else (t.get("pnl") or 0)) for t in trades)
     fee_sum = sum(float(t.get("fee") or 0) for t in trades)
-    return {"n": len(trades),
+    return {"n": len(trades), "excluded": excluded,
             "gross_pnl": round(gross, 4),
             "fee_total": round(fee_sum, 4),
             "net_pnl": round(gross + fee_sum, 4),
@@ -529,7 +536,10 @@ def main():
                     else:
                         trades.append(tr)
                 trades = trades[-12:]
-                wins = [t for t in trades if (t.get("pnl") or 0) > 0]
+                # 异常成交（模拟盘数据异常）不进胜率/盈亏统计，但保留在列表里可追溯
+                import anomaly
+                stat_tr = anomaly.clean(trades)
+                wins = [t for t in stat_tr if (t.get("pnl") or 0) > 0]
                 extra = status_extra(api, stx, eq, pos)
                 if time.time() - last_fee >= FEE_EVERY:
                     last_fee = time.time()
@@ -553,9 +563,10 @@ def main():
                     "rounds": rounds,
                     "uptime_min": round((time.time() - t_start) / 60, 1),
                     "recent_trades": trades,
-                    "stats": {"n": len(trades), "wins": len(wins),
-                              "win_rate": round(len(wins) / len(trades), 3) if trades else None,
-                              "sum_pnl": round(sum(t.get("pnl") or 0 for t in trades), 4)},
+                    "stats": {"n": len(stat_tr), "wins": len(wins),
+                              "win_rate": round(len(wins) / len(stat_tr), 3) if stat_tr else None,
+                              "sum_pnl": round(sum(t.get("pnl") or 0 for t in stat_tr), 4),
+                              "excluded": len(trades) - len(stat_tr)},
                     "last_scan": stx.get("last_scan"),
                     # 开仓闸门：为什么「名额还有、信号也有」却没开单
                     "entry": stx.get("entry"),

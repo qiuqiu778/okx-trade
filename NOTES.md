@@ -1501,3 +1501,19 @@ algoId 重号导致撤单误伤的测试 bug）。
 **测试**：plugins_test 330 项全绿（新增 stats / 准入 / sync15 / profiles / taker 兜底）；
 m15_smoke 全场景通过（换仓场景显式打开）；两个 dsh-go 插件自测 128/50 项全过，
 `check.mjs --load` 通过。**注意**：`halt_entries` 仍为 True，本次改动不会立刻开新仓。
+
+## 2026-12-09 15:05 模拟盘 SPK 异常成交：清熔断 + 异常成交剔除机制
+
+**事件**：模拟盘 XSM 策略 SPK-USDT-SWAP 空单（计划 1R≈27U，实际 -1348.8U，持 80.9 分钟，
+10x）把权益打到 5452、回撤 30.1%、当日 -20.5% → 触发风控熔断（`halted`）。
+用户判断这是模拟盘信号异常（价格/撮合数据异常，不是策略边际的证据）。
+
+**做法**
+1. `anomaly.py`：成交记录加 `excluded`/`anomaly` 标记；`clean()` 统一过滤。
+   think 滚动期望/单币失效、analysis 归因、watch.attribution、同向连亏冷却 全部改走 `clean()`。
+2. `.github/workflows/reset_breaker.yml`（手动）：恢复 state 缓存 → 用 OKX 当前权益重置
+   `hwm/day_start`、清 `halted`、把指定 instId 的成交标 `excluded` 并记 `state.anomaly`，
+   再保存到新的 state 缓存（key 前缀 `state-`，新 watch 会优先恢复它）。
+3. 操作顺序（必须）：先取消正在跑的 watch（否则它结束时会把旧 state 写回缓存）→
+   Run `reset-breaker` → 再触发 watch。
+4. 测试：plugins_test 333 项全绿（新增 anomaly/attribution/analysis 剔除用例）。
