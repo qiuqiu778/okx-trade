@@ -57,6 +57,9 @@ jobs:
           OKX_DEMO: ${{ vars.OKX_DEMO || '0' }}
           TRADE_ENABLED: ${{ vars.TRADE_ENABLED }}
           OKX_STRATEGY: ${{ vars.OKX_STRATEGY || 'm15' }}
+          # xsm 空仓整点补位：仓库变量 XSM_REFILL=0 可一键关掉，XSM_REFILL_MIN 改补位间隔
+          XSM_REFILL: ${{ vars.XSM_REFILL || '1' }}
+          XSM_REFILL_MIN: ${{ vars.XSM_REFILL_MIN || '60' }}
           GITHUB_TOKEN: ${{ github.token }}
           # AI 价格行为分析（只写 status、不下单）；没配这个 secret 时插件自动跳过
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}

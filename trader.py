@@ -37,6 +37,14 @@ BAR_SEC = 4 * 3600
 STOP_FILE = "STOP_TRADING"
 STATE_FILE = "state.json"
 
+
+def _env_int(name, default):
+    try:
+        return int(os.getenv(name) or default)
+    except (TypeError, ValueError):
+        return int(default)
+
+
 CFG = {
     # ===== 策略插件（strategies/ 注册表）=====
     "strategy": "m15",          # 主动略：m15 = 15m 多指标共振；ema = 4H EMA48/144
@@ -60,6 +68,16 @@ CFG = {
     # 主动略：m15 = 老的 15m 多指标共振（实盘已证负期望）；xsm = 横截面动量（候选）
     # 切换方式：GitHub 仓库变量 OKX_STRATEGY=xsm（watch.yml 已透传），不用改代码。
     "strategy": os.getenv("OKX_STRATEGY") or "m15",
+    # ===== xsm 空仓整点补位（2026-12-09 用户要求）=====
+    # 日频调仓之外，整点 bar 还有空名额就补 1 多 1 空。回测（refill_test.py，12 币 2 年）：
+    #   补位到 10 仓 +19.2bp/日 t=+2.26 前后 +18/+20bp 回撤 -30%
+    #   日频只开 2 仓 +37.4bp/日 t=+1.95（单仓期望更高，但 8 个名额闲置）
+    #   同 10 仓日频  +3.8bp/日 t=+0.45（同时点建仓，远不如错开整点）
+    "xsm": {
+        "refill": (os.getenv("XSM_REFILL") or "1").lower()
+                  not in ("0", "false", "no", "off"),
+        "refill_min": _env_int("XSM_REFILL_MIN", 60),
+    },
     # 池子门槛：合约最大杠杆低于这个值的品种不进池。0 = 不过滤（默认）。
     # 2026-12-07 09:40 实测：OKX 现在有 406 个币的最大杠杆 <30x（多数山寨只给 20x），
     # 一过滤池子从 497 掉到 74，雷达「扫全部永续」就名存实亡了。

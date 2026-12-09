@@ -1050,6 +1050,27 @@ def test_xsm():
     # 已经处理过 bar（state 里 xsm_seen 非空）→ 非 00 点不调仓
     ctx_seen = {**ctx, "st": {"xsm_seen": {"AAA0-USDT-SWAP": 123}}}
     ok("非 00 点不调仓", strat.scan({**ctx_seen, "now": now1}) == [])
+    # 空仓整点补位（2026-12-09 用户要求）：有空格 + 整点 bar → 补 1 多 1 空
+    now_fill = int(pd.Timestamp("2026-12-09T01:16:00Z").timestamp())   # bar 01:00 已收线
+    ctx_fill = {**ctx_seen, "cfg": {"m15": {"risk_pct": 0.004}, "max_pos": 10}}
+    cf = strat.scan({**ctx_fill, "now": now_fill})
+    ok("有空格、整点 → 补 1 多 1 空",
+       len(cf) == 2 and sorted(int(c["side"]) for c in cf) == [-1, 1],
+       [int(c["side"]) for c in cf])
+    ok("补位也带 24h 止损止盈",
+       all(c.get("ev", {}).get("valid") == 1 for c in cf), cf[:1])
+    now_off = int(pd.Timestamp("2026-12-09T01:31:00Z").timestamp())    # bar 01:15，非整点
+    ok("非整点不补位", strat.scan({**ctx_fill, "now": now_off}) == [])
+    ctx_off = {**ctx_fill, "cfg": {**ctx_fill["cfg"], "xsm": {"refill": False}}}
+    ok("XSM_REFILL=0 时整点也不补", strat.scan({**ctx_off, "now": now_fill}) == [])
+    ctx_full = {**ctx_fill, "pos": {f"ZZZ{i}-USDT-SWAP": {"pos": 1} for i in range(10)}}
+    ok("名额已满不扫", strat.scan({**ctx_full, "now": now_fill}) == [])
+    # 只剩 1 个名额：补「多空张数少」的那边（9 个多单 → 只补空）
+    ctx_one = {**ctx_fill, "pos": {f"ZZZ{i}-USDT-SWAP": {"pos": 1} for i in range(9)}}
+    c1 = strat.scan({**ctx_one, "now": now_fill})
+    ok("只剩 1 个名额时补人少的一边", len(c1) == 1 and int(c1[0]["side"]) < 0,
+       [(c["inst"], int(c["side"])) for c in c1])
+    ok("params 带补位开关", "refill" in strat.params(), strat.params())
     # 首次启用（还没有任何已处理 bar）→ 立刻建一次仓，别等下一个 00:00Z
     ok("首次启用立刻建仓", len(strat.scan({**ctx, "now": now1})) == 2,
        len(strat.scan({**ctx, "now": now1})))
@@ -1190,15 +1211,39 @@ def test_aipa():
                             {"max_pos": 10, "bars_15m": 4, "bars_1h": 2, "bars_4h": 2})
     ok("prompt 带币种和持仓方向", "BTC-USDT-SWAP" in prompt and "多" in prompt)
     ok("prompt 带 K 线行", "12-07 01:00" in prompt, prompt[:80])
+    # 2026-12-09 用户要求：AI 看盘要考虑成交量等，K 线行必须带量
+    ok("prompt 的 K 线带成交量", "7.5 1" in prompt, prompt[-120:])
+    ok("prompt 说明量能口径", "量=合约张数" in prompt)
+    prompt2 = A.build_prompt(pos, {"BTC-USDT-SWAP": {"15m": df, "1H": df, "4H": df}},
+                             {"max_pos": 10, "bars_15m": 4, "bars_1h": 2, "bars_4h": 2},
+                             {"BTC-USDT-SWAP": "24h额 12.0M U · 持仓量 100 · 资金费率 +0.010%"})
+    ok("prompt 带盘口背景（成交额/持仓量/资金费率）",
+       "24h额 12.0M U" in prompt2 and "资金费率" in prompt2, prompt2[:200])
+    ok("prompt 要求 reason 提量能", "必须提到量能" in prompt2)
+
+    class CtxApi:
+        def public(self, path, params=None):
+            if "ticker" in path:
+                return [{"last": "100", "volCcyQuote24h": "12345678"}]
+            if "open-interest" in path:
+                return [{"oiCcy": "4567"}]
+            if "funding-rate" in path:
+                return [{"fundingRate": "0.0001"}]
+            return [{}]
+
+    line = A._ctx_line(CtxApi(), "BTC-USDT-SWAP")
+    ok("盘口背景取到 24h额/持仓量/资金费率",
+       all(k in line for k in ("24h额", "持仓量", "资金费率")), line)
 
     good = '```json\n{"regime":"下跌宽通道","items":[{"inst":"BTC","dir":"down","p_up":0.35,' \
-           '"structure":"双顶跌破颈线","topping":true,"confidence":0.62,' \
-           '"key_level":66000,"invalid":68200,"reason":"反弹缩量"}]}\n```'
+           '"structure":"双顶跌破颈线","vol":"放量跌破","topping":true,"confidence":0.62,' \
+           '"key_level":66000,"invalid":68200,"reason":"放量跌破颈线，反弹缩量"}]}\n```'
     parsed, why = A.parse_reply(good, pos)
     ok("解析 JSON（短币种名映射回 instId）", parsed and "BTC-USDT-SWAP" in parsed["items"], why)
     it = (parsed or {}).get("items", {}).get("BTC-USDT-SWAP", {})
     ok("方向/概率/见顶字段正确", it.get("dir") == "down" and it.get("p_up") == 0.35
        and it.get("topping") is True, it)
+    ok("量能字段进 items", it.get("vol") == "放量跌破", it)
     ok("坏 JSON 不抛异常", A.parse_reply("对不起我不会", pos) == (None, "没有 JSON"))
     ok("空回复不抛异常", A.parse_reply("", pos)[0] is None)
 
