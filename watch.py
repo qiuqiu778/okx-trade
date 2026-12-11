@@ -329,6 +329,7 @@ def strategy_block(stx, cfg=None):
     try:
         import strategies.shadow as SH
         out["shadow"] = SH.summary(stx)
+        out["shadow_stats"] = {r["name"]: r.get("stats") for r in (out["shadow"] or [])}
     except Exception:
         pass
     return out
@@ -341,7 +342,8 @@ def shadow_payload(stx):
         rows = SH.summary(stx)
         if not rows:
             return {"stats": None, "open": [], "recent": [], "updated": None}
-        s = rows[0]
+        # 有多条影子策略时，优先展示「信号出场」这条（2026-12-11 用户要求跑的那条）
+        s = next((r for r in rows if r.get("name") == "xsm_sig"), rows[0])
         return {"stats": {"n": s["n"], "win": s["win"], "mean": s["mean"],
                           "sum": s["sum"], "open": s["open"]},
                 "open": [], "recent": s["recent"], "updated": s["updated"],

@@ -1176,6 +1176,22 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True):
     if shadow_res:
         T.save_state(st)
 
+    # ---- 3c) 影子：信号出场版（用户 2026-12-11 要求，只记账不下单）----
+    # 同 xsm 入场，但出场改成「36h 排名跌出前 K + 5% 硬止损 + 24h 兜底」，
+    # 跑两周纸面，和实盘的「持满 24h」对比，同号再谈上线。
+    if cfg.get("shadow_sig", True):
+        try:
+            import strategies.shadow_sig as SHS
+            prices = {}
+            for iid, row in frames.items():
+                df = row.get("15m")
+                if hasattr(df, "columns") and len(df):
+                    prices[iid] = float(df["close"].iloc[-1])
+            shadow_res.append(SHS.advance(st, {**ctx, "prices": prices}))
+            T.save_state(st)
+        except Exception as e:
+            _log(log, f"  影子信号出场异常 {type(e).__name__}: {e}")
+
     # 名额有限时先挑质量最高的（排序规则由策略给：ADX > ATR）
     if strat is not None:
         cands.sort(key=lambda c: strat.rank(c), reverse=True)

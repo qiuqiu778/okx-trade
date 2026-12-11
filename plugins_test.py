@@ -1538,6 +1538,57 @@ def test_strategy():
 
 
 
+# ---------------- 12e) 影子策略：信号出场（只记账） ----------------
+def test_shadow_sig():
+    print("\n[12e] 影子策略：信号出场（36h 排名跌出前 K → 平）")
+    import pandas as pd
+    import strategies.shadow_sig as SHS
+
+    idx = pd.date_range(end="2026-12-10 00:00", periods=60, freq="1h", tz="UTC")
+    rets = [0.004, 0.003, 0.002, 0.001, -0.001, -0.002, -0.003, -0.004]
+    ids = [f"S{i}-USDT-SWAP" for i in range(len(rets))]
+
+    def frames_of(ret):
+        c = [100.0 * (1.0 + ret) ** i for i in range(60)]
+        df = pd.DataFrame({"open": c, "high": c, "low": c, "close": c,
+                           "volume": [1.0] * 60}, index=idx)
+        return {"1H": df, "15m": df}
+
+    frames = {iid: frames_of(r) for iid, r in zip(ids, rets)}
+    now = int(idx[-1].timestamp()) + 900
+    ctx = {"now": now, "frames": frames, "ids": ids, "prices": {}}
+    st = {}
+    r = SHS.advance(st, ctx)
+    box = st["shadow_sig"]
+    sides = sorted(int(p["side"]) for p in box["signals"])
+    ok("影子信号出场：开 1 多 1 空", r["opened"] == 2 and sides == [-1, 1], sides)
+    ok("影子信号出场：最强做多/最弱做空",
+       {p["inst"] for p in box["signals"]} == {ids[0], ids[-1]},
+       [p["inst"] for p in box["signals"]])
+    r2 = SHS.advance(st, ctx)
+    ok("同一批数据不重复开仓", r2["opened"] == 0 and r2["open"] == 2, r2)
+
+    # 信号出场：把多单那条的 36h 动量打成 -10%（排名掉到最弱）→ sig 平仓
+    c = frames[ids[0]]["1H"].copy()
+    c.loc[c.index[-1], "close"] = float(c["close"].iloc[-37]) * 0.90
+    c.loc[c.index[-1], "open"] = c.loc[c.index[-1], "close"]
+    frames[ids[0]] = {"1H": c, "15m": frames[ids[0]]["15m"]}
+    r3 = SHS.advance(st, {"now": now + 3600, "frames": frames, "ids": ids, "prices": {}})
+    why = [t["why"] for t in st["shadow_sig"]["trades"]]
+    ok("动量转弱 → 信号出场（不是等 24h）", r3["resolved"] >= 1 and "sig" in why, why)
+
+    # 硬止损：新开仓后价格反向 6% → sl 平
+    st2 = {}
+    SHS.advance(st2, {"now": now, "frames": frames, "ids": ids, "prices": {}})
+    ent = {p["inst"]: p["entry"] for p in st2["shadow_sig"]["signals"]}
+    prices = {iid: px * 0.94 for iid, px in ent.items()}   # 两个假想仓都反向 6%
+    r4 = SHS.advance(st2, {"now": now + 3600, "frames": {}, "ids": ids, "prices": prices})
+    whys2 = [t["why"] for t in st2["shadow_sig"]["trades"]]
+    ok("反向 6% → 硬止损 sl", int((r4.get("resolved") or 0)) >= 1 and "sl" in whys2, whys2)
+    ok("影子信号出场有统计块", (st2["shadow_sig"].get("stats") or {}).get("n", 0) >= 1,
+       st2["shadow_sig"].get("stats"))
+
+
 # ---------------- 12c) 出场管理插件（保本 / 棘轮 / Chandelier） ----------------
 def test_trail():
     print("\n[12c] 出场管理插件：只收紧、不放宽")
@@ -2133,6 +2184,7 @@ def main():
     test_rank()
     test_stock_guard()
     test_trail()
+    test_shadow_sig()
     test_partial_ai()
     test_entry_gates()
     test_strategy()
