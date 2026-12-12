@@ -1809,6 +1809,11 @@ def main():
         return 0
 
     if args.positions:
+        try:
+            eq = api.balance_usdt()
+            log(f"权益 {eq:,.4f} USDT（交易账户；入金后若为 0 说明钱在资金账户，需划转）")
+        except Exception as e:
+            log(f"读权益失败 {type(e).__name__}: {e}")
         show_positions(api)
         return 0
 
