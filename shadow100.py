@@ -45,10 +45,11 @@ def _bars_of(frames, iid):
     return df
 
 
-def _close(sh, p, px, why, now):
-    """按价格 px 平掉一笔影子仓，写成交并更新权益。"""
+def _close(sh, p, px, why, now, frac=1.0):
+    """按价格 px 平掉一笔影子仓（frac<1 = 只平一部分），写成交并更新权益。"""
     side = int(p["side"])
-    notional = float(p["sz"]) * float(p["ctVal"]) * float(p["entry"])
+    frac = max(0.0, min(1.0, float(frac)))
+    notional = float(p["sz"]) * frac * float(p["ctVal"]) * float(p["entry"])
     px = float(px)
     gross = (px / float(p["entry"]) - 1.0) * side * notional
     fee = notional * FEE_BPS / 1e4 * 2          # 开+平
@@ -57,6 +58,7 @@ def _close(sh, p, px, why, now):
     sh["equity"] = float(sh.get("equity") or START_EQ) + pnl
     sh["peak"] = max(float(sh.get("peak") or START_EQ), sh["equity"])
     tr = {"inst": p["inst"], "side": side, "entry": p["entry"], "exit": px,
+          "frac": frac,
           "pnl": round(pnl, 4), "gross": round(gross, 4), "fee": round(fee, 4),
           "r": round(pnl / sl_loss, 4), "why": why,
           "lev": p.get("lev"), "held_min": round((now - float(p["t"])) / 60, 1),
@@ -88,10 +90,21 @@ def step(st, cands, frames, meta, cfg=None, now=None):
             sl_px, tp_px = float(p["sl_px"]), float(p["tp_px"])
             hit_sl = lo <= sl_px if side > 0 else hi >= sl_px
             hit_tp = hi >= tp_px if side > 0 else lo <= tp_px
+            # 分批止盈：+1 单位（= 0.5R）先平一半，剩余止损移到保本，
+            # 余仓继续按移动止盈跑（用户 2026-12-12「满足赚1移动分批止盈」）。
+            part_px = float(p["entry"]) * (1 + 0.5 * float(p["sl_pct"]) * side)
+            hit_part = (hi >= part_px if side > 0 else lo <= part_px)
             if hit_sl:                          # 同 bar 双触发按止损（保守）
                 why, px = "止损", sl_px * (1 - side * _SLIP_BPS / 1e4)
             elif hit_tp:
                 why, px = "止盈", tp_px
+            elif hit_part and not p.get("partial_done"):
+                _close(sh, p, part_px, "分批止盈", now, frac=0.5)
+                p["partial_done"] = True
+                p["sz"] = float(p["sz"]) * 0.5
+                p["sl_px"] = float(p["entry"])   # 剩余仓位止损移到保本
+                p["sl_loss"] = float(p["sl_loss"]) * 0.5
+                cl += 1
             elif (bt - float(p["t"])) >= float(p.get("hold_bars") or 96) * 900:
                 why, px = "时间平仓", close
             p["last_bar"] = bt
@@ -137,7 +150,8 @@ def step(st, cands, frames, meta, cfg=None, now=None):
              "sl_loss": float(plan["sl_loss"]), "t": now,
              "hold_bars": int((cfg.get("hold_bars") or 96)),
              "score": ev.get("score"), "adx": ev.get("adx"),
-             "bar_ts": ev.get("bar_ts"), "last_bar": 0.0}
+             "bar_ts": ev.get("bar_ts"), "last_bar": 0.0,
+             "partial_done": False}
         sh["open"].append(p)
         held.add(iid)
         op += 1

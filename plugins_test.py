@@ -608,8 +608,8 @@ def test_sl_tier():
     sl, tp, lev, t = S.sl_tp_of(0.02)
     ok("高波动 → 10x 档、止损放到 3%", lev == 10 and abs(sl - 0.03) < 1e-9,
        (sl, lev))
-    # 2026-12-12 用户定「止盈止损 1:2」→ 所有档止盈统一 2R
-    ok("10x 档止盈 = 2R", abs(tp - 2.0 * sl) < 1e-9, (tp, sl))
+    # 2026-12-12 用户定「赚1亏2 + 赚1分批止盈」：硬止盈兜底 2.5R
+    ok("10x 档止盈 = 2.5R", abs(tp - 2.5 * sl) < 1e-9, (tp, sl))
 
     sl0, _, lev0, _ = S.sl_tp_of(0.004)
     ok("ATR 0.4% 时止损 = 3.5×ATR = 1.4%", abs(sl0 - 0.014) < 1e-6, sl0)
@@ -618,8 +618,8 @@ def test_sl_tier():
     ok("低波动 → 止损落到 0.6% 地板、杠杆 41-55 档",
        abs(sl2 - 0.006) < 1e-9 and 41 <= lev2 <= 55 and t2.get("lo") == 41,
        (sl2, lev2, t2))
-    ok("低波动档止盈 = 2R（止盈止损 1:2）",
-       abs(tp2 - 2.0 * sl2) < 1e-9, (sl2, tp2))
+    ok("低波动档止盈 = 2.5R（硬止盈兜底）",
+       abs(tp2 - 2.5 * sl2) < 1e-9, (sl2, tp2))
     ok("止损×杠杆不越过 45% 保证金红线", sl2 * lev2 <= 0.45, sl2 * lev2)
     ok("每档都有移动止盈起点、且随杠杆递增",
        all((tt.get("trail_start_roi") or 0) > 0 for tt in S.P["lev_tiers"])
