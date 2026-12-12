@@ -320,6 +320,16 @@ def evaluate(f, cfg=None):
         if side < 0 and rsi_last < float(cfg.get("sync15_rsi_min") or 0.0):
             ev["blocked"] = "RSI杀低"
             return ev
+        # RSI 位置过滤（2026-12-13 联合回测）：多单要动量（RSI≥55）、
+        # 空单只在还没进超卖区时追（RSI≤45）。
+        lo_min = float(cfg.get("rsi_long_min") or 0.0)
+        sh_max = float(cfg.get("rsi_short_max") or 100.0)
+        if side > 0 and rsi_last < lo_min:
+            ev["blocked"] = "RSI偏弱"
+            return ev
+        if side < 0 and rsi_last > sh_max:
+            ev["blocked"] = "RSI偏强"
+            return ev
     # 闸门顺序 = 历史回测验证过的顺序，改顺序不影响结果，只影响「归因归到哪一条」
     if ev["adx"] <= cfg["adx_min"]:
         ev["blocked"] = "ADX<25"
