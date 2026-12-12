@@ -104,7 +104,7 @@ CFG = {
     #   * 薄盘币市价止损的滑点会吃穿计划止损（2026-12-08 NAVER 滑出 1.6%）；
     #   * 新上市币前 30 天没有足够历史，指标都在拟合上市初期的噪音。
     # 0 = 不过滤；顺手把长期负期望的币写进 coin_block 即可剔除。
-    "min_quote_vol_24h": 5_000_000.0,   # 24h 成交额下限（USDT）
+    "min_quote_vol_24h": 3_000_000.0,   # 24h 成交额下限（USDT）
     "min_list_days": 30.0,              # 上市天数下限
     "coin_block": (),                   # 币种黑名单：("BTCUSDT", "BTC") 之类
     "reentry_cool_min": 120, # 同一个币平仓后 120 分钟内不再进（手续费吃人）
@@ -202,6 +202,10 @@ CFG = {
         # （UTC）每笔 R 为负且前后半段同号；叠加日线闸门后：胜率 26.0%→28.2%、每笔 +0.059R→+0.132R
         # （t 2.29，两段 +0.134/+0.130）；线上「赚1亏2」规则 67.6%/-0.007R → 68.7%/+0.023R。
         "hours_skip": (22, 23, 1, 13, 9, 10, 17, 18, 19, 20),
+        # 2026-12-12 用户：「不是每多少分钟扫描一下，而是不论何时只要信号满足条件就开仓」。
+        # >0 = 盘中连续扫描：每 N 秒用「含当前未收线 15m bar」的数据重算一次信号，
+        #       满足条件立即开仓（不再等 15m 收线）；0 = 恢复老的收线对齐。
+        "entry_scan_sec": 60,
         "max_trades_day": 0,    # 0 = 每日不限（用户 2026-12-07 要求）；只有 max_pos=10 的总上限
         # 同向敞口护栏：笔数不限，但同一方向的名义敞口 ≤ 权益 × 倍数
         # （普涨时 50+ 个 6/6 候选，没有它就会 10 仓全做多 = 放大 10 倍的 BTC 多单）
@@ -1270,7 +1274,7 @@ def ensure_account_state():
     return keep
 
 
-def run_once(api, cfg, send, pretend=0.0, entry=True):
+def run_once(api, cfg, send, pretend=0.0, entry=True, forming=False):
     """一轮：仓位管理 +（可选）扫信号开新仓。
 
     entry=False 是「仓位管理轮」：只出场/分批止盈/移动止损/补挂，不扫全池信号。
@@ -1334,7 +1338,8 @@ def run_once(api, cfg, send, pretend=0.0, entry=True):
     # 省掉 ~60 次请求 / 15 秒，信号一到就能立即进（不再等慢扫描跑完）。
     if _m15_fast_path(cfg):
         import m15_live
-        res = m15_live.trade(api, cfg, send, log=log, allow_entry=entry)
+        res = m15_live.trade(api, cfg, send, log=log, allow_entry=entry,
+                             forming=forming)
         if not entry or res is None:
             return                     # 仓位管理轮：不动 last_scan / entry 快照
         b = res.get("breadth") or {}

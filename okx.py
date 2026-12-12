@@ -130,14 +130,17 @@ class Okx:
             "maxLever": float(d.get("lever", 100)),
         }
 
-    def candles(self, inst_id="BTC-USDT-SWAP", bar="4H", limit=300):
+    def candles(self, inst_id="BTC-USDT-SWAP", bar="4H", limit=300, forming=False):
         import pandas as pd
         rows = self.public("/api/v5/market/candles",
                            {"instId": inst_id, "bar": bar, "limit": limit})
         df = pd.DataFrame(rows, columns=[
             "ts", "open", "high", "low", "close", "vol",
             "volCcy", "volCcyQuote", "confirm"])
-        df = df[df["confirm"] == "1"]          # 只要收过盘的 bar，避免用未完成 K 线
+        # 默认只要收过盘的 bar（避免用未完成 K 线）；forming=True 时保留最后一根
+        # 未收线 bar，供「盘中信号满足就开仓」的连续扫描用（2026-12-12 用户要求）。
+        if not forming:
+            df = df[df["confirm"] == "1"]
         df["time"] = pd.to_datetime(df["ts"].astype("int64"), unit="ms", utc=True)
         for c in ["open", "high", "low", "close", "vol"]:
             df[c] = df[c].astype(float)

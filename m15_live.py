@@ -97,6 +97,36 @@ def _load_frames(api, ids, fast=None):
     return out
 
 
+def _forming_frames(api, frames, workers=8):
+    """把每个币的 15m 换成「包含当前未收线 bar」的版本，用于盘中连续扫描。
+
+    用户 2026-12-12：「不是每多少分钟扫描一下，而是不论何时只要信号满足条件就开仓」。
+    1H/4H/1D 仍用已收线数据（大周期不需要抢这一根）；只有 15m 用 forming，
+    所以每轮多 1 次/币 的 15m 请求，其余走缓存。
+    注意：未收线 bar 的指标会随价格变化（可能的 repaint），这是盘中入场的代价。
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    out = {}
+    items = [(iid, row) for iid, row in (frames or {}).items()]
+    if not items:
+        return frames
+    def one(iid_row):
+        iid, row = iid_row
+        try:
+            df = api.candles(iid, "15m", 300, forming=True)
+        except Exception:
+            return iid, row
+        if not hasattr(df, "columns") or len(df) < 260:
+            return iid, row
+        new = dict(row or {})
+        new["15m"] = df
+        return iid, new
+    with ThreadPoolExecutor(max_workers=min(workers, len(items))) as ex:
+        for iid, row in ex.map(one, items):
+            out[iid] = row
+    return out
+
+
 def _dirs_of(frames_row):
     """从已经抓好的 K 线算 1H / 4H 方向（0 = 数据不够，不参与）。"""
     d1, d4 = frames_row.get("1H"), frames_row.get("4H")
@@ -959,7 +989,7 @@ def _rank(ev):
     return (float(ev.get("adx") or 0), -float(ev.get("atr_pct") or 0))
 
 
-def trade(api, cfg, send, log=None, now=None, allow_entry=True):
+def trade(api, cfg, send, log=None, now=None, allow_entry=True, forming=False):
     """一轮：出场 → 保护巡检 → （可选）扫信号开仓。策略由 strategies 注册表决定。
 
     allow_entry=False = 仓位管理轮：只做出场/分批止盈/移动止损/补挂，不抓全池 K 线、
@@ -1149,7 +1179,16 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True):
               f"（大盘 {breadth['regime']} / {breadth.get('phase_label') or '阶段未知'}"
               f" 4H {_pct(breadth.get('avg4'))} 1H {_pct(breadth.get('avg1'))}）")
 
-    ctx = {"ids": ids, "frames": frames, "meta": meta, "pos": pos,
+    # 连续扫描（2026-12-12）：开仓判定用「包含当前未收线 15m bar」的数据，
+    # 盘中信号一满足就开，不再等 15m 收线。出场/影子账本仍用已收线 frames。
+    frames_closed = frames
+    if forming:
+        frames_scan = _forming_frames(api, frames_closed)
+        if fast is not None:
+            _log(log, "  盘中信号扫描：15m 用未收线 bar（其余周期已收线）")
+    else:
+        frames_scan = frames_closed
+    ctx = {"ids": ids, "frames": frames_scan, "meta": meta, "pos": pos,
            "equity": equity, "breadth": breadth, "now": now, "st": st,
            "cfg": cfg, "log": log, "quiet": False}
     cands = []
@@ -1194,7 +1233,7 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True):
         try:
             import strategies.shadow_sig as SHS
             prices = {}
-            for iid, row in frames.items():
+            for iid, row in frames_closed.items():
                 df = row.get("15m")
                 if hasattr(df, "columns") and len(df):
                     prices[iid] = float(df["close"].iloc[-1])
@@ -1210,7 +1249,7 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True):
     if cfg.get("shadow100", True):
         try:
             import shadow100 as SH100
-            sev = SH100.step(st, cands, frames, meta, mc, now)
+            sev = SH100.step(st, cands, frames_closed, meta, mc, now)
             so = st.get("shadow100") or {}
             if sev.get("opened") or sev.get("closed"):
                 ss = SH100.stats(so)
@@ -1329,6 +1368,15 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True):
         ev = c.get("ev") or {}
         side = int(c.get("side") or ev.get("side") or 0)
         price = float(c["price"])
+        # 连续扫描（每 entry_scan_sec 秒一轮）时，同一根未收线 bar 可能反复出现：
+        # 挂单没成交允许重试，但每根 bar 最多 ENTRY_TRY_MAX 次，避免刷单/占满主循环。
+        ENTRY_TRY_MAX = 3
+        tries = st.setdefault("entry_try", {})
+        rec = tries.get(iid) or {}
+        if int(rec.get("bar") or 0) == int(c.get("bar_ts") or 0) \
+                and int(rec.get("n") or 0) >= ENTRY_TRY_MAX:
+            _blk("同bar重试上限")
+            continue
 
         # 同向闸门（2026-12-07 22:56 用户选定的 C 方案）：
         #   1) 同方向最多同时持 max_same_side 个仓——治「11 个多单一起被一段下跌扫光」
@@ -1477,6 +1525,13 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True):
             slots -= 1
             planned += 1
             continue
+        tries = st.setdefault("entry_try", {})
+        rec = tries.get(iid) or {}
+        if int(rec.get("bar") or 0) != int(c.get("bar_ts") or 0):
+            tries[iid] = {"bar": int(c.get("bar_ts") or 0), "n": 1}
+        else:
+            rec["n"] = int(rec.get("n") or 0) + 1
+            tries[iid] = rec
         try:
             # 只做 maker：post_only 挂单，不成交就刷新盘口再挂；追不到就放弃这一笔，
             # 绝不转市价（成本从 9bp 降到 4.5bp 的关键）。次数/等待由 _maker_params 给：

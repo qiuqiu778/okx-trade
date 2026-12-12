@@ -424,6 +424,7 @@ def main():
     t_start = time.time()
     deadline = t_start + args.max_minutes * 60
     last_algo = last_signal = last_status = last_manage = last_fee = 0.0
+    last_entry_scan = 0.0
     scanned_bar = retried_bar = rescanned_bar = 0
     entry_primary = {}
     stale = 0
@@ -613,16 +614,25 @@ def main():
             # 4) 开仓扫描：跟 15m 收线对齐（每根 bar 一次 + 条件补扫）
             #    其余时间只做仓位管理，保证出场/分批止盈/移动止损还是 5 分钟级——
             #    不能因为「开仓改成 15 分钟一次」把止损响应也拖慢。
-            act = entry_due(time.time(), scanned_bar, retried_bar, rescanned_bar,
-                            entry_primary, stale,
-                            max_gap_sec=float((cfg.get("m15") or {})
-                                              .get("max_gap_min") or 8) * 60)
+            scan_sec = float((cfg.get("m15") or {}).get("entry_scan_sec") or 0)
+            act = None
+            if scan_sec > 0:
+                # 盘中连续扫描（2026-12-12 用户要求）：不论 15m 有没有收线，
+                # 每 scan_sec 秒用未收线 bar 重算一次信号，满足就开。
+                if time.time() - last_entry_scan >= scan_sec:
+                    act = ("scan", bar_clock(time.time())[0])
+            else:
+                act = entry_due(time.time(), scanned_bar, retried_bar, rescanned_bar,
+                                entry_primary, stale,
+                                max_gap_sec=float((cfg.get("m15") or {})
+                                                  .get("max_gap_min") or 8) * 60)
             if act:
                 kind, bar = act
+                last_entry_scan = time.time()
                 t0 = time.time()
                 before = stale_bar_count() if kind == "scan" else None
                 try:
-                    T.run_once(api, cfg, send=enabled)
+                    T.run_once(api, cfg, send=enabled, forming=scan_sec > 0)
                     st_after = T.load_state()
                     e_after = st_after.get("entry") or {}
                     # 只认「这一轮刚写的」开仓快照：熔断/当日亏损等早退分支不会更新
