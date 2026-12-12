@@ -570,6 +570,8 @@ def main():
                                    "liq": p.get("liq"), "upl": p.get("upl")}
                                   for iid, p in pos.items()],
                     "max_pos": cfg["max_pos"],
+                    # 账户类型：面板据此决定「模拟盘」标签；影子账本永远只记不下单
+                    "account_mode": "demo" if getattr(api, "demo", False) else "live",
                     "rounds": rounds,
                     "uptime_min": round((time.time() - t_start) / 60, 1),
                     "recent_trades": trades,

@@ -141,7 +141,8 @@ def step(st, cands, frames, meta, cfg=None, now=None):
         sh["open"].append(p)
         held.add(iid)
         op += 1
-    # 浮动盈亏（只展示，不进 equity）
+    # 浮动盈亏（只展示，不进 equity）；同时把每个仓的最新价/浮盈写进记录，
+    # 面板要显示「影子开仓/平仓」就得有 mark，不能只给一个总数。
     upl = 0.0
     for p in sh["open"]:
         df = _bars_of(frames, p["inst"])
@@ -149,7 +150,11 @@ def step(st, cands, frames, meta, cfg=None, now=None):
             continue
         px = float(df["close"].iloc[-1])
         notional = float(p["sz"]) * float(p["ctVal"]) * float(p["entry"])
-        upl += (px / float(p["entry"]) - 1.0) * int(p["side"]) * notional
+        up = (px / float(p["entry"]) - 1.0) * int(p["side"]) * notional
+        p["mark"] = round(px, 10)
+        p["upl"] = round(up, 4)
+        p["upl_roi"] = round(up / max(notional / max(int(p["lev"]), 1), 1e-9), 4)
+        upl += up
     sh["upl"] = round(upl, 4)
     sh["updated"] = int(now)
     st["shadow100"] = sh
@@ -189,8 +194,8 @@ def payload(st):
         return {"stats": None, "open": [], "recent": []}
     s = stats(sh)
     return {"stats": s,
-            "open": [{k: p.get(k) for k in ("inst", "side", "lev", "entry", "sl_px",
-                                            "tp_px", "score")}
+            "open": [{k: p.get(k) for k in ("inst", "side", "lev", "entry", "mark",
+                                            "upl", "upl_roi", "sl_px", "tp_px", "score")}
                      for p in (sh.get("open") or [])],
             "recent": [{"inst": t.get("inst"), "side": t.get("side"), "pnl": t.get("pnl"),
                         "r": t.get("r"), "why": t.get("why"), "held_min": t.get("held_min")}

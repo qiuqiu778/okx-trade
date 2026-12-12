@@ -71,7 +71,10 @@ class Okx:
             headers["OK-ACCESS-SIGN"] = self._sign(ts, method, reqpath, data)
             headers["OK-ACCESS-TIMESTAMP"] = ts
             headers["OK-ACCESS-PASSPHRASE"] = self.passphrase
-        if self.demo:
+        # 2026-12-12：模拟盘标记只发给**私有接口**。公开行情（K 线/ticker/合约参数）
+        # 必须走真实盘口——之前混着发 x-simulated-trading，信号是拿模拟盘行情算的，
+        # 用户报「模拟账号信号不准」、SPK 那笔 0.0106 的价格异常都出在这。
+        if self.demo and auth:
             headers["x-simulated-trading"] = "1"
 
         url = self.base + reqpath
