@@ -34,7 +34,7 @@ import trader as T
 import universe as U
 from okx import OkxError
 
-SCAN_SPECS = (("15m", 300), ("1H", 200), ("4H", 200))
+SCAN_SPECS = (("15m", 300), ("1H", 200), ("4H", 200), ("1D", 120))
 
 
 def _evaluator(cfg):

@@ -18,6 +18,23 @@ def _dirs_of(row):
     return h1, h4
 
 
+def _d1_of(row):
+    """日线大方向（2026-12-12 用户「胜率低是信号/入场问题」复盘后加的闸门）。
+
+    口径：只用**已收线**的日线（okx.candles 本身只返回 confirm=1），EMA20 vs EMA50 方向。
+    回测（12 币 2 年、同一出场）：
+      * 日线同向：TP2.5R 胜率 27.0% / +0.095R（t 1.82），两段 +0.096/+0.094
+      * 日线反向：胜率 24.2% / -0.002R，两段都差 → 反向单不做
+    和现有 1H/4H 闸门是同一思路（顺大周期），但周期更大、更能挡熊市里的反弹多单。
+    """
+    d = row.get("1D")
+    # okx.candles 只返回 confirm=1 的已收线 bar，最后一根就是昨天收盘的日线，
+    # 正好等于回测里「用前一交易日收盘算日线方向」的口径，不用再 shift。
+    if not hasattr(d, "columns") or len(d) < 60:
+        return 0.0
+    return S.dir_from(d, 20, 50)
+
+
 @register
 class M15Strategy(Strategy):
     name = "m15"
@@ -35,7 +52,8 @@ class M15Strategy(Strategy):
         sync = str(mc.get("signal_set") or "m15") == "sync15"
         need = int(mc.get("sync15_need", 5)) if sync else int(mc["need"])
         mvalid = int(mc.get("sync15_min_valid", 5)) if sync else int(mc["min_valid"])
-        return {"need": need, "min_valid": mvalid,
+        return {"daily_gate": True, "hours_skip": list(mc.get("hours_skip") or ()),
+                "need": need, "min_valid": mvalid,
                 "signal_set": str(mc.get("signal_set") or "m15"),
                 "htf_mode": str(mc.get("htf_mode") or "either"),
                 "sync15_need": mc.get("sync15_need"),
@@ -86,14 +104,21 @@ class M15Strategy(Strategy):
             return self.mc
         return {**self.mc, **(prof.get(self._group(iid)) or {})}
 
-    def _evaluate(self, df, h1, h4, iid=""):
+    def _evaluate(self, df, h1, h4, iid="", d1=0.0):
         mc = self._mc_for(iid)
         if self.kind_sig == "ind":
             import plugins.indicators as IND
             F = IND.build(df, htf=h1, htf4=h4)
-            return IND.evaluate(F, mc.get("ind") or IND.DEFAULT_CFG)
-        f = S.build(df, htf=h1, htf4=h4)
-        return S.evaluate(f, mc)
+            ev = IND.evaluate(F, mc.get("ind") or IND.DEFAULT_CFG)
+        else:
+            f = S.build(df, htf=h1, htf4=h4)
+            ev = S.evaluate(f, mc)
+        # 日线方向闸门（2026-12-12）：大周期反向的信号丢弃，雷达显示「日线反向」。
+        ev["d1"] = float(d1 or 0.0)
+        if ev.get("ok") and d1 and int(ev.get("side") or 0) * int(d1) < 0:
+            ev["ok"] = False
+            ev["blocked"] = "日线反向"
+        return ev
 
     # ---------- 决策点 ----------
     def scan(self, ctx):
@@ -115,7 +140,7 @@ class M15Strategy(Strategy):
                 h1, h4 = _dirs_of(row)
                 if h1 == 0 or h4 == 0:
                     continue
-                ev = self._evaluate(df, h1, h4, iid)
+                ev = self._evaluate(df, h1, h4, iid, d1=_d1_of(row))
             except Exception as e:
                 if self._log:
                     self._log(f"    {iid} 计算失败 {type(e).__name__}")

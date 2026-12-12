@@ -1844,7 +1844,7 @@ def test_entry_gates():
         stg._dirs_of = None
         old_dirs = M15._dirs_of
         M15._dirs_of = lambda row: (1.0, 1.0)
-        stg._evaluate = lambda df, h1, h4, iid="": {
+        stg._evaluate = lambda df, h1, h4, iid="", d1=0.0: {
             "ok": True, "blocked": "", "side": 1, "bar_ts": int(time.time()) // 900 * 900,
             "score": 7, "valid": 7, "need": 6, "atr": 1.0, "atr_pct": 0.01,
             "price": 100.0, "adx": 30.0, "detail": {}}
