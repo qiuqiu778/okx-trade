@@ -580,6 +580,12 @@ def main():
                               "sum_pnl": round(sum(t.get("pnl") or 0 for t in stat_tr), 4),
                               "excluded": len(trades) - len(stat_tr)},
                     "last_scan": stx.get("last_scan"),
+                    # 币种池：今天扫哪些币、被什么筛掉（2026-12-12 用户要求加 meme、最多 50 个）
+                    "pool": {"day": stx.get("pool_day"),
+                             "n": len(stx.get("pool") or []),
+                             "ids": stx.get("pool") or [],
+                             "dropped": stx.get("pool_dropped") or {},
+                             "missing": (stx.get("pool_missing") or [])[:40]},
                     # 开仓闸门：为什么「名额还有、信号也有」却没开单
                     "entry": stx.get("entry"),
                     "scan_top": stx.get("scan_top"),

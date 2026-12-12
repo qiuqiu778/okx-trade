@@ -62,7 +62,7 @@ STOCK = {
 }
 
 # 名单版本：加品种后要 +1，池子缓存签名里带着它，否则当天沿用老池子、新规则不生效
-LIST_VERSION = 3
+LIST_VERSION = 4
 # 准入规则版本（流动性下限 / 上市时长 / 黑名单）：规则变了也要重建池子，
 # 否则当天继续用按老规则选的币（2026-12-09 加）。
 ADMIT_VERSION = 1
@@ -123,6 +123,18 @@ WELL_KNOWN = {
     "ARB", "OP", "IMX", "INJ", "TIA", "SEI", "RENDER", "FET", "TAO", "GRT",
     "SAND", "MANA", "AXS", "GALA", "CHZ", "PYTH", "JUP", "ONDO", "ENA", "WLD",
     "EIGEN", "ORDI", "SHIB", "PEPE", "WIF", "BONK", "FLOKI",
+    # 2026-12-12 用户：「筛选的币种太少，加上狗狗币等 meme，最多 50 个」。
+    #  1) 主流 meme 补齐（DOGE 本来就在上面主流里）：SHIB/PEPE/WIF/BONK/FLOKI 已有，
+    #     再补这一轮里知名度够、OKX 有 USDT 永续的 meme；
+    #  2) 二线知名币补齐，让「知名币池」够 50 个可选，按 24h 成交额取前 50。
+    "TRUMP", "BOME", "POPCAT", "MEME", "MOG", "PNUT", "NEIRO", "GOAT",
+    "CHILLGUY", "ACT", "FARTCOIN", "AI16Z", "VIRTUAL",
+    # 二线知名公链 / DeFi / L2 / 老牌（OKX 有 USDT 永续的常见标的）
+    "XTZ", "EGLD", "THETA", "IOTA", "ONE", "KAVA", "ROSE", "CFX", "AR", "W",
+    "ZRO", "BLAST", "MANTA", "JTO", "ETHFI", "PENDLE", "STRK", "ARKM", "AEVO",
+    "BLUR", "ENS", "LPT", "MASK", "ZIL", "SUSHI", "YFI", "BAL", "ZRX", "KNC",
+    "BAND", "STORJ", "CKB", "MINA", "CELO", "IOTX", "ANKR", "JASMY", "BAT",
+    "ENJ", "GMT", "APE", "RPL", "MORPHO", "AERO", "USUAL", "S", "TAIKO",
 }
 
 

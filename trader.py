@@ -64,6 +64,8 @@ CFG = {
     "well_known_only": (os.getenv("OKX_WELL_KNOWN") or "1").strip().lower()
                        not in ("0", "false", "no", "off"),
     "top_n": 50,
+    # 扫描/交易池上限（用户 2026-12-12：知名币 + meme，最多 50 个）
+    "pool_cap": 50,
     "n_major": 8,           # 主流几个
     "n_alt": 92,            # 山寨几个（合计 100 个，只剔除股票代币；用户 2026-12-07 要求扫前 100）
     "max_daily_loss": 0.20,      # 当日亏 20% 停止开新单（用户 2026-12-07 要求，原 10%）
@@ -542,7 +544,8 @@ def pool_sig(cfg):
             + f"|qv{float(cfg.get('min_quote_vol_24h') or 0):g}"
             + f"|age{float(cfg.get('min_list_days') or 0):g}"
             + f"|blk{blk}|a{U.ADMIT_VERSION}" + f"|u{U.LIST_VERSION}"
-            + f"|wk{1 if cfg.get('well_known_only') else 0}")
+            + f"|wk{1 if cfg.get('well_known_only') else 0}"
+            + f"|cap{int(cfg.get('pool_cap') or 0)}")
 
 
 def get_pool(api, cfg, st):
@@ -564,9 +567,14 @@ def get_pool(api, cfg, st):
                  block=tuple(cfg.get("coin_block") or ()))
     wk = bool(cfg.get("well_known_only"))
     if cfg.get("scan_all"):
-        picked, _meta, dropped = U.universe(api, 10 ** 6, cfg["allow"],
-                                            min_max_lev=min_lev, well_known=wk,
-                                            **admit)
+        picked, _meta, dropped = U.universe(
+            api, int(cfg.get("pool_cap") or 50), cfg["allow"],
+            min_max_lev=min_lev, well_known=wk, **admit)
+        # 白名单里「OKX 根本没有这个 USDT 永续」的名字：手机面板能直接看到，
+        # 不用再翻 Actions 日志猜为什么池子只有 21 个（2026-12-12）。
+        missing = sorted(b for b in U.WELL_KNOWN
+                         if f"{b}-USDT-SWAP" not in _meta)
+        st["pool_missing"] = missing
     else:
         picked, _meta, dropped = U.pick_pool(api, cfg["n_major"], cfg["n_alt"],
                                              cfg["allow"], well_known=wk, **admit)
@@ -574,6 +582,7 @@ def get_pool(api, cfg, st):
     st["pool_day"] = today
     st["pool_sig"] = sig
     st["pool"] = ids
+    st["pool_dropped"] = dropped
     save_state(st)
     log(f"重建今日池子（{today}）：{len(ids)} 个  过滤掉 {dropped}")
     return ids, dropped

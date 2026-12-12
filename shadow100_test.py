@@ -37,7 +37,7 @@ def test_whitelist():
     ok("BTC 在名单", U.is_well_known("BTC-USDT-SWAP"))
     ok("SPK 不在名单", not U.is_well_known("SPK-USDT-SWAP"))
     ok("股票代币不在名单", not U.is_well_known("SPCX-USDT-SWAP"))
-    ok("名单规模合理", 40 <= len(U.WELL_KNOWN) <= 90, len(U.WELL_KNOWN))
+    ok("名单规模合理", 50 <= len(U.WELL_KNOWN) <= 150, len(U.WELL_KNOWN))
 
 
 def test_shadow_open_close():
@@ -100,10 +100,54 @@ def test_shadow_sl_first():
        st["shadow100"]["trades"][-1]["r"])
 
 
+def test_shadow_partial_trail():
+    """分批止盈 → 余仓移动止盈（用户 2026-12-12 23:04 的要求）：
+    一笔仓只出一条成交、余仓止损跟着峰值抬高、回落时标「移动止盈」而不是「止损」。"""
+    print("[4] 分批止盈 + 余仓移动止盈")
+    st = {}
+    t0 = time.time()
+    df = _frame(end=t0)
+    frames = {"SOL-USDT-SWAP": {"15m": df}}
+    meta = {"SOL-USDT-SWAP": {"ctVal": 1.0, "lotSz": 1.0, "minSz": 1.0, "maxLev": 50}}
+    cfg = {"risk_pct": 0.006, "hold_bars": 96, "lev_mode": "max"}
+    cands = [{"inst": "SOL-USDT-SWAP", "price": float(df["close"].iloc[-1]),
+              "bar_ts": 1, "ev": {"side": 1, "atr_pct": 0.006, "adx": 30.0,
+                                  "score": 5.0, "bar_ts": 1}}]
+    S100.step(st, cands, frames, meta, cfg, t0 + 1)
+    p = st["shadow100"]["open"][0]
+    entry, sl = p["entry"], p["sl_pct"]
+    part = entry * (1 + 0.5 * sl)
+    d1 = _frame(end=t0 + 900, n=41)
+    d1.iloc[-1, d1.columns.get_loc("high")] = part * 1.001
+    d1.iloc[-1, d1.columns.get_loc("close")] = part
+    r = S100.step(st, [], {"SOL-USDT-SWAP": {"15m": d1}}, meta, cfg, t0 + 900)
+    ok("分批止盈执行（不另出成交）", r["closed"] == 1 and len(st["shadow100"]["trades"]) == 0, r)
+    p = st["shadow100"]["open"][0]
+    ok("余仓止损先移到保本", abs(p["sl_px"] - entry) < 1e-9, p["sl_px"])
+
+    d2 = _frame(end=t0 + 1800, n=42)
+    d2.iloc[-1, d2.columns.get_loc("high")] = entry * (1 + 2.2 * sl)
+    d2.iloc[-1, d2.columns.get_loc("close")] = entry * (1 + 2.0 * sl)
+    S100.step(st, [], {"SOL-USDT-SWAP": {"15m": d2}}, meta, cfg, t0 + 1800)
+    p = st["shadow100"]["open"][0]
+    ok("余仓止损跟着峰值抬高", p["sl_px"] > entry, p["sl_px"])
+
+    d3 = _frame(end=t0 + 2700, n=43)
+    d3.iloc[-1, d3.columns.get_loc("low")] = entry * (1 + 0.2 * sl)
+    d3.iloc[-1, d3.columns.get_loc("close")] = entry * (1 + 0.3 * sl)
+    S100.step(st, [], {"SOL-USDT-SWAP": {"15m": d3}}, meta, cfg, t0 + 2700)
+    trs = st["shadow100"]["trades"]
+    ok("平仓记录只有 1 条（分批合并）", len(trs) == 1, trs)
+    ok("标注为移动止盈", trs and trs[0]["why"] == "移动止盈", trs)
+    ok("整笔 R 为正", trs and trs[0]["r"] > 0, trs)
+    ok("成交里标记过分批", trs and trs[0]["partial"] is True, trs)
+
+
 if __name__ == "__main__":
     test_whitelist()
     test_shadow_open_close()
     test_shadow_sl_first()
+    test_shadow_partial_trail()
     print("=" * 50)
     print(f"通过 {OK} 项，失败 {len(BAD)} 项")
     if BAD:

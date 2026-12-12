@@ -331,6 +331,17 @@ def _trail_stop(api, pos, meta, send, log, mc, now, skip=()):
                                 info.get("sl_pct") or 0, tp_pct, atr)
             if extra is not None and (tgt is None or float(extra) > tgt):
                 tgt = float(extra)
+        # 分批止盈后的余仓：连续移动止盈（用户 2026-12-12「止盈一半另外的移动止盈止损」）。
+        # 峰值浮盈 ≥ 1.5R 后启动，止损 = 峰值 − 1.5R，只抬不降、最低保本；
+        # 回测（12 币 2 年）：比「保本不动」的期望持平，但能把「止盈后回落」变成锁利，
+        # 不会再把余仓打回保本甚至记成止损。
+        if info.get("partial"):
+            r1_roi = float(info.get("sl_pct") or 0) * lev
+            peak_roi = (peak - entry) * sign / entry * lev
+            if r1_roi > 0 and peak_roi >= 1.5 * r1_roi:
+                lock = peak_roi - 1.5 * r1_roi
+                if lock > 0 and (tgt is None or lock > tgt):
+                    tgt = lock
         if tgt is None:
             continue
         if cap > 0:
