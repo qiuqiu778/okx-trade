@@ -52,9 +52,17 @@ CFG = {
     # 信号出场影子（2026-12-11 用户要求）：同 xsm 入场，出场按实时排名信号；
     # 回测里它比现状差（+19.2→+9.3bp/日），先纸面跑两周看实时是否同号。XSM_SIG_SHADOW=0 关。
     "shadow_sig": (os.getenv("XSM_SIG_SHADOW") or "1").strip().lower() not in ("0", "false", "no"),
+    # 2026-12-12 用户要求：影子账本 100u（跟现役 15m 信号模拟开/平，只记账）。
+    # 关掉：GitHub 仓库变量 SHADOW100=0（watch.yml 透传）。
+    "shadow100": (os.getenv("SHADOW100") or "1").strip().lower() not in ("0", "false", "no", "off"),
     # 2026-12-07 用户要求：雷达 5 分钟扫一次**全部** USDT 永续（只剔除股票代币），
     # 不再只取成交额前 100 个。K 线有「缓存到下一根收线」，大部分周期是缓存命中。
     "scan_all": True,
+    # 2026-12-12 用户要求「只做主流币（知名）和知名山寨币」：
+    # 只交易 universe.WELL_KNOWN 里的 65 个知名品种，新币/土狗/股票代币一律不进池。
+    # 一键关掉：GitHub 仓库变量 OKX_WELL_KNOWN=0（watch.yml 透传）。
+    "well_known_only": (os.getenv("OKX_WELL_KNOWN") or "1").strip().lower()
+                       not in ("0", "false", "no", "off"),
     "top_n": 50,
     "n_major": 8,           # 主流几个
     "n_alt": 92,            # 山寨几个（合计 100 个，只剔除股票代币；用户 2026-12-07 要求扫前 100）
@@ -158,7 +166,8 @@ CFG = {
         # 2026-12-07 放宽止损（12 币 2 年扫描：2.5×ATR/1.2% 上限 → -0.016R、止损率 95%；
         # 3.5×ATR/2.0% 上限 → +0.030R t=1.95、前后两段都正、止损率 81%）
         "sl_mult": 3.5,         # 止损 = 3.5 × ATR(14)
-        "tp_r": 3.0,            # 止盈 = 3R
+        # 2026-12-12 用户定「止盈止损 1:2」→ 止盈 = 2R（风险 1、收益 2）
+        "tp_r": 2.0,
         "hold_bars": 96,        # 持满 24 小时时间止损
         "sl_lo": 0.006, "sl_hi": 0.020,   # 止损保底 0.6%（2026-12-08：0.6% 以下易被插针扫）
         # 按杠杆分档的止盈止损 + 移动止盈起点（用户 2026-12-08）
@@ -166,13 +175,13 @@ CFG = {
         #   trail_start_roi：保证金收益率到这条线 → 止损上移；之后每 +10% 再上移一档
         #   例：30x 到 35% 设 35%，涨到 45% 设 45%，回落到 45% 平仓（只抬不降）
         "lev_tiers": [
-            {"lo": 10, "hi": 19, "sl_lo": 0.006, "sl_hi": 0.030, "tp_r": 2.5, "trail_start_roi": 0.20},
-            {"lo": 20, "hi": 29, "sl_lo": 0.006, "sl_hi": 0.025, "tp_r": 2.5, "trail_start_roi": 0.28},
-            {"lo": 30, "hi": 40, "sl_lo": 0.006, "sl_hi": 0.020, "tp_r": 3.0, "trail_start_roi": 0.35},
-            {"lo": 41, "hi": 55, "sl_lo": 0.006, "sl_hi": 0.014, "tp_r": 3.0, "trail_start_roi": 0.45},
-            {"lo": 56, "hi": 70, "sl_lo": 0.006, "sl_hi": 0.010, "tp_r": 3.5, "trail_start_roi": 0.55},
-            {"lo": 71, "hi": 85, "sl_lo": 0.006, "sl_hi": 0.008, "tp_r": 4.0, "trail_start_roi": 0.65},
-            {"lo": 86, "hi": 100, "sl_lo": 0.006, "sl_hi": 0.007, "tp_r": 4.5, "trail_start_roi": 0.75},
+            {"lo": 10, "hi": 19, "sl_lo": 0.006, "sl_hi": 0.030, "tp_r": 2.0, "trail_start_roi": 0.20},
+            {"lo": 20, "hi": 29, "sl_lo": 0.006, "sl_hi": 0.025, "tp_r": 2.0, "trail_start_roi": 0.28},
+            {"lo": 30, "hi": 40, "sl_lo": 0.006, "sl_hi": 0.020, "tp_r": 2.0, "trail_start_roi": 0.35},
+            {"lo": 41, "hi": 55, "sl_lo": 0.006, "sl_hi": 0.014, "tp_r": 2.0, "trail_start_roi": 0.45},
+            {"lo": 56, "hi": 70, "sl_lo": 0.006, "sl_hi": 0.010, "tp_r": 2.0, "trail_start_roi": 0.55},
+            {"lo": 71, "hi": 85, "sl_lo": 0.006, "sl_hi": 0.008, "tp_r": 2.0, "trail_start_roi": 0.65},
+            {"lo": 86, "hi": 100, "sl_lo": 0.006, "sl_hi": 0.007, "tp_r": 2.0, "trail_start_roi": 0.75},
         ],
         "trail_step_roi": 0.10,  # 移动止盈步长（保证金 ROI 每 +10% 上移一档）
         "sl_margin_frac": 0.30,  # 止损打掉 = 保证金 30% → 反推杠杆
@@ -522,7 +531,8 @@ def pool_sig(cfg):
     return (base + f"|lev{float(cfg.get('pool_min_max_lev') or 0):g}"
             + f"|qv{float(cfg.get('min_quote_vol_24h') or 0):g}"
             + f"|age{float(cfg.get('min_list_days') or 0):g}"
-            + f"|blk{blk}|a{U.ADMIT_VERSION}" + f"|u{U.LIST_VERSION}")
+            + f"|blk{blk}|a{U.ADMIT_VERSION}" + f"|u{U.LIST_VERSION}"
+            + f"|wk{1 if cfg.get('well_known_only') else 0}")
 
 
 def get_pool(api, cfg, st):
@@ -542,12 +552,14 @@ def get_pool(api, cfg, st):
     admit = dict(min_quote_vol=float(cfg.get("min_quote_vol_24h") or 0),
                  min_list_days=float(cfg.get("min_list_days") or 0),
                  block=tuple(cfg.get("coin_block") or ()))
+    wk = bool(cfg.get("well_known_only"))
     if cfg.get("scan_all"):
         picked, _meta, dropped = U.universe(api, 10 ** 6, cfg["allow"],
-                                            min_max_lev=min_lev, **admit)
+                                            min_max_lev=min_lev, well_known=wk,
+                                            **admit)
     else:
         picked, _meta, dropped = U.pick_pool(api, cfg["n_major"], cfg["n_alt"],
-                                             cfg["allow"], **admit)
+                                             cfg["allow"], well_known=wk, **admit)
     ids = [r["instId"] for r in picked]
     st["pool_day"] = today
     st["pool_sig"] = sig
@@ -1819,7 +1831,8 @@ def main():
         return 0
 
     if args.pool:
-        picked, meta, dropped = U.pick_pool(api, CFG["n_major"], CFG["n_alt"], CFG["allow"])
+        picked, meta, dropped = U.pick_pool(api, CFG["n_major"], CFG["n_alt"], CFG["allow"],
+                                            well_known=bool(CFG.get("well_known_only")))
         log(f"池内 {len(picked)} 个  过滤掉：{dropped}")
         for i, r in enumerate(picked, 1):
             kind = "主流" if U.is_major(r["instId"]) else (
@@ -1874,7 +1887,8 @@ def main():
         return 0
 
     if args.min_sizes:
-        picked, meta, _ = U.universe(api, CFG["top_n"], CFG["allow"])
+        picked, meta, _ = U.universe(api, CFG["top_n"], CFG["allow"],
+                                     well_known=bool(CFG.get("well_known_only")))
         rows = sorted(
             (meta[r["instId"]]["minSz"] * meta[r["instId"]]["ctVal"] * r["price"],
              r["instId"]) for r in picked)

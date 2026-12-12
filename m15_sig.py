@@ -40,7 +40,9 @@ P = dict(
     # 所以默认放宽到 3.5×ATR、上限 2.0%；杠杆按「止损打掉 = 保证金 30%」反推，
     # 止损放宽 → 杠杆自然降下来（多数落在 30x），单笔权益风险不变。
     sl_mult=3.5,        # 止损 = 3.5 × ATR(14)
-    tp_r=3.0,           # 止盈 = 3R
+    # 2026-12-12 用户定「止盈止损 1:2」→ 止盈 = 2R（风险 1、收益 2）。
+    # 注：2026-12-11 出场实验显示 TP3R 比 TP2R 每笔多 +0.028R，但用户明确要 1:2。
+    tp_r=2.0,           # 止盈 = 2R
     hold_bars=96,       # 持满 24 小时（96 根 15m）无条件平仓
     sl_lo=0.006,        # 止损下限 0.6%（2026-12-08：高杠杆哪怕用 50x，0.6% 以下也容易被插针扫）
     sl_hi=0.020,        # 止损上限 2.0%（全局兜底，分档见 lev_tiers）
@@ -48,19 +50,26 @@ P = dict(
     # 2026-12-08 用户：币种杠杆 10~100x 都要能做（雷达里 10 个 7/6 票的候选被「杠杆不足」挡住）。
     # 实际下单杠杆 = 0.30/止损%（止损保底 0.6% → 最高 50x）；100x 的币照样可做，只是不会用满。
     lev_min=10, lev_max=100,
+    # 2026-12-12 用户要求「杠杆拉满（必须）」：
+    # lev_mode="max" → 每笔直接取该币的最大杠杆，再把止损压到「止损距离×杠杆 ≤ 0.45」
+    # 对应的宽度（强平距离约 1/lev，留 2 倍以上安全垫；100x 时止损 ≈0.45%）。
+    # 风险口径不变：每笔止损亏损仍是权益 × risk_pct，杠杆只决定占用多少保证金；
+    # 代价是杠杆越高止损越窄、越容易被 15m 波动扫掉（回测/影子账本会给出数字）。
+    # "sl" = 老口径（由止损宽度反推杠杆），保留一键回退。
+    lev_mode="max",
     # 按杠杆分档的止盈止损 + 移动止盈起点（用户 2026-12-08）：
     #   sl_lo/sl_hi = 该档允许的止损价格距离（0.6% 保底，防插针扫）
     #   tp_r        = 止盈 = 止损 × 倍数（高杠杆档给更大倍数，价格距离才不至于太近）
     #   trail_start_roi = 保证金收益率到这条线 → 止损上移到该线；之后每 +10% 再上移一档
     #   例：30x 到 35% 设 35%，涨到 45% 设 45%，回落到 45% 就平仓（只抬不降）
     lev_tiers=[
-        {"lo": 10, "hi": 19, "sl_lo": 0.006, "sl_hi": 0.030, "tp_r": 2.5, "trail_start_roi": 0.20},
-        {"lo": 20, "hi": 29, "sl_lo": 0.006, "sl_hi": 0.025, "tp_r": 2.5, "trail_start_roi": 0.28},
-        {"lo": 30, "hi": 40, "sl_lo": 0.006, "sl_hi": 0.020, "tp_r": 3.0, "trail_start_roi": 0.35},
-        {"lo": 41, "hi": 55, "sl_lo": 0.006, "sl_hi": 0.014, "tp_r": 3.0, "trail_start_roi": 0.45},
-        {"lo": 56, "hi": 70, "sl_lo": 0.006, "sl_hi": 0.010, "tp_r": 3.5, "trail_start_roi": 0.55},
-        {"lo": 71, "hi": 85, "sl_lo": 0.006, "sl_hi": 0.008, "tp_r": 4.0, "trail_start_roi": 0.65},
-        {"lo": 86, "hi": 100, "sl_lo": 0.006, "sl_hi": 0.007, "tp_r": 4.5, "trail_start_roi": 0.75},
+        {"lo": 10, "hi": 19, "sl_lo": 0.006, "sl_hi": 0.030, "tp_r": 2.0, "trail_start_roi": 0.20},
+        {"lo": 20, "hi": 29, "sl_lo": 0.006, "sl_hi": 0.025, "tp_r": 2.0, "trail_start_roi": 0.28},
+        {"lo": 30, "hi": 40, "sl_lo": 0.006, "sl_hi": 0.020, "tp_r": 2.0, "trail_start_roi": 0.35},
+        {"lo": 41, "hi": 55, "sl_lo": 0.006, "sl_hi": 0.014, "tp_r": 2.0, "trail_start_roi": 0.45},
+        {"lo": 56, "hi": 70, "sl_lo": 0.006, "sl_hi": 0.010, "tp_r": 2.0, "trail_start_roi": 0.55},
+        {"lo": 71, "hi": 85, "sl_lo": 0.006, "sl_hi": 0.008, "tp_r": 2.0, "trail_start_roi": 0.65},
+        {"lo": 86, "hi": 100, "sl_lo": 0.006, "sl_hi": 0.007, "tp_r": 2.0, "trail_start_roi": 0.75},
     ],
     trail_step_roi=0.10,   # 移动止盈步长：保证金 ROI 每 +10% 上移一档
     risk_pct=0.006,     # 每笔最多亏权益的 0.6%
@@ -414,10 +423,21 @@ def plan(side, price, atr_pct, equity, meta, cfg=None):
     max_lev = int(meta.get("maxLev") or 100)
     if max_lev < cfg["lev_min"]:
         return None, f"该币杠杆上限 {max_lev}x < {cfg['lev_min']}x（不符合红线3）"
-    lev = min(lev, max_lev)
-    # 强平距离必须远大于止损（保守要 2 倍以上）
-    if sl_pct * lev > 0.45:
-        lev = max(cfg["lev_min"], int(0.45 / sl_pct / 5.0) * 5)
+    if str(cfg.get("lev_mode") or "sl") == "max":
+        # 杠杆拉满：先定杠杆，再把止损压进「强平距离的 45%」以内
+        lev = int(min(max_lev, int(cfg["lev_max"])))
+        cap = 0.45 / lev                     # 止损距离上限（价格百分比）
+        sl_pct = min(sl_pct, cap)
+        if sl_pct <= 0.0005:
+            return None, f"止损太窄（{sl_pct*100:.3f}%）"
+        _t = _tier_of(cfg, lev) or {}
+        tier = _t or tier
+        tp_pct = float(_t.get("tp_r", cfg["tp_r"])) * sl_pct
+    else:
+        lev = min(lev, max_lev)
+        # 强平距离必须远大于止损（保守要 2 倍以上）
+        if sl_pct * lev > 0.45:
+            lev = max(cfg["lev_min"], int(0.45 / sl_pct / 5.0) * 5)
     risk = equity * cfg["risk_pct"]
     target = risk / sl_pct
     ctval, lotsz, minsz = meta["ctVal"], meta["lotSz"], meta["minSz"]

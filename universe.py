@@ -109,6 +109,27 @@ def is_major(inst_id):
     return inst_id.split("-")[0].upper() in MAJOR
 
 
+# 知名币白名单（2026-12-12 用户要求：只做主流币和知名山寨币）
+# 口径：市值/成交量前列 + 上架满一年 + 有主流叙事、15m 盘口能撑住的高流动性品种。
+# 不在表里的（新币、土狗、股票代币）一律不交易——用户明确「只做知名」。
+# 想加/减：直接改这里，然后 LIST_VERSION +1 让当日池子重建。
+WELL_KNOWN = {
+    # 主流
+    "BTC", "ETH", "SOL", "BNB", "XRP", "DOGE", "TRX", "AVAX", "LINK", "DOT",
+    "LTC", "BCH", "TON", "SUI", "APT", "ADA", "NEAR", "ATOM", "ICP", "FIL",
+    "ETC", "XLM", "HBAR", "ALGO", "VET", "MATIC", "POL", "STX",
+    # 知名山寨（DeFi / L2 / 老牌公链 / 主流 meme）
+    "UNI", "AAVE", "MKR", "CRV", "LDO", "COMP", "SNX", "1INCH", "DYDX", "GMX",
+    "ARB", "OP", "IMX", "INJ", "TIA", "SEI", "RENDER", "FET", "TAO", "GRT",
+    "SAND", "MANA", "AXS", "GALA", "CHZ", "PYTH", "JUP", "ONDO", "ENA", "WLD",
+    "EIGEN", "ORDI", "SHIB", "PEPE", "WIF", "BONK", "FLOKI",
+}
+
+
+def is_well_known(inst_id):
+    return inst_id.split("-")[0].upper() in WELL_KNOWN
+
+
 def classify(inst_id):
     """按代码前缀分类：crypto / commodity / stock"""
     base = inst_id.split("-")[0].upper()
@@ -181,8 +202,11 @@ def rank_by_volume(api, meta):
 
 
 def pick_pool(api, n_major=4, n_alt=6, allow=("crypto", "commodity"),
-              min_quote_vol=0.0, min_list_days=0.0, block=()):
-    """按 4 主流 + 6 山寨 组池，各自取成交额最大的（含币种准入，2026-12-09）。"""
+              min_quote_vol=0.0, min_list_days=0.0, block=(), well_known=False):
+    """按 4 主流 + 6 山寨 组池，各自取成交额最大的（含币种准入，2026-12-09）。
+
+    well_known=True 时只保留 WELL_KNOWN 白名单里的知名币（2026-12-12 用户要求）。
+    """
     meta = swap_meta(api)
     ranked = rank_by_volume(api, meta)
     majors, alts, dropped = [], [], {}
@@ -190,6 +214,9 @@ def pick_pool(api, n_major=4, n_alt=6, allow=("crypto", "commodity"),
         c = classify(r["instId"])
         if c not in allow:
             dropped[c] = dropped.get(c, 0) + 1
+            continue
+        if well_known and not is_well_known(r["instId"]):
+            dropped["非知名币"] = dropped.get("非知名币", 0) + 1
             continue
         why = admit(r, meta, min_quote_vol=min_quote_vol,
                     min_list_days=min_list_days, block=block)
@@ -202,7 +229,7 @@ def pick_pool(api, n_major=4, n_alt=6, allow=("crypto", "commodity"),
 
 
 def universe(api, n=50, allow=("crypto", "commodity"), min_max_lev=0.0,
-             min_quote_vol=0.0, min_list_days=0.0, block=()):
+             min_quote_vol=0.0, min_list_days=0.0, block=(), well_known=False):
     """全市场 USDT 永续，按成交额排序，只留 allow 里的类别。
 
     min_max_lev > 0 时再把「合约最大杠杆低于这个值」的品种剔掉：
@@ -221,6 +248,9 @@ def universe(api, n=50, allow=("crypto", "commodity"), min_max_lev=0.0,
         lev = float((meta.get(r["instId"]) or {}).get("maxLev") or 0)
         if min_max_lev > 0 and lev < min_max_lev:
             dropped["低杠杆"] = dropped.get("低杠杆", 0) + 1
+            continue
+        if well_known and not is_well_known(r["instId"]):
+            dropped["非知名币"] = dropped.get("非知名币", 0) + 1
             continue
         why = admit(r, meta, min_quote_vol=min_quote_vol,
                     min_list_days=min_list_days, block=block)

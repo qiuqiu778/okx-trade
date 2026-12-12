@@ -1583,3 +1583,29 @@ m15_smoke 全场景通过（换仓场景显式打开）；两个 dsh-go 插件�
 - 只记账不下单，成本 4.5bp；`XSM_SIG_SHADOW=0` 可关；status.shadow 优先展示它
 - 接入 m15_live 扫描末尾（cfg["shadow_sig"]），plugins_test **375 项全绿**、m15_smoke 全过
 - 下一段 watch 接力（约 12:46Z）开始记账，跑两周对比「持满 24h」与「信号出场」的实时期望
+
+## 2026-12-12 18:30 实体盘准备：知名币白名单 + 杠杆拉满 + 止盈止损 1:2 + 100u 影子账本
+
+**用户要求**（截图 + 文字）：改实体盘（模拟账号信号不准）；影子按信号模拟开平、初始 100u；
+只做主流币和知名山寨币；杠杆拉满；15 分钟 K 信号；止盈止损 1:2；策略信号必须更新（参考「知行量化」25 个方案）。
+**实盘探测**：把仓库变量 OKX_DEMO 切 0 后跑只读 `trader.py --check` →
+`HTTP401 APIKey does not match current environment (50101)`：现有 GitHub secrets 是**模拟盘 key**，
+不能直接做实盘，需要用户换实盘子账户 API key（读+交易，禁提币，绑 Actions IP）。已切回 OKX_DEMO=1。
+
+**已落地（A 档，代码合入 main）**
+- `universe.WELL_KNOWN`（65 个：15 主流 + 50 知名山寨）；`CFG["well_known_only"]` 默认开，
+  `OKX_WELL_KNOWN=0` 可关；池子签名带 `wk`，规则变了当日重建。
+- `m15_sig`：`lev_mode="max"` 默认开——杠杆直接取该币最大档，止损压进「强平距离 45%」以内
+  （100x → 止损 0.45%），风险口径不变（每笔止损仍=权益×risk_pct），代价是高杠杆档止损更窄；
+  `"sl"` 保留老口径一键回退。
+- 止盈止损 **1:2**：`tp_r` 与所有 `lev_tiers[].tp_r` 统一 2.0（用户 2026-12-12 定）。
+  注：2026-12-11 出场实验里 TP3R 比 TP2R 每笔多 +0.028R，按用户要求仍改 2R。
+- 新增 `shadow100.py`：100 USDT 影子账本，入场/止损/止盈/杠杆复用 `m15_sig.plan`，
+  用已收线 15m bar 的 high/low 判触发、同 bar 双触发按止损、持满 96 根时间平仓、双边 4.5bp 成本；
+  写 `status.shadow100`（权益/胜率/每笔 R/回撤/在场仓），`SHADOW100=0` 关。
+- 测试：plugins_test **375 项全绿**（新增止盈 2R 断言），`shadow100_test.py` **15 项全绿**。
+- 24h 体检（12-12 18:26）：PASS 9 · WARN 3 · FAIL 0；WARN 仍是 maker 占比 4.4%、3 笔超限成交、
+  xsm 实盘 43 笔 -452U（样本小，不下结论）。
+
+**待办**：① 用户提供实盘 API key 后切 OKX_DEMO=0 + TRADE_ENABLED=true；
+② sig15b v2 全量回测出结果后决定是否替换 sync15；③ 爆仓字段 status.pulse.liq24h_* 未接。

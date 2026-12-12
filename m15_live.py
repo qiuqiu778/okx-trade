@@ -1192,6 +1192,24 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True):
         except Exception as e:
             _log(log, f"  影子信号出场异常 {type(e).__name__}: {e}")
 
+    # ---- 3d) 影子账本 v2：100 USDT 按现役 15m 信号模拟开/平（只记账，不下单）----
+    # 用户 2026-12-12：「影子开仓根据信号模拟开仓平仓，初始 100u」。
+    # 入场/止损/止盈/杠杆和实盘同一套 m15_sig.plan（含 lev_mode 拉满），
+    # 不占实盘名额、不动实盘仓位，用来先验证信号再加钱。
+    if cfg.get("shadow100", True):
+        try:
+            import shadow100 as SH100
+            sev = SH100.step(st, cands, frames, meta, mc, now)
+            so = st.get("shadow100") or {}
+            if sev.get("opened") or sev.get("closed"):
+                ss = SH100.stats(so)
+                _log(log, f"  影子100u：开 {sev['opened']} 平 {sev['closed']}"
+                          f"（持仓 {ss['open']}、权益 {ss['equity']:.2f}u、"
+                          f"已平 {ss['n']} 笔胜率 {ss['win']}）")
+            T.save_state(st)
+        except Exception as e:
+            _log(log, f"  影子100u 异常 {type(e).__name__}: {e}")
+
     # 名额有限时先挑质量最高的（排序规则由策略给：ADX > ATR）
     if strat is not None:
         cands.sort(key=lambda c: strat.rank(c), reverse=True)

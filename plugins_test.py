@@ -608,7 +608,8 @@ def test_sl_tier():
     sl, tp, lev, t = S.sl_tp_of(0.02)
     ok("高波动 → 10x 档、止损放到 3%", lev == 10 and abs(sl - 0.03) < 1e-9,
        (sl, lev))
-    ok("10x 档止盈 = 2.5R", abs(tp - 2.5 * sl) < 1e-9, (tp, sl))
+    # 2026-12-12 用户定「止盈止损 1:2」→ 所有档止盈统一 2R
+    ok("10x 档止盈 = 2R", abs(tp - 2.0 * sl) < 1e-9, (tp, sl))
 
     sl0, _, lev0, _ = S.sl_tp_of(0.004)
     ok("ATR 0.4% 时止损 = 3.5×ATR = 1.4%", abs(sl0 - 0.014) < 1e-6, sl0)
@@ -617,8 +618,8 @@ def test_sl_tier():
     ok("低波动 → 止损落到 0.6% 地板、杠杆 41-55 档",
        abs(sl2 - 0.006) < 1e-9 and 41 <= lev2 <= 55 and t2.get("lo") == 41,
        (sl2, lev2, t2))
-    ok("低波动档止盈 = 3R（价格距离才不至于太近）",
-       abs(tp2 - 3.0 * sl2) < 1e-9, (sl2, tp2))
+    ok("低波动档止盈 = 2R（止盈止损 1:2）",
+       abs(tp2 - 2.0 * sl2) < 1e-9, (sl2, tp2))
     ok("止损×杠杆不越过 45% 保证金红线", sl2 * lev2 <= 0.45, sl2 * lev2)
     ok("每档都有移动止盈起点、且随杠杆递增",
        all((tt.get("trail_start_roi") or 0) > 0 for tt in S.P["lev_tiers"])
@@ -672,7 +673,7 @@ def test_risk_caps():
             T.save_state({"pool_day": today, "pool": ids, "pool_sig": "all",
                           "pos": {}, "fake_day": today, "hwm": 100.0,
                           "day_start": 100.0})
-            cfg = {**T.CFG, "entry_mode": "m15", "strategy": "fake"}
+            cfg = {**T.CFG, "well_known_only": False, "shadow100": False, "entry_mode": "m15", "strategy": "fake"}
             cfg["m15"] = {**T.CFG["m15"], "hours": (0, 24), "max_gap_min": 999,
                           # 这一组用例只测「名义敞口」护栏，同向仓数护栏关掉
                           "max_same_side": 0, **m15_over}
@@ -725,7 +726,7 @@ def test_e2e():
         st0 = {"pool_day": today, "pool": api.ids, "pool_sig": "8+22", "pos": {},
                "m15_day": today, "m15_n": 0, "hwm": 100.0, "day_start": 100.0}
         T.save_state(st0)
-        cfg = {**T.CFG, "entry_mode": "m15"}
+        cfg = {**T.CFG, "well_known_only": False, "shadow100": False, "entry_mode": "m15"}
         cfg["m15"] = {**T.CFG["m15"], "hours": (0, 24), "max_gap_min": 999.0}
         P.reset()
         P.load(cfg, api, print)
@@ -849,7 +850,7 @@ def test_full_slots_scan():
         full = FullApi(ids=all_ids, latency=0.0)
         T.save_state({"pool_day": today, "pool": pool_ids, "pool_sig": "8+22", "pos": {},
                       "m15_day": today, "m15_n": 0, "hwm": 100.0, "day_start": 100.0})
-        cfg = {**T.CFG, "entry_mode": "m15", "max_pos": 6}
+        cfg = {**T.CFG, "well_known_only": False, "shadow100": False, "entry_mode": "m15", "max_pos": 6}
         cfg["m15"] = {**T.CFG["m15"], "hours": (0, 24), "max_gap_min": 999.0}
         P.reset()
         P.load(cfg, full, print)
@@ -1472,7 +1473,7 @@ def test_strategy():
     try:
         P.reset()
         P.load({"enabled": []}, api, None)
-        cfg = {**T.CFG, "entry_mode": "m15"}
+        cfg = {**T.CFG, "well_known_only": False, "shadow100": False, "entry_mode": "m15"}
         cfg["m15"] = {**T.CFG["m15"], "hours": (0, 24), "hours_skip": (), "max_gap_min": 999.0}
         strat = ST.get("m15", cfg)
         ids = list(api.ids)
@@ -1769,7 +1770,7 @@ def test_entry_gates():
         ids = ["TMF-USDT-SWAP", "AAA-USDT-SWAP", "BBB-USDT-SWAP"]   # TMF 是股票代币
         api = FakeApi(ids=ids, latency=0.0)
         today = time.strftime("%Y-%m-%d", time.gmtime())
-        cfg = {**T.CFG, "entry_mode": "m15", "strategy": "fake2", "max_pos": 10}
+        cfg = {**T.CFG, "well_known_only": False, "shadow100": False, "entry_mode": "m15", "strategy": "fake2", "max_pos": 10}
         cfg["m15"] = {**T.CFG["m15"], "hours": (0, 24), "hours_skip": (),
                       "max_gap_min": 999, "max_open_per_cycle": 0,
                       "max_side_gross_mult": 0}
@@ -1838,7 +1839,7 @@ def test_entry_gates():
 
         # 信号层就判掉「杠杆 <30x」：否则它排在候选最前面、雷达还显示可开
         import strategies.m15 as M15
-        stg = M15.M15Strategy({**T.CFG, "m15": {**T.CFG["m15"], "lev_min": 30.0}})
+        stg = M15.M15Strategy({**T.CFG, "well_known_only": False, "shadow100": False, "m15": {**T.CFG["m15"], "lev_min": 30.0}})
         stg._log = None
         stg._dirs_of = None
         old_dirs = M15._dirs_of
@@ -1952,7 +1953,7 @@ def test_entry_schedule():
     T.STATE_FILE, T.STOP_FILE = os.path.join(tmp, "state.json"), os.path.join(tmp, "STOP")
     try:
         api = FakeApi(ids=["AAA-USDT-SWAP"])
-        cfg = {**T.CFG, "entry_mode": "m15", "strategy": "fake3", "max_pos": 10}
+        cfg = {**T.CFG, "well_known_only": False, "shadow100": False, "entry_mode": "m15", "strategy": "fake3", "max_pos": 10}
         cfg["m15"] = {**T.CFG["m15"], "hours": (0, 24), "hours_skip": ()}
         T.save_state({"pos": {}, "hwm": 100.0, "day_start": 100.0,
                       "entry": {"t": 123, "why": "上一轮快照"}})
@@ -2033,7 +2034,7 @@ def test_demo_relax():
         ids = ["AAA-USDT-SWAP", "BBB-USDT-SWAP", "CCC-USDT-SWAP"]
         api = FakeApi(ids=ids)
         today = time.strftime("%Y-%m-%d", time.gmtime())
-        cfg = {**T.CFG, "entry_mode": "m15", "strategy": "fake4", "max_pos": 10}
+        cfg = {**T.CFG, "well_known_only": False, "shadow100": False, "entry_mode": "m15", "strategy": "fake4", "max_pos": 10}
         cfg["m15"] = {**T.CFG["m15"], "hours": (0, 24), "hours_skip": (),
                       "max_gap_min": 999, "max_open_per_cycle": 0,
                       "max_side_gross_mult": 0, "max_same_side": 1,

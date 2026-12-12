@@ -352,6 +352,14 @@ def shadow_payload(stx):
         return {"stats": None, "open": [], "recent": [], "updated": None}
 
 
+def _shadow100_payload(stx):
+    try:
+        import shadow100 as SH100
+        return SH100.payload(stx)
+    except Exception:
+        return {"stats": None, "open": [], "recent": []}
+
+
 def fee_block(api):
     """最近 24 小时的成交成本：笔数、名义、手续费、maker 占比。
 
@@ -577,6 +585,8 @@ def main():
                     "attr": attribution(stx.get("trades") or []),
                     "daily": (daily_ledger(stx, eq) or {}),
                     "shadow": shadow_payload(stx),
+                    # 影子账本 v2：100u 初始资金，跟现役 15m 信号模拟开平（2026-12-12）
+                    "shadow100": _shadow100_payload(stx),
                     "strategy": strategy_block(stx, cfg),
                     "maker_skip": stx.get("maker_skip"),
                     "maker_skip_log": (stx.get("maker_skip_log") or [])[-5:],
