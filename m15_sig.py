@@ -141,6 +141,16 @@ P = dict(
     # 每币/每组的参数覆盖（空 = 不启用）：{"major": {...}, "alt": {...}, "meme": {...}}
     # 键由 strategies/m15.py 按 universe.classify/is_major 选，覆盖 need/vol_min/adx_min 等。
     profiles={},
+    # ===== 2026-12-13 用户要求「开单逻辑只做反转单」=====
+    # 逆势抄底/摸顶的判定参数（signal_set="rev" 时生效，不投票、不走日线闸门）。
+    # 回测（rev_lab.py，12 币 2 年 15m、同出场、扣 9bp）结果并不好看：
+    #   bb 回带回归  n=6641 R=-0.057 t=-2.38（前 -0.069 / 后 -0.044）
+    #   wick 影线拒绝 n=1729 R=-0.063 t=-1.87
+    #   stretch 乖离回归 n=3575 R=-0.096 t=-2.78
+    #   EMA 反转确认  n=3021 R=-0.053 t=-1.79
+    #   同期基线 sync15 趋势单 n=40556 R=+0.045 t=+1.56
+    # 多头（抄底）明显更差、空头接近 0。仍按用户要求保留开关，先小样本跑起来看实盘。
+    rev=dict(kind="bb", stretch=0.02, adx_max=25.0, lo=28.0, hi=72.0),
 )
 
 VOTE_NAMES = ["EMA12/48", "MACD", "RSI", "ADX方向", "布林位置", "1H方向", "量能"]
@@ -271,6 +281,109 @@ def _votes_of(f, cfg):
     return M, VOTE_NAMES, int(cfg["need"]), int(cfg["min_valid"])
 
 
+def rev_side_at(f, cfg, i=-1):
+    """第 i 根 bar 的反转方向（+1 抄底 / -1 摸顶 / 0 无形态）。
+
+    形态和 rev_lab.py 里回测的那几种逐条对应，保证回测=线上：
+      bb      收盘从布林带外回到带内 + 24h 偏离超阈值
+      rsi     RSI 从超卖区回升穿过阈值 + 24h 偏离超阈值
+      wick    创 24 根新低但收盘回到 bar 上半部（长下影拒绝）
+      stretch 相对 EMA48 乖离 ≥ 阈值 + 当根收阳（乖离回归）
+      xcross  EMA12/48 刚金叉（反转确认）+ 24h 偏离超阈值
+    """
+    rc = cfg.get("rev") or {}
+    kind = str(rc.get("kind") or "bb")
+    st = float(rc.get("stretch") or 0.02)
+    c = f["c"].values
+    h = f["h"].values
+    l = f["l"].values
+    e12 = f["ema12"].values
+    e48 = f["ema48"].values
+    rsi = f["rsi"].values
+    bb, ap = f["bb_pos"].values, f["atr_pct"].values
+    n = len(c)
+    if i < 0:
+        i = n + i
+    if i < 96:
+        return 0, "数据不足"
+    if not np.isfinite(ap[i]) or ap[i] <= 0:
+        return 0, "ATR异常"
+    ret96 = c[i] / c[i - 96] - 1.0
+
+    def _long():
+        if kind == "bb":
+            return bb[i - 1] < 0 and bb[i] > 0 and ret96 < -st
+        if kind == "rsi":
+            lo = float(rc.get("lo") or 28.0)
+            return rsi[i - 1] < lo and rsi[i] >= lo and ret96 < -st
+        if kind == "wick":
+            rng = h[i] - l[i]
+            pos = (c[i] - l[i]) / rng if rng > 0 else 0.5
+            return (l[i] <= l[i - 24:i].min() and pos > 0.6
+                    and ret96 < -st and c[i] < c[i - 1])
+        if kind == "stretch":
+            return c[i] / e48[i] - 1.0 <= -st and c[i] > c[i - 1]
+        if kind == "xcross":
+            return e12[i] > e48[i] and e12[i - 1] <= e48[i - 1] and ret96 < -st
+        return False
+
+    def _short():
+        if kind == "bb":
+            return bb[i - 1] > 1 and bb[i] < 1 and ret96 > st
+        if kind == "rsi":
+            hi = float(rc.get("hi") or 72.0)
+            return rsi[i - 1] > hi and rsi[i] <= hi and ret96 > st
+        if kind == "wick":
+            rng = h[i] - l[i]
+            pos = (c[i] - l[i]) / rng if rng > 0 else 0.5
+            return (h[i] >= h[i - 24:i].max() and pos < 0.4
+                    and ret96 > st and c[i] > c[i - 1])
+        if kind == "stretch":
+            return c[i] / e48[i] - 1.0 >= st and c[i] < c[i - 1]
+        if kind == "xcross":
+            return e12[i] < e48[i] and e12[i - 1] >= e48[i - 1] and ret96 > st
+        return False
+
+    if _long():
+        return 1, ""
+    if _short():
+        return -1, ""
+    return 0, "无反转形态"
+
+
+def _eval_rev(f, cfg, ev):
+    """反转单完整判定：形态 → ADX（无强趋势）→ 时段 → ATR。"""
+    rc = cfg.get("rev") or {}
+    side, why = rev_side_at(f, cfg)
+    i, adx = -1, float(f["adx"].iloc[-1])
+    ev.update({"adx": adx, "vol_r": float(f["vol_r"].iloc[-1]),
+               "atr": float(f["atr"].iloc[-1]), "atr_pct": float(f["atr_pct"].iloc[-1]),
+               "bar_ts": int(f.index[-1].timestamp()),
+               "bar_close_utc": f.index[-1].strftime("%Y-%m-%d %H:%M"),
+               "price": float(f["c"].iloc[-1]), "rsi": float(f["rsi"].iloc[-1]),
+               "need": 1})
+    if side == 0:
+        ev["blocked"] = why
+        return ev
+    ev.update({"side": side, "score": float(side), "valid": 1,
+               "detail": {"反转": int(side)},
+               "rev_kind": str(rc.get("kind") or "bb")})
+    adx_max = float(rc.get("adx_max") or 25.0)
+    if adx >= adx_max:
+        ev["blocked"] = "ADX强趋势"
+        return ev
+    # 反转单不做时段过滤（rev_lab 回测口径里就没有时段门，否则线上和回测不一致）
+    atr_pct = ev["atr_pct"]
+    if not np.isfinite(atr_pct) or atr_pct <= 0:
+        ev["blocked"] = "ATR异常"
+        return ev
+    if atr_pct > 0.03:
+        ev["blocked"] = "波动过大"
+        return ev
+    ev["ok"] = True
+    return ev
+
+
 def evaluate(f, cfg=None):
     """对最后一根已收线 bar 做完整判定，**并且把「被哪一道闸挡住」也说出来**。
 
@@ -289,6 +402,8 @@ def evaluate(f, cfg=None):
     if f is None or len(f) < 250:
         ev["blocked"] = "数据不足"
         return ev
+    if str(cfg.get("signal_set") or "m15") == "rev":
+        return _eval_rev(f, cfg, ev)
     M, names, need, minv = _votes_of(f, cfg)
     i = -1
     score = float(M[:, i].sum())
