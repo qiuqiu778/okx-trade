@@ -118,6 +118,20 @@ class M15Strategy(Strategy):
             ev = IND.evaluate(F, mc.get("ind") or IND.DEFAULT_CFG)
         else:
             f = S.build(df, htf=h1, htf4=h4)
+            if str(mc.get("signal_set") or "") == "combo":
+                # 2026-12-13 用户「两个全部实盘」：趋势单 + 反转单同时在线上跑。
+                # 每根 bar 先判趋势共振（含日线闸门）；趋势不成立再判反转形态，
+                # 反转单本来逆大周期，所以不套日线闸门（和 rev_lab 回测口径一致）。
+                ev = S.evaluate(f, {**mc, "signal_set": "sync15"})
+                if ev.get("ok") and d1 and int(ev.get("side") or 0) * int(d1) < 0:
+                    ev["ok"] = False
+                    ev["blocked"] = "日线反向"
+                if not ev.get("ok"):
+                    evr = S.evaluate(f, {**mc, "signal_set": "rev"})
+                    if evr.get("ok"):
+                        ev = evr
+                ev["d1"] = float(d1 or 0.0)
+                return ev
             ev = S.evaluate(f, mc)
         # 日线方向闸门（2026-12-12）：大周期反向的信号丢弃，雷达显示「日线反向」。
         ev["d1"] = float(d1 or 0.0)
