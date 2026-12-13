@@ -76,6 +76,9 @@ P = dict(
     ],
     trail_step_roi=0.10,   # 移动止盈步长：保证金 ROI 每 +10% 上移一档
     risk_pct=0.006,     # 每笔最多亏权益的 0.6%
+    # 2026-12-13 用户口径改「按开仓金额」：每单保证金 = 权益 × margin_pct（2%）。
+    # >0 时代替 risk_pct 决定张数（止损亏损 = 保证金 × 杠杆 × 止损%）；0 = 退回按风险定仓。
+    margin_pct=0.0,
     max_gap_min=8.0,    # 信号 bar 收盘超过 8 分钟就不追（半根 bar 的容忍）
     # 同向敞口护栏：笔数不限（用户 2026-12-07），但同一方向名义敞口 ≤ 权益 × 倍数
     max_side_gross_mult=8.0,
@@ -588,8 +591,14 @@ def plan(side, price, atr_pct, equity, meta, cfg=None):
         # 强平距离必须远大于止损（保守要 2 倍以上）
         if sl_pct * lev > 0.45:
             lev = max(cfg["lev_min"], int(0.45 / sl_pct / 5.0) * 5)
-    risk = equity * cfg["risk_pct"]
-    target = risk / sl_pct
+    mp = float(cfg.get("margin_pct") or 0.0)
+    if mp > 0:
+        # 用户 2026-12-13：每单开仓金额（保证金）= 总权益 × 2%，张数 = 保证金 × 杠杆 / 价格
+        risk = equity * mp * lev * sl_pct
+        target = equity * mp * lev
+    else:
+        risk = equity * cfg["risk_pct"]
+        target = risk / sl_pct
     ctval, lotsz, minsz = meta["ctVal"], meta["lotSz"], meta["minSz"]
     need = minsz * ctval * price
     if need > target * 1.0:

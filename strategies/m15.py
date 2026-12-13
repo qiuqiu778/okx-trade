@@ -208,7 +208,8 @@ class M15Strategy(Strategy):
     def scale(self, mult):
         import copy
         obj = copy.copy(self)
-        obj.mc = {**self.mc, "risk_pct": float(self.mc["risk_pct"]) * float(mult)}
+        obj.mc = {**self.mc, "risk_pct": float(self.mc["risk_pct"]) * float(mult),
+                  "margin_pct": float(self.mc.get("margin_pct") or 0.0) * float(mult)}
         return obj
 
     def describe(self, cand):
