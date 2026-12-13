@@ -151,6 +151,14 @@ P = dict(
     #   同期基线 sync15 趋势单 n=40556 R=+0.045 t=+1.56
     # 多头（抄底）明显更差、空头接近 0。仍按用户要求保留开关，先小样本跑起来看实盘。
     rev=dict(kind="bb", stretch=0.02, adx_max=25.0, lo=28.0, hi=72.0),
+    # ===== 2026-12-13 晚 用户硬要求：取消分批止盈 + 固定「止盈 1% / 止损 2%」=====
+    # 目标：不论杠杆多少，价格止盈永远是 +1%、止损永远是 -2%（保证金 ROI 随杠杆放大：
+    # 10x→10%/20%、20x→20%/40%、30x→30%/60%、45x→45%/90%）。
+    # lev_safe_frac=0.9：止损打掉最多亏 90% 保证金，避免还没到止损先被强平
+    # （所以 2% 止损下杠杆上限 = 0.9/0.02 = 45x；50x/100x 的 2% 止损在强平距离之外）。
+    fixed_tp_pct=0.0,
+    fixed_sl_pct=0.0,
+    lev_safe_frac=0.9,
 )
 
 VOTE_NAMES = ["EMA12/48", "MACD", "RSI", "ADX方向", "布林位置", "1H方向", "量能"]
@@ -519,6 +527,12 @@ def _tier_of(cfg, lev):
 def sl_tp_of(atr_pct, cfg=None):
     """按杠杆分档算止损/止盈/杠杆。返回 (sl_pct, tp_pct, lev, tier)。"""
     cfg = {**P, **(cfg or {})}
+    fsl, ftp = float(cfg.get("fixed_sl_pct") or 0), float(cfg.get("fixed_tp_pct") or 0)
+    if fsl > 0 and ftp > 0:
+        # 用户红线：不同币种自动用该币最高杠杆，止盈/止损按杠杆倍数对应
+        # （10x→10%/20%、20x→20%/40%、…、100x→100%/200%，等价于价格 +1%/-2%）。
+        lev = max(int(cfg["lev_min"]), int(cfg["lev_max"]))
+        return fsl, ftp, lev, {}
     tiers = cfg.get("lev_tiers") or []
     sl0 = min(max(cfg["sl_mult"] * atr_pct, cfg["sl_lo"]), cfg["sl_hi"])
     lev = _lev_of(cfg, sl0)
@@ -551,7 +565,15 @@ def plan(side, price, atr_pct, equity, meta, cfg=None):
     max_lev = int(meta.get("maxLev") or 100)
     if max_lev < cfg["lev_min"]:
         return None, f"该币杠杆上限 {max_lev}x < {cfg['lev_min']}x（不符合红线3）"
-    if str(cfg.get("lev_mode") or "sl") == "max":
+    fixed = float(cfg.get("fixed_sl_pct") or 0) > 0 and float(cfg.get("fixed_tp_pct") or 0) > 0
+    if fixed:
+        # 固定止盈 1% / 止损 2%：杠杆只决定保证金占用，不再用 ATR 算止损宽度
+        sl_pct, tp_pct = float(cfg["fixed_sl_pct"]), float(cfg["fixed_tp_pct"])
+        # 直接顶到该币最高杠杆（不超过 lev_max=100），不做强平距离折减（用户红线）
+        lev = int(min(max_lev, int(cfg["lev_max"])))
+        lev = max(int(cfg["lev_min"]), lev)
+        tier = {}
+    elif str(cfg.get("lev_mode") or "sl") == "max":
         # 杠杆拉满：先定杠杆，再把止损压进「强平距离的 45%」以内
         lev = int(min(max_lev, int(cfg["lev_max"])))
         cap = 0.45 / lev                     # 止损距离上限（价格百分比）
