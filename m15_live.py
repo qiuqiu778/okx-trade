@@ -1269,7 +1269,12 @@ def trade(api, cfg, send, log=None, now=None, allow_entry=True, forming=False):
     # 这里把每道闸门的拦截数记下来，面板直接显示「卡在哪」。
     bar_ts_now = int(now // 900 * 900 - 900)          # 上一根已收线的 15m bar 起点
     bar_hour = int((bar_ts_now // 3600) % 24)
-    hours_skip = [int(h) for h in (mc.get("hours_skip") or ())]
+    # 反转单不做时段黑名单（rev_lab 回测口径里没有时段门；多头/空头都是逆势接回，
+    # 差时段主要伤的是趋势单的追高追空）。trend 模式保持原样。
+    if str(mc.get("signal_set") or "") == "rev":
+        hours_skip = []
+    else:
+        hours_skip = [int(h) for h in (mc.get("hours_skip") or ())]
     session_ok = bar_hour not in hours_skip
     sides = {"long": 0, "short": 0}
     for c in cands:
