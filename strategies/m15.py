@@ -44,15 +44,20 @@ class M15Strategy(Strategy):
         super().__init__(cfg)
         self.mc = {**S.P, **((cfg or {}).get("m15") or {})}
         self.kind_sig = "ind" if str(self.mc.get("signal_set") or "") == "ind" else "m15"
+        # 反转单（signal_set="rev"）：只在已收线 15m bar 上判，盘中不追未收线 bar
+        # （回测口径就是「信号 bar 收盘后下一根开盘入场」）。
+        self.rev = str(self.mc.get("signal_set") or "") == "rev"
         self._log = None
 
     # ---------- 元信息 ----------
     def params(self):
         mc = self.mc
+        rev = str(mc.get("signal_set") or "") == "rev"
         sync = str(mc.get("signal_set") or "m15") == "sync15"
-        need = int(mc.get("sync15_need", 5)) if sync else int(mc["need"])
-        mvalid = int(mc.get("sync15_min_valid", 5)) if sync else int(mc["min_valid"])
-        return {"daily_gate": True, "hours_skip": list(mc.get("hours_skip") or ()),
+        need = 1 if rev else (int(mc.get("sync15_need", 5)) if sync else int(mc["need"]))
+        mvalid = 1 if rev else (int(mc.get("sync15_min_valid", 5)) if sync else int(mc["min_valid"]))
+        return {"daily_gate": not rev, "hours_skip": list(mc.get("hours_skip") or ()),
+                "rev_kind": (mc.get("rev") or {}).get("kind") if rev else None,
                 "need": need, "min_valid": mvalid,
                 "signal_set": str(mc.get("signal_set") or "m15"),
                 "htf_mode": str(mc.get("htf_mode") or "either"),
@@ -106,6 +111,7 @@ class M15Strategy(Strategy):
 
     def _evaluate(self, df, h1, h4, iid="", d1=0.0):
         mc = self._mc_for(iid)
+        rev = str(mc.get("signal_set") or "") == "rev"
         if self.kind_sig == "ind":
             import plugins.indicators as IND
             F = IND.build(df, htf=h1, htf4=h4)
@@ -115,7 +121,8 @@ class M15Strategy(Strategy):
             ev = S.evaluate(f, mc)
         # 日线方向闸门（2026-12-12）：大周期反向的信号丢弃，雷达显示「日线反向」。
         ev["d1"] = float(d1 or 0.0)
-        if ev.get("ok") and d1 and int(ev.get("side") or 0) * int(d1) < 0:
+        # 反转单（signal_set="rev"）本来就是逆大周期做，日线闸门对它关闭。
+        if (not rev) and ev.get("ok") and d1 and int(ev.get("side") or 0) * int(d1) < 0:
             ev["ok"] = False
             ev["blocked"] = "日线反向"
         return ev
@@ -136,6 +143,12 @@ class M15Strategy(Strategy):
             df = row.get("15m")
             if not hasattr(df, "columns") or len(df) < 260:
                 continue
+            if self.rev:
+                try:
+                    if float(df.index[-1].timestamp()) + 900 > float(now) + 30:
+                        df = df.iloc[:-1]      # 最后一根还没收线，丢掉
+                except Exception:
+                    pass
             try:
                 h1, h4 = _dirs_of(row)
                 if h1 == 0 or h4 == 0:
