@@ -66,7 +66,7 @@ def one(f, i, side, rule):
         return None
     sl_pct = min(max(3.5 * ap[i], 0.006), 0.020)
     sl_p = p0 * (1 - side * sl_pct)
-    hold = 96
+    hold = int(rule.get("hold") or 96)   # 反转快打可以缩短持有期
     tp_r = rule.get("tp_r")
     tp_p = p0 * (1 + side * sl_pct * tp_r) if tp_r else None
     be_r = rule.get("be_r")
